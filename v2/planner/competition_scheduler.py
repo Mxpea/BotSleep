@@ -111,7 +111,7 @@ class CompetitionScheduler:
             caps.add("diamond_pick")
         if inv.get("iron_ingot", 0) > 0 or "minecraft:story/smelt_iron" in completed:
             caps.add("iron_ingot")
-        if inv.get("shield", 0) > 0:
+        if inv.get("shield", 0) > 0 or bb.shield_equipped:
             caps.add("shield")
         if bb.dimension == "the_nether" or "minecraft:story/enter_the_nether" in completed:
             caps.add("nether")
@@ -174,6 +174,8 @@ class CompetitionScheduler:
     ) -> List[Any]:
         HorizonCandidate = _horizon_candidate_cls()
         inv = bb.inventory_counts
+        if bb.shield_equipped and not inv.get("shield"):
+            inv = {**inv, "shield": 1}
         caps = self._owned_capabilities(bb, self.competition.completed_ids)
         signals, sig_counts = self._world_signals(bb)
         rem_s = bb.get("competition_remaining_seconds")

@@ -62,6 +62,11 @@ class Blackboard:
         self.writes_this_tick = 0
 
     @property
+    def shield_equipped(self) -> bool:
+        offhand = self.inventory.get("offhand")
+        return isinstance(offhand, dict) and offhand.get("name") == "shield"
+
+    @property
     def pos(self) -> Tuple[float, float, float]:
         raw = self.status.get("pos") or [0.0, 64.0, 0.0]
         return (float(raw[0]), float(raw[1]), float(raw[2]))

@@ -589,14 +589,16 @@ class CombatAndRangedAdvTask(_AdvPluginBase):
             return "RUNNING"
 
         if self.target == "deflect_arrow":
-            child = self._ensure_items(bb, (("shield", 1),))
-            if child:
-                return child
-            off = bb.inventory.get("offhand")
-            if not (isinstance(off, dict) and off.get("name") == "shield"):
+            if not bb.shield_equipped:
+                child = self._ensure_items(bb, (("shield", 1),))
+                if child:
+                    return child
                 out = self.ctx.execute_write(bb, "equip", {"item": "shield", "slot": "off-hand"}, lambda: self.ctx.client.equip("shield", slot="off-hand"))
                 return "UNKNOWN" if out.status == "UNKNOWN" else "RUNNING"
-            shooters = [e for e in bb.entities if str(e.get("name") or "") in {"skeleton", "stray", "pillager"} and isinstance(e.get("pos"), list)]
+            shooters = [
+                e for e in bb.entities if e.get("name") in {"skeleton", "stray", "pillager"}
+                and isinstance(e.get("pos"), list) and len(e["pos"]) == 3 and abs(e["pos"][1] - bb.pos[1]) <= 8
+            ]
             if not shooters:
                 bb.last_failure_reason = "deflect_arrow:no_skeleton"
                 return "NEEDS_AI"

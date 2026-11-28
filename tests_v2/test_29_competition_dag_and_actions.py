@@ -89,6 +89,31 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_deflection_uses_equipped_shield_with_empty_inventory(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 18, 0.5))
+        sim.offhand_item = "shield"
+        sim.add_entity(220, "skeleton", [2.5, 1, 0.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, journal, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                cat = TaskCatalogue()
+                task = CompetitionManager(cat).build_task(ctx, "minecraft:story/deflect_arrow")
+                bb = Blackboard()
+                obs = SyncBlackboardNode(gw)
+                obs.tick(bb)
+                self.assertNotIn("shield", bb.inventory_counts)
+                self.assertIn("shield", CompetitionScheduler._owned_capabilities(bb, set()))
+                self.assertEqual(task.tick(bb), "NEEDS_AI")
+                self.assertEqual(bb.last_failure_reason, "deflect_arrow:no_skeleton")
+                sim.add_entity(221, "skeleton", [6.5, 18, 0.5], kind="hostile")
+                obs.tick(bb)
+                self.assertEqual(task.tick(bb), "RUNNING")
+                self.assertEqual(sim.write_calls[-1][0], "posture")
+                self.assertFalse(any(ep in {"craft","equip","dig","move_to"} for ep, _ in sim.write_calls))
+            finally:
+                client.close()
+                db.close()
+
     def test_graph_validation_and_catalogue_sync(self) -> None:
         validate_graph()
         cat = TaskCatalogue()
