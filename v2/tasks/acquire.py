@@ -11,6 +11,7 @@ from v2.domain import (
     AIR_BLOCKS,
     Coord3,
     FOOD_ITEMS,
+    needs_food_to_regenerate,
     FUEL_ITEMS,
     HAZARD_BLOCKS,
     LEAF_BLOCKS,
@@ -73,11 +74,14 @@ _GROUNDED_TRUNK_BASES = frozenset({
 })
 
 
+def convertible_planks(inv: Dict[str, int]) -> int:
+    return (4 * sum(inv.get(log, 0) for log in OVERWORLD_LOG_TYPES)
+            + sum(inv.get(plank, 0) for plank in PLANK_ITEMS))
+
+
 def wood_equivalents(inv: Dict[str, int]) -> int:
     """Count carried mining supplies in planks, including convertible logs and sticks."""
-    return (4 * sum(inv.get(log, 0) for log in OVERWORLD_LOG_TYPES)
-            + sum(inv.get(plank, 0) for plank in PLANK_ITEMS)
-            + inv.get("stick", 0) // 2)
+    return convertible_planks(inv) + inv.get("stick", 0) // 2
 
 
 def nearest_overworld_log(ctx: PrimitiveContext, bb: Blackboard, *, max_dy: Optional[int] = None) -> Tuple[str, bool]:
@@ -1152,7 +1156,8 @@ class AcquireItemTask(Task):
                 return "RUNNING"
 
         if (
-            self.item in PICKAXE_TIERS and bb.health <= 8 and bb.food < 18
+            self.item in PICKAXE_TIERS and needs_food_to_regenerate(bb.health, bb.food)
+            and (bb.health <= 8 or bb.pos[1] >= 58)
             and bb.dimension == "overworld" and int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
             and not any(have > 0 and name in FOOD_ITEMS for name, have in bb.inventory_counts.items())
             and time.monotonic() >= bb.get("tool_rebuild_hunt_after", 0.0)

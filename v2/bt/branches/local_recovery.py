@@ -17,6 +17,7 @@ from v2.domain import (
     BED_BLOCKS,
     Coord3,
     FOOD_ITEMS,
+    needs_food_to_regenerate,
     HAZARD_BLOCKS,
     LEAF_BLOCKS,
     LOG_BLOCKS,
@@ -418,7 +419,7 @@ class LocalRecoveryBranch(Node):
                 return equip_res
 
         # 1) Urgent eating when hungry or low health
-        needs_regeneration = bb.health <= 16.0 and bb.food < 18
+        needs_regeneration = needs_food_to_regenerate(bb.health, bb.food)
         if bb.food <= self.food_threshold or needs_regeneration or (bb.health <= self.low_health_threshold and bb.food < 20):
             food = self._best_food(bb.inventory_counts)
             if food is not None:

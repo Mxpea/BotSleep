@@ -11,7 +11,7 @@ from v2.primitives.base import PrimitiveContext
 from v2.primitives.combat import CombatPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.navigate import NavigatePrimitive
-from v2.tasks.acquire import AcquireItemTask
+from v2.tasks.acquire import AcquireItemTask, convertible_planks
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.surface import ReturnToSurfaceTask, is_underground
@@ -114,18 +114,20 @@ class GatherMobDropTask(Task):
 
         ent = self._find_target_mob(bb)
         recon_pos = self._find_recon_pos(bb) if ent is None else None
-        if (bb.dimension == "overworld" and bb.pos[1] < 54 and self.item == "string"
-                and (ent is not None or recon_pos is not None)):
+        if bb.dimension == "overworld" and self.item == "string" and (ent is not None or recon_pos is not None):
             inv = bb.inventory_counts
-            if isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "stone_sword":
+            if isinstance(self._active_child, AcquireItemTask) and self._active_child.item.endswith("_sword"):
                 return self.run_child(bb, self._active_child)
             if not any(n.endswith(("_sword", "_axe")) and cnt for n, cnt in inv.items()):
-                if bb.health < 10 or not (inv.get("crafting_table") and inv.get("cobblestone", 0) >= 2 and inv.get("stick")):
-                    bb.last_failure_reason = "cave_spider_hunt:no_safe_melee_kit"
+                stone = inv.get("cobblestone", 0) >= 2
+                plank_cost = (0 if inv.get("crafting_table") else 4) + (0 if inv.get("stick") else 2) + (0 if stone else 2)
+                if bb.health < 10 or convertible_planks(inv) < plank_cost:
+                    bb.last_failure_reason = "spider_hunt:no_safe_melee_kit"
                     return "NEEDS_AI"
                 if self.catalogue is None:
                     self.catalogue = TaskCatalogue()
-                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_sword", 1))
+                sword = "stone_sword" if stone else "wooden_sword"
+                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, sword, 1))
         if ent is None:
             if recon_pos is not None and dist3(bb.pos, recon_pos) > 8.0:
                 nav = self._nav.step_to(bb, recon_pos, tolerance=6.0)
@@ -182,7 +184,12 @@ class GatherMobDropTask(Task):
             return "RUNNING"
 
         # 6) Approach & melee strike
-        out = self._combat.melee_step(bb, eid, epos, max_hits=3)
+        if (bb.get("failed_combat_entities") or {}).get(eid, 0.0) > time.time():
+            bb.last_failure_reason = f"mob_unreachable:{ename}"
+            return "NEEDS_AI"
+        pursue = (self.item == "string" and bb.health >= 14 and abs(epos[1] - bb.pos[1]) <= 3
+                  and dist3(bb.pos, epos) <= 12 and not self.ctx.gateway.entity_sight_blocked(bb.dimension, bb.pos, epos))
+        out = self._combat.melee_step(bb, eid, epos, max_hits=3, pursue=pursue)
         if out.status == "UNKNOWN":
             return "UNKNOWN"
         if out.status == "FAILED_LOCAL":

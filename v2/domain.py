@@ -74,6 +74,10 @@ FUEL_ITEMS: Tuple[str, ...] = (
     "oak_planks", "birch_planks", "spruce_planks", "jungle_planks", "acacia_planks", "dark_oak_planks",
     "oak_log", "birch_log", "spruce_log", "jungle_log", "stick",
 )
+def needs_food_to_regenerate(health: float, food: int) -> bool:
+    return 0 < health < 20 and food < 18
+
+
 FOOD_ITEMS: Dict[str, int] = {
     "cooked_beef": 8, "cooked_porkchop": 8, "golden_carrot": 6, "cooked_mutton": 6,
     "cooked_salmon": 6, "cooked_chicken": 6, "bread": 5, "baked_potato": 5,

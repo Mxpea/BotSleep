@@ -142,6 +142,30 @@ class TestMiningDurabilityAndTrail(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_partial_health_miner_restarts_regeneration_before_descending(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 75, 0.5))
+        sim.fill(-5, 74, -5, 5, 74, 5, "grass_block")
+        sim.health, sim.food, sim.time_of_day = 16.33, 17, 11332
+        sim.give("stone_pickaxe", 1)
+        sim.add_entity(305, "chicken", [2.5, 75, 0.5], kind="passive")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "RecoverBeforeMine", "w1")
+            client = MinecraftAgentClient(srv.base_url, "RecoverBeforeMine", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(MineResourceTask(ctx, TaskCatalogue(), "lapis_lazuli", 1))
+                rt.tick_once()
+                self.assertTrue(any(ep == "attack" and req["entity_id"] == 305 for ep, req in sim.write_calls))
+                sim.give("cooked_chicken", 1)
+                rt.tick_once()
+                self.assertEqual(sim.write_calls[-1][0], "use_item")
+                self.assertGreaterEqual(sim.food, 18)
+            finally:
+                client.close()
+                db.close()
+
     def test_hungry_miner_searches_a_small_daylight_pasture_before_descending(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 74, 0.5))
         sim.fill(-32, 73, -32, 32, 73, 32, "grass_block")

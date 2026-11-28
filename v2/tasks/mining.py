@@ -11,6 +11,7 @@ from v2.domain import (
     AIR_BLOCKS,
     Coord3,
     FOOD_ITEMS,
+    needs_food_to_regenerate,
     HAZARD_BLOCKS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
@@ -878,7 +879,8 @@ class MineResourceTask(Task):
         if (
             self.item in _DEEP_OPPORTUNISTIC_ITEMS and fy >= 58 and bb.dimension == "overworld"
             and 0 <= int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
-            and (bb.health <= 16 or bb.food <= 14) and time.monotonic() >= self._next_food_check
+            and (bb.health <= 16 or bb.food <= 14 or needs_food_to_regenerate(bb.health, bb.food))
+            and time.monotonic() >= self._next_food_check
             and sum(inv.get(name, 0) for name in FOOD_ITEMS if name != "rotten_flesh") < 2
         ):
             recent = bb.get("last_pasture_search")

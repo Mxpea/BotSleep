@@ -119,6 +119,33 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_daylight_spider_hunt_prepares_wooden_sword_and_tracks_visible_target(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 72, 0.5))
+        sim.fill(-4, 71, -3, 14, 71, 3, "grass_block")
+        sim.add_entity(503, "spider", [9.5, 72, 0.5], kind="hostile")
+        sim.health, sim.food, sim.time_of_day = 15.5, 17, 1800
+        sim.give("birch_log", 1)
+        sim.give("birch_planks", 2)
+        sim.give("stick", 4)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, _, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                bb = Blackboard()
+                obs = SyncBlackboardNode(gw)
+                task = AcquireItemTask(ctx, TaskCatalogue(), "string", 3)
+                for _ in range(14):
+                    obs.tick(bb)
+                    task.tick(bb)
+                    if any(ep == "attack" for ep, _ in sim.write_calls):
+                        break
+                self.assertEqual(sim.inventory_counts.get("wooden_sword"), 1)
+                attacks = [req for ep, req in sim.write_calls if ep == "attack"]
+                self.assertEqual([(r["entity_id"], r["timeout"]) for r in attacks], [(503, 2000)])
+                self.assertFalse(any(ep == "move_to" for ep, _ in sim.write_calls))
+            finally:
+                client.close()
+                db.close()
+
     def test_surface_combat_skips_buried_and_recently_unreachable_mobs(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 68, 0.5))
         sim.give("stone_sword", 1)
