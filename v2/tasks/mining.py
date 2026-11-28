@@ -926,7 +926,8 @@ class MineResourceTask(Task):
                     )
 
         diamond_descent = self.item == "diamond" and self.target_y < fy <= 16
-        if diamond_descent:
+        iron_descent = self.item == "raw_iron" and self.target_y < fy <= 48
+        if diamond_descent or iron_descent:
             self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
 
         # 1c) Deep deepslate gate (target_y < 0 and fy >= 0)
@@ -1088,7 +1089,7 @@ class MineResourceTask(Task):
         depth = self.target_y
         if self._survey_ore is not None:
             vein_landing = self._survey_ore[1] + 1
-            depth = max(self.target_y, vein_landing) if diamond_descent else min(self.target_y, vein_landing)
+            depth = max(self.target_y, vein_landing) if diamond_descent or iron_descent else min(self.target_y, vein_landing)
         if fy > depth:
             for avoid_caves in cave_passes:
                 step_res = self._advance_tunnel_step(

@@ -353,6 +353,33 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_iron_descent_takes_an_upper_vein_for_one_ingot(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 40, 0.5))
+        sim.fill(-17, 13, -5, 16, 44, 5, "stone")
+        sim.fill(0, 40, 0, 0, 41, 0, "air")
+        sim.set_block(-9, 37, 1, "iron_ore")
+        sim.set_block(-10, 37, 1, "air")
+        sim.give("stone_pickaxe", 1)
+        sim.give("birch_log", 5)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "UpperIron", "w1")
+            client = MinecraftAgentClient(srv.base_url, "UpperIron", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(MineResourceTask(ctx, TaskCatalogue(), "raw_iron", 1))
+                for _ in range(45):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.inventory_counts.get("raw_iron"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("raw_iron", 0), 1)
+                self.assertGreaterEqual(sim.pos[1], 37)
+            finally:
+                client.close()
+                db.close()
+
     def test_iron_tunnel_descends_safely_to_observed_lower_vein(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.fill(-4, 3, -4, 4, 19, 17, "stone")
