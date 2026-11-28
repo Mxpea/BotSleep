@@ -4,11 +4,24 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import Coord3, FUEL_ITEMS, HAZARD_BLOCKS, LIQUID_BLOCKS, PICKAXE_TIERS, dist3
-from v2.primitives.base import PrimitiveContext
+from v2.domain import (
+    AIR_BLOCKS,
+    Coord3,
+    FUEL_ITEMS,
+    HAZARD_BLOCKS,
+    LEAF_BLOCKS,
+    LIQUID_BLOCKS,
+    NON_SOLID_BLOCKS,
+    PICKAXE_TIERS,
+    block_coord,
+    dist2_xz,
+    dist3,
+)
+from v2.gateway.world_proxy import ray_cells
+from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.container import ContainerPrimitive
 from v2.primitives.craft import CraftPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
@@ -28,6 +41,87 @@ from v2.tasks.surface import (
 
 _RAW_FOOD_INPUTS = frozenset({"beef", "porkchop", "mutton", "chicken", "potato"})
 _BATCH_SMELT_INPUTS = frozenset({"raw_iron", "raw_gold"}) | _RAW_FOOD_INPUTS
+_PORTABLE_STATION_SLOT = "owned_portable_stations"
+_PORTABLE_STATION_PICKUP_RANGE = 6.0
+_GROUNDED_TRUNK_BASES = frozenset({
+    "dirt",
+    "grass_block",
+    "podzol",
+    "mycelium",
+    "moss_block",
+    "mud",
+    "muddy_mangrove_roots",
+    "mangrove_roots",
+    "stone",
+    "deepslate",
+    "andesite",
+    "diorite",
+    "granite",
+    "tuff",
+    "sand",
+    "red_sand",
+    "coarse_dirt",
+    "rooted_dirt",
+    "gravel",
+    "clay",
+    "terracotta",
+    "snow_block",
+    "netherrack",
+})
+
+
+def _is_valid_trunk_ground(name: Optional[str]) -> bool:
+    if name is None or name in (AIR_BLOCKS | LEAF_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | NON_SOLID_BLOCKS):
+        return False
+    return name in _GROUNDED_TRUNK_BASES or name in OVERWORLD_LOG_TYPES or name.endswith("_log")
+
+
+def _load_owned_stations(bb: Blackboard, db: Any) -> Dict[str, Dict[str, Any]]:
+    """Read owned_portable_stations from Blackboard, hydrating once from DB checkpoint if present."""
+    raw = bb.get(_PORTABLE_STATION_SLOT)
+    if raw is None and db is not None and hasattr(db, "load_checkpoint"):
+        saved = db.load_checkpoint(_PORTABLE_STATION_SLOT)
+        if isinstance(saved, dict):
+            raw = saved
+            bb.set(_PORTABLE_STATION_SLOT, dict(saved), writer="portable_stations")
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for kind, rec in raw.items():
+        if isinstance(rec, dict) and isinstance(rec.get("dim"), str):
+            pos = rec.get("pos")
+            if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                out[str(kind)] = {"dim": str(rec["dim"]), "pos": [int(pos[0]), int(pos[1]), int(pos[2])]}
+    return out
+
+
+def _get_owned_station_pos(bb: Blackboard, db: Any, kind: str) -> Optional[Coord3]:
+    stations = _load_owned_stations(bb, db)
+    rec = stations.get(kind)
+    if not isinstance(rec, dict) or rec.get("dim") != bb.dimension:
+        return None
+    pos = rec.get("pos")
+    if isinstance(pos, (list, tuple)) and len(pos) == 3:
+        return (int(pos[0]), int(pos[1]), int(pos[2]))
+    return None
+
+
+def _save_owned_station(bb: Blackboard, db: Any, kind: str, dim: str, pos: Coord3, *, writer: str) -> None:
+    stations = _load_owned_stations(bb, db)
+    stations[kind] = {"dim": str(dim), "pos": [int(pos[0]), int(pos[1]), int(pos[2])]}
+    bb.set(_PORTABLE_STATION_SLOT, stations, writer=writer)
+    if db is not None and hasattr(db, "save_checkpoint"):
+        db.save_checkpoint(_PORTABLE_STATION_SLOT, stations)
+
+
+def _clear_owned_station(bb: Blackboard, db: Any, kind: str, *, writer: str) -> None:
+    stations = _load_owned_stations(bb, db)
+    if kind not in stations:
+        return
+    stations.pop(kind, None)
+    bb.set(_PORTABLE_STATION_SLOT, stations, writer=writer)
+    if db is not None and hasattr(db, "save_checkpoint"):
+        db.save_checkpoint(_PORTABLE_STATION_SLOT, stations)
 
 
 def _has_pickaxe_tier(counts: Dict[str, int], required: str) -> bool:
@@ -81,6 +175,7 @@ class SmeltItemTask(Task):
         self._container = ContainerPrimitive(ctx)
         self._place = PlaceBuildPrimitive(ctx)
         self._nav = NavigatePrimitive(ctx)
+        self._dig = DigCollectPrimitive(ctx)
         self._last_window: Optional[Dict[str, Any]] = None
         self._last_window_pos: Optional[Coord3] = None
         self._last_window_at: float = 0.0
@@ -88,6 +183,7 @@ class SmeltItemTask(Task):
         self._placed_furnace_pos: Optional[Coord3] = None
         self._awaiting_placed_furnace: bool = False
         self._furnace_pickup_attempted: bool = False
+        self._furnace_pickup_failures: int = 0
         self._batch_mine_active: bool = False
         self._batch_mine_done: bool = False
         self._furnace_landmark_exhausted: bool = False
@@ -98,22 +194,75 @@ class SmeltItemTask(Task):
         self._initial_near_check_done: bool = False
 
     def _should_pickup_placed_furnace(self, bb: Blackboard) -> bool:
-        if self._placed_furnace_pos is None or self._furnace_pickup_attempted:
+        if self._furnace_pickup_attempted:
+            return False
+        p = self._placed_furnace_pos or _get_owned_station_pos(bb, self.ctx.gateway.db, "furnace")
+        if p is None:
             return False
         if bb.inventory_counts.get("furnace", 0) != 0:
             return False
-        if not any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS):
+        if not any(bb.inventory_counts.get(pk, 0) > 0 for pk in PICKAXE_TIERS):
             return False
-        p = self._placed_furnace_pos
-        if dist3(bb.pos, (p[0] + 0.5, p[1] + 0.5, p[2] + 0.5)) > 5.0:
-            return False
-        win = self._last_window if self._last_window_pos == p else None
-        if win is None or _section_count(win, "input") != 0 or _section_count(win, "output") != 0:
+        if dist3(bb.pos, (p[0] + 0.5, p[1] + 0.5, p[2] + 0.5)) > _PORTABLE_STATION_PICKUP_RANGE:
             return False
         ent = self.ctx.gateway.peek_block(bb.dimension, p)
-        if ent is not None and ent.name != "furnace":
+        if ent is not None and not ent.must_reverify and ent.name != "furnace":
+            return False
+        win = self._last_window if self._last_window_pos == p else None
+        if win is not None and (_section_count(win, "input") != 0 or _section_count(win, "output") != 0):
             return False
         return True
+
+    def _clear_placed_furnace_record(self, bb: Blackboard, pos: Coord3) -> None:
+        _clear_owned_station(bb, self.ctx.gateway.db, "furnace", writer="smelt")
+        if bb.get("last_furnace_anchor") == pos:
+            bb.set("last_furnace_anchor", None, writer="smelt")
+        self._placed_furnace_pos = None
+        self._furnace_pickup_attempted = True
+
+    def _recover_placed_furnace_on_finish(self, bb: Blackboard) -> str:
+        p = self._placed_furnace_pos or _get_owned_station_pos(bb, self.ctx.gateway.db, "furnace")
+        if p is None:
+            return "COMPLETED"
+        self._placed_furnace_pos = p
+        ent = self.ctx.gateway.get_block(bb.dimension, p, allow_fetch=True)
+        if ent is None or ent.name != "furnace":
+            self._clear_placed_furnace_record(bb, p)
+            return "COMPLETED"
+        win = self._last_window if self._last_window_pos == p else None
+        if win is None:
+            view = self._container.inspect_window(bb, p)
+            if view.status == "OK":
+                self._last_window = self._extract_window(view.details)
+                self._last_window_pos = p
+                self._last_window_at = time.monotonic()
+                return "RUNNING"
+            if view.status == "PROGRESSED":
+                return "RUNNING"
+            if view.status == "UNKNOWN":
+                return "UNKNOWN"
+            self._furnace_pickup_attempted = True
+            return "COMPLETED"
+        if _section_count(win, "input") != 0 or _section_count(win, "output") != 0:
+            self._furnace_pickup_attempted = True
+            return "COMPLETED"
+        out = self._dig.dig_block(bb, p, collect=True)
+        if out.status == "OK":
+            self._clear_placed_furnace_record(bb, p)
+            return "COMPLETED"
+        if out.status == "PROGRESSED":
+            return "RUNNING"
+        if out.status == "UNKNOWN":
+            return "UNKNOWN"
+        ent_after = self.ctx.gateway.get_block(bb.dimension, p, allow_fetch=True)
+        if ent_after is None or ent_after.name != "furnace":
+            self._clear_placed_furnace_record(bb, p)
+            return "COMPLETED"
+        self._furnace_pickup_failures += 1
+        if self._furnace_pickup_failures >= 2 or out.reason == "blacklisted_unreachable":
+            self._furnace_pickup_attempted = True
+            return "COMPLETED"
+        return "RUNNING"
 
     def is_finished(self, bb: Blackboard) -> bool:
         return bb.inventory_counts.get(self.output_item, 0) >= self.count and not self._should_pickup_placed_furnace(bb)
@@ -148,31 +297,14 @@ class SmeltItemTask(Task):
             bb.last_failure_reason = f"no_smelt_rule:{self.output_item}"
             return "FAILED_LOCAL"
 
+        if self._placed_furnace_pos is None:
+            self._placed_furnace_pos = _get_owned_station_pos(bb, self.ctx.gateway.db, "furnace")
+
         have = bb.inventory_counts.get(self.output_item, 0)
         missing = max(0, self.count - have)
         if missing == 0:
             if self._should_pickup_placed_furnace(bb):
-                p = self._placed_furnace_pos
-                assert p is not None
-                self._furnace_pickup_attempted = True
-                self._placed_furnace_pos = None
-                ent = self.ctx.gateway.get_block(bb.dimension, p, allow_fetch=True)
-                if ent is not None and ent.name == "furnace":
-                    out = self.ctx.execute_write(
-                        bb,
-                        "dig",
-                        {"pos": list(p), "collect": True},
-                        lambda _p=p: self.ctx.client.dig(list(_p), collect=True),
-                        unknown_center=p,
-                        record_unreachable_action="dig",
-                    )
-                    if out.status == "OK":
-                        self.ctx.gateway.write_through_dig(bb.dimension, p)
-                        if bb.get("last_furnace_anchor") == p:
-                            bb.set("last_furnace_anchor", None, writer="smelt")
-                        return "COMPLETED"
-                    if out.status == "UNKNOWN":
-                        return "UNKNOWN"
+                return self._recover_placed_furnace_on_finish(bb)
             return "COMPLETED"
 
         raw_have = bb.inventory_counts.get(smelt.input_item, 0)
@@ -253,6 +385,19 @@ class SmeltItemTask(Task):
         # 1) Check placed furnaces within 16m (reuse 24m landmark or place/craft) ONLY once ready or active batch exists
         furnaces = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=16, limit=6)
         if not furnaces:
+            if (
+                self._placed_furnace_pos is not None
+                and dist3(
+                    bb.pos,
+                    (self._placed_furnace_pos[0] + 0.5, self._placed_furnace_pos[1] + 0.5, self._placed_furnace_pos[2] + 0.5),
+                ) <= 14.0
+            ):
+                ent_f = self.ctx.gateway.get_block(bb.dimension, self._placed_furnace_pos, allow_fetch=True)
+                if ent_f is None or ent_f.name != "furnace":
+                    _clear_owned_station(bb, self.ctx.gateway.db, "furnace", writer="smelt")
+                    if bb.get("last_furnace_anchor") == self._placed_furnace_pos:
+                        bb.set("last_furnace_anchor", None, writer="smelt")
+                    self._placed_furnace_pos = None
             if not self._furnace_landmark_exhausted:
                 anchor = load_anchor_landmark(self.ctx.gateway.db, bb, "last_furnace_anchor", "furnace", writer="smelt")
                 if (
@@ -294,6 +439,7 @@ class SmeltItemTask(Task):
                         placed: Coord3 = (int(raw_pos[0]), int(raw_pos[1]), int(raw_pos[2]))
                         self._placed_furnace_pos = placed
                         save_anchor_landmark(self.ctx.gateway.db, bb, "last_furnace_anchor", "furnace", placed, writer="smelt")
+                        _save_owned_station(bb, self.ctx.gateway.db, "furnace", bb.dimension, placed, writer="smelt")
                     else:
                         self._awaiting_placed_furnace = True
                 return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
@@ -304,6 +450,7 @@ class SmeltItemTask(Task):
         if self._awaiting_placed_furnace and self._placed_furnace_pos is None:
             self._placed_furnace_pos = fpos
             self._awaiting_placed_furnace = False
+            _save_owned_station(bb, self.ctx.gateway.db, "furnace", bb.dimension, fpos, writer="smelt")
         save_anchor_landmark(self.ctx.gateway.db, bb, "last_furnace_anchor", "furnace", fpos, writer="smelt")
         now = time.monotonic()
 
@@ -427,11 +574,13 @@ class SmeltItemTask(Task):
         return "RUNNING" if load_out.status == "PROGRESSED" else load_out.status
 
     def stop(self, bb: Blackboard) -> None:
+        self._dig.clear_cache()
         self._last_window = None
         self._last_window_pos = None
         self._placed_furnace_pos = None
         self._awaiting_placed_furnace = False
         self._furnace_pickup_attempted = False
+        self._furnace_pickup_failures = 0
         self._batch_mine_active = False
         self._batch_mine_done = False
         self._furnace_landmark_exhausted = False
@@ -467,19 +616,56 @@ class AcquireItemTask(Task):
         self._fluid = FluidPrimitive(ctx)
         self._placed_table_pos: Optional[Coord3] = None
         self._table_pickup_attempted: bool = False
+        self._table_pickup_failures: int = 0
+        self._reentry_checked: bool = False
+        self._trunk_base: Optional[Coord3] = None
+        self._trunk_step3_done: bool = False
+        self._trunk_step3_attempts: int = 0
+        self._trunk_failures: int = 0
+        self._exhausted_trunks: Set[Tuple[int, int]] = set()
 
     def _should_pickup_placed_table(self, bb: Blackboard) -> bool:
-        if self._depth != 0 or self._table_pickup_attempted or self._placed_table_pos is None:
+        if self._table_pickup_attempted:
+            return False
+        p = self._placed_table_pos or _get_owned_station_pos(bb, self.ctx.gateway.db, "crafting_table")
+        if p is None:
             return False
         if bb.inventory_counts.get("crafting_table", 0) != 0:
             return False
-        p = self._placed_table_pos
-        if dist3(bb.pos, (p[0] + 0.5, p[1] + 0.5, p[2] + 0.5)) > 5.0:
+        if dist3(bb.pos, (p[0] + 0.5, p[1] + 0.5, p[2] + 0.5)) > _PORTABLE_STATION_PICKUP_RANGE:
             return False
         ent = self.ctx.gateway.peek_block(bb.dimension, p)
-        if ent is not None and ent.name != "crafting_table":
+        if ent is not None and not ent.must_reverify and ent.name != "crafting_table":
             return False
         return True
+
+    def _clear_placed_table_record(self, bb: Blackboard) -> None:
+        _clear_owned_station(bb, self.ctx.gateway.db, "crafting_table", writer="acquire")
+        self._placed_table_pos = None
+        self._table_pickup_attempted = True
+
+    def _pickup_table_at(self, bb: Blackboard, pos: Coord3, *, return_on_ok: str) -> str:
+        ent = self.ctx.gateway.get_block(bb.dimension, pos, allow_fetch=True)
+        if ent is None or ent.name != "crafting_table":
+            self._clear_placed_table_record(bb)
+            return return_on_ok
+        out = self._dig.dig_block(bb, pos, collect=True)
+        if out.status == "OK":
+            self._clear_placed_table_record(bb)
+            return return_on_ok
+        if out.status == "PROGRESSED":
+            return "RUNNING"
+        if out.status == "UNKNOWN":
+            return "UNKNOWN"
+        ent_after = self.ctx.gateway.get_block(bb.dimension, pos, allow_fetch=True)
+        if ent_after is None or ent_after.name != "crafting_table":
+            self._clear_placed_table_record(bb)
+            return return_on_ok
+        self._table_pickup_failures += 1
+        if self._table_pickup_failures >= 2 or out.reason == "blacklisted_unreachable":
+            self._table_pickup_attempted = True
+            return return_on_ok
+        return "RUNNING"
 
     def is_finished(self, bb: Blackboard) -> bool:
         return bb.inventory_counts.get(self.item, 0) >= self.count and not self._should_pickup_placed_table(bb)
@@ -488,6 +674,13 @@ class AcquireItemTask(Task):
         self._dig.clear_cache()
         self._placed_table_pos = None
         self._table_pickup_attempted = False
+        self._table_pickup_failures = 0
+        self._reentry_checked = False
+        self._trunk_base = None
+        self._trunk_step3_done = False
+        self._trunk_step3_attempts = 0
+        self._trunk_failures = 0
+        self._exhausted_trunks.clear()
         super().stop(bb)
 
     def _acquire_liquid_bucket(self, bb: Blackboard, liquid_name: str) -> str:
@@ -530,6 +723,348 @@ class AcquireItemTask(Task):
             return "RUNNING"
         return out.status
 
+    def _dig_reachable_log(self, bb: Blackboard, target: Coord3) -> ActionOutcome:
+        """Dig an in-reach log without letting close-approach climb or pillar toward elevated Y."""
+        fx, fy, fz = block_coord(bb.pos)
+        center_xz = (target[0] + 0.5, bb.pos[1], target[2] + 0.5)
+        if target[1] > fy + 1 or dist2_xz(bb.pos, center_xz) <= 1.8:
+            self._dig._close_approach_attempts[(bb.dimension, target)] = self._dig.MAX_CLOSE_APPROACH_ATTEMPTS
+        return self._dig.dig_block(bb, target, collect=True)
+
+    def _try_clear_trunk_leaf_occluder(
+        self,
+        bb: Blackboard,
+        trunk_base: Coord3,
+        target: Coord3,
+        *,
+        ray_only: bool = False,
+    ) -> Optional[ActionOutcome]:
+        """Clear a single same-level/eye-level lateral leaf blocking trunk approach or sight (never canopy/pillar)."""
+        if bb.writes_this_tick >= 1:
+            return None
+        fx, fy, fz = block_coord(bb.pos)
+        tx, base_y, tz = trunk_base
+        allowed_y = {fy, fy + 1, base_y, base_y + 1}
+        under_feet = (fx, fy - 1, fz)
+        protected = set(bb.get("protected_cells") or ())
+        eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
+
+        cands: List[Coord3] = []
+        seen: Set[Coord3] = set()
+
+        def _push(c: Coord3) -> None:
+            if c in seen or c in {target, (fx, fy, fz), (fx, fy + 1, fz), under_feet} or c in protected:
+                return
+            if c[1] not in allowed_y:
+                return
+            if dist3(eye, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) > 4.4:
+                return
+            seen.add(c)
+            cands.append(c)
+
+        for c in ray_cells(eye, (target[0] + 0.5, target[1] + 0.5, target[2] + 0.5)):
+            _push(c)
+        for c in ray_cells((bb.pos[0], bb.pos[1] + 0.6, bb.pos[2]), (tx + 0.5, float(base_y) + 0.6, tz + 0.5)):
+            _push(c)
+        if not ray_only:
+            for cy in (fy + 1, fy, base_y + 1, base_y):
+                for ox, oz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    _push((fx + ox, cy, fz + oz))
+                    _push((tx + ox, cy, tz + oz))
+
+        if not cands:
+            return None
+        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, cands, max_age=5.0)
+        for c in cands:
+            if self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "dig"):
+                continue
+            ent = fetched.get(c)
+            if ent is not None and ent.name in LEAF_BLOCKS:
+                out = self.ctx.execute_write(
+                    bb,
+                    "dig",
+                    {"pos": list(c), "collect": False},
+                    lambda _c=c: self.ctx.client.dig(list(_c), collect=False),
+                    unknown_center=c,
+                    record_unreachable_action="dig",
+                )
+                if out.status == "OK":
+                    self.ctx.gateway.write_through_dig(bb.dimension, c)
+                return out
+        return None
+
+    def _select_grounded_trunk(self, bb: Blackboard) -> Tuple[Optional[Coord3], bool]:
+        """Step 1: scan overworld logs, group by (x, z), filter near-ground solid-base trunks, pick nearest."""
+        rows = self.ctx.gateway.scan_blocks(bb.dimension, list(OVERWORLD_LOG_TYPES), radius=32, limit=64)
+        if not rows:
+            return None, False
+
+        protected = set(bb.get("protected_cells") or ())
+        columns: Dict[Tuple[int, int], Tuple[int, bool]] = {}
+        for row in rows:
+            pos = row.get("pos")
+            if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+                continue
+            c = (int(pos[0]), int(pos[1]), int(pos[2]))
+            if c in protected:
+                continue
+            col = (c[0], c[2])
+            if col in self._exhausted_trunks:
+                continue
+            is_target_species = str(row.get("name") or "") == self.item
+            prev = columns.get(col)
+            if prev is None:
+                columns[col] = (c[1], is_target_species)
+            else:
+                columns[col] = (min(prev[0], c[1]), prev[1] or is_target_species)
+
+        _, fy, _ = block_coord(bb.pos)
+        near_ground_cols: List[Tuple[int, int, int, bool]] = []
+        for (tx, tz), (base_y, has_species) in columns.items():
+            if abs(base_y - fy) > 4:
+                continue
+            if (
+                self.ctx.gateway.unreachable.is_blocked(bb.dimension, (tx, base_y, tz), "dig")
+                and self.ctx.gateway.unreachable.is_blocked(bb.dimension, (tx, base_y + 1, tz), "dig")
+            ):
+                continue
+            near_ground_cols.append((tx, base_y, tz, has_species))
+
+        if not near_ground_cols:
+            return None, True
+
+        ground_coords = [(tx, base_y - 1, tz) for tx, base_y, tz, _ in near_ground_cols]
+        ground_map = self.ctx.gateway.prefetch_blocks(bb.dimension, ground_coords, max_age=10.0)
+        grounded: List[Tuple[int, float, Coord3]] = []
+        for tx, base_y, tz, has_species in near_ground_cols:
+            g_ent = ground_map.get((tx, base_y - 1, tz))
+            if _is_valid_trunk_ground(g_ent.name if g_ent is not None else None):
+                hdist = math.hypot((tx + 0.5) - bb.pos[0], (tz + 0.5) - bb.pos[2])
+                grounded.append((0 if has_species else 1, hdist, (tx, base_y, tz)))
+
+        if not grounded:
+            return None, True
+        grounded.sort(key=lambda item: (item[0], item[1]))
+        return grounded[0][2], True
+
+    def _collect_reachable_trunk_logs(self, bb: Blackboard, trunk_base: Coord3) -> List[Coord3]:
+        """Step 4: gather bottom-up reachable logs in (tx, base_y+2..+6, tz) and attached 2x2/low-branch logs."""
+        tx, base_y, tz = trunk_base
+        box_coords = [
+            (tx + dx, y, tz + dz)
+            for y in range(base_y, base_y + 7)
+            for dx in (-1, 0, 1)
+            for dz in (-1, 0, 1)
+        ]
+        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, box_coords, max_age=15.0)
+        all_logs = {
+            c
+            for c in box_coords
+            if (ent := fetched.get(c)) is not None and ent.name in OVERWORLD_LOG_TYPES
+        }
+        if not all_logs:
+            return []
+
+        # Seed connectivity from trunk column (tx, base_y..base_y+6, tz) or any base_y..base_y+1 logs
+        seeds = {c for c in all_logs if (c[0], c[2]) == (tx, tz) or c[1] <= base_y + 2}
+        attached: Set[Coord3] = set(seeds)
+        frontier: List[Coord3] = list(seeds)
+        while frontier:
+            cur = frontier.pop()
+            for nb in all_logs:
+                if nb in attached:
+                    continue
+                if abs(nb[0] - cur[0]) <= 1 and abs(nb[1] - cur[1]) <= 1 and abs(nb[2] - cur[2]) <= 1:
+                    attached.add(nb)
+                    frontier.append(nb)
+
+        fx, fy, fz = block_coord(bb.pos)
+        under_feet = (fx, fy - 1, fz)
+        protected = set(bb.get("protected_cells") or ())
+        eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
+        reachable = [
+            c
+            for c in attached
+            if c != under_feet
+            and c not in protected
+            and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "dig")
+            and dist3(eye, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) <= 4.4
+        ]
+        reachable.sort(
+            key=lambda c: (
+                c[1],
+                0 if (c[0], c[2]) == (tx, tz) else 1,
+                dist3(eye, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)),
+            )
+        )
+        return reachable
+
+    def _harvest_surface_logs(self, bb: Blackboard, gather: Any) -> Optional[str]:
+        """4-step deterministic grounded tree-trunk harvesting; returns None to fall back on non-grounded fixtures."""
+        drop_out = self._dig.pickup_pending_drop(bb)
+        if drop_out is not None and drop_out.status in {"OK", "PROGRESSED", "UNKNOWN"}:
+            return "UNKNOWN" if drop_out.status == "UNKNOWN" else "RUNNING"
+        if bb.writes_this_tick >= 1 and drop_out is not None:
+            return drop_out.status
+
+        for _ in range(2):
+            if bb.writes_this_tick >= 1:
+                return "RUNNING"
+            if self._trunk_base is None:
+                base, any_rows = self._select_grounded_trunk(bb)
+                if base is None:
+                    if not any_rows:
+                        return self.run_child(
+                            bb,
+                            ExploreUntilTask(
+                                self.ctx,
+                                lambda _bb, gw, _types=list(OVERWORLD_LOG_TYPES): bool(
+                                    gw.scan_blocks(_bb.dimension, _types, radius=24, limit=4)
+                                ),
+                                name=f"find_{self.item}",
+                            ),
+                        )
+                    return None
+                self._trunk_base = base
+                self._trunk_step3_done = False
+                self._trunk_step3_attempts = 0
+                self._trunk_failures = 0
+
+            tx, base_y, tz = self._trunk_base
+            if bb.pos[1] > base_y + 1.5:
+                self._exhausted_trunks.add((tx, tz))
+                self._trunk_base = None
+                continue
+
+            fx, fy, fz = block_coord(bb.pos)
+            under_feet = (fx, fy - 1, fz)
+            protected = set(bb.get("protected_cells") or ())
+            eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
+
+            # Step 2: dig bottom 2 blocks (tx, base_y, tz) then (tx, base_y + 1, tz)
+            bottom_cells = [(tx, base_y, tz), (tx, base_y + 1, tz)]
+            bottom_map = self.ctx.gateway.prefetch_blocks(bb.dimension, bottom_cells, max_age=15.0)
+            bottom_target: Optional[Coord3] = None
+            for bc in bottom_cells:
+                if bc == under_feet or bc in protected or self.ctx.gateway.unreachable.is_blocked(bb.dimension, bc, "dig"):
+                    continue
+                ent = bottom_map.get(bc)
+                if ent is not None and ent.name in OVERWORLD_LOG_TYPES:
+                    bottom_target = bc
+                    break
+
+            if bottom_target is not None:
+                t_center = (bottom_target[0] + 0.5, bottom_target[1] + 0.5, bottom_target[2] + 0.5)
+                if dist3(eye, t_center) > 4.4:
+                    nav = self._dig._nav.step_to(bb, (tx + 0.5, float(base_y), tz + 0.5), tolerance=2.2, xz_only=True)
+                    if nav.status == "UNKNOWN":
+                        return "UNKNOWN"
+                    if nav.status == "PROGRESSED":
+                        if nav.reason == "pillar_jump_launch" or bb.pos[1] > base_y + 1.5:
+                            self._exhausted_trunks.add((tx, tz))
+                            self._trunk_base = None
+                            return "RUNNING"
+                        if nav.action == "move_to_fallback_3d" and bb.writes_this_tick == 0:
+                            leaf_out = self._try_clear_trunk_leaf_occluder(bb, (tx, base_y, tz), bottom_target)
+                            if leaf_out is not None:
+                                return "UNKNOWN" if leaf_out.status == "UNKNOWN" else "RUNNING"
+                        return "RUNNING"
+                    if nav.status == "FAILED_LOCAL":
+                        leaf_out = self._try_clear_trunk_leaf_occluder(bb, (tx, base_y, tz), bottom_target)
+                        if leaf_out is not None:
+                            return "UNKNOWN" if leaf_out.status == "UNKNOWN" else "RUNNING"
+                        self._trunk_failures += 1
+                        if self._trunk_failures >= 2:
+                            self._exhausted_trunks.add((tx, tz))
+                            self._trunk_base = None
+                            if bb.writes_this_tick >= 1:
+                                return "RUNNING"
+                            continue
+                        return "RUNNING"
+                    if bb.writes_this_tick >= 1:
+                        return "RUNNING"
+
+                leaf_ray = self._try_clear_trunk_leaf_occluder(bb, (tx, base_y, tz), bottom_target, ray_only=True)
+                if leaf_ray is not None:
+                    return "UNKNOWN" if leaf_ray.status == "UNKNOWN" else "RUNNING"
+                out = self._dig_reachable_log(bb, bottom_target)
+                if out.status == "OK":
+                    self._trunk_failures = 0
+                    self.local_failures = 0
+                    return "RUNNING"
+                if out.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if out.status == "PROGRESSED" or bb.writes_this_tick >= 1:
+                    return "RUNNING"
+                leaf_out = self._try_clear_trunk_leaf_occluder(bb, (tx, base_y, tz), bottom_target)
+                if leaf_out is not None:
+                    return "UNKNOWN" if leaf_out.status == "UNKNOWN" else "RUNNING"
+                self._trunk_failures += 1
+                if self._trunk_failures >= 2 or out.reason == "blacklisted_unreachable":
+                    self._exhausted_trunks.add((tx, tz))
+                    self._trunk_base = None
+                    continue
+                return "RUNNING"
+
+            # Step 3: step to trunk base (tx + 0.5, float(base_y), tz + 0.5) with tolerance=1.2
+            approach_pos = (tx + 0.5, float(base_y), tz + 0.5)
+            if not self._trunk_step3_done and dist3(bb.pos, approach_pos) > 1.2:
+                self._trunk_step3_attempts += 1
+                nav = self._dig._nav.step_to(bb, approach_pos, tolerance=1.2)
+                if nav.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if nav.status == "PROGRESSED":
+                    if nav.reason == "pillar_jump_launch" or bb.pos[1] > base_y + 1.5:
+                        self._trunk_step3_done = True
+                    return "RUNNING"
+                if nav.status == "FAILED_LOCAL":
+                    if bb.writes_this_tick >= 1:
+                        if self._trunk_step3_attempts >= 2:
+                            self._trunk_step3_done = True
+                        return "RUNNING"
+                    leaf_out = self._try_clear_trunk_leaf_occluder(bb, (tx, base_y, tz), (tx, base_y, tz))
+                    if leaf_out is not None:
+                        return "UNKNOWN" if leaf_out.status == "UNKNOWN" else "RUNNING"
+                    if self._trunk_step3_attempts >= 2:
+                        self._trunk_step3_done = True
+                    else:
+                        return "RUNNING"
+                if nav.status == "OK":
+                    self._trunk_step3_done = True
+                    if bb.writes_this_tick >= 1:
+                        return "RUNNING"
+            else:
+                self._trunk_step3_done = True
+
+            # Step 4: look up & dig all reachable logs from bottom up within eye_dist <= 4.4
+            reachable = self._collect_reachable_trunk_logs(bb, (tx, base_y, tz))
+            if not reachable:
+                self._exhausted_trunks.add((tx, tz))
+                self._trunk_base = None
+                continue
+
+            target = reachable[0]
+            out = self._dig_reachable_log(bb, target)
+            if out.status == "OK":
+                self._trunk_failures = 0
+                self.local_failures = 0
+                return "RUNNING"
+            if out.status == "UNKNOWN":
+                return "UNKNOWN"
+            if out.status == "PROGRESSED" or bb.writes_this_tick >= 1:
+                return "RUNNING"
+            leaf_out = self._try_clear_trunk_leaf_occluder(bb, (tx, base_y, tz), target)
+            if leaf_out is not None:
+                return "UNKNOWN" if leaf_out.status == "UNKNOWN" else "RUNNING"
+            self._trunk_failures += 1
+            if self._trunk_failures >= 2 or out.reason == "blacklisted_unreachable":
+                self._exhausted_trunks.add((tx, tz))
+                self._trunk_base = None
+                continue
+            return "RUNNING"
+
+        return None
+
     def on_tick(self, bb: Blackboard) -> str:
         if self._depth > 10:
             bb.last_failure_reason = f"recursion_depth_exceeded:{self.item}"
@@ -538,27 +1073,44 @@ class AcquireItemTask(Task):
         have = bb.inventory_counts.get(self.item, 0)
         if have >= self.count:
             if self._should_pickup_placed_table(bb):
-                p = self._placed_table_pos
-                assert p is not None
-                self._table_pickup_attempted = True
-                self._placed_table_pos = None
-                ent = self.ctx.gateway.get_block(bb.dimension, p, allow_fetch=True)
-                if ent is not None and ent.name == "crafting_table":
-                    out = self._craft.ctx.execute_write(
-                        bb,
-                        "dig",
-                        {"pos": list(p), "collect": True},
-                        lambda _p=p: self._craft.ctx.client.dig(list(_p), collect=True),
-                        unknown_center=p,
-                        record_unreachable_action="dig",
-                    )
-                    if out.status == "OK":
-                        self.ctx.gateway.write_through_dig(bb.dimension, p)
-                        return "COMPLETED"
-                    if out.status == "UNKNOWN":
-                        return "UNKNOWN"
+                p = self._placed_table_pos or _get_owned_station_pos(bb, self.ctx.gateway.db, "crafting_table")
+                if p is not None:
+                    self._placed_table_pos = p
+                    return self._pickup_table_at(bb, p, return_on_ok="COMPLETED")
             return "COMPLETED"
         missing = self.count - have
+
+        if (
+            not self._reentry_checked
+            and self._active_child is None
+            and self._placed_table_pos is None
+            and not self._table_pickup_attempted
+            and bb.inventory_counts.get("crafting_table", 0) == 0
+        ):
+            owned_table = _get_owned_station_pos(bb, self.ctx.gateway.db, "crafting_table")
+            if (
+                owned_table is not None
+                and dist3(bb.pos, (owned_table[0] + 0.5, owned_table[1] + 0.5, owned_table[2] + 0.5)) <= _PORTABLE_STATION_PICKUP_RANGE
+            ):
+                rec_reentry = self.catalogue.get_best_recipe(self.item, bb.inventory_counts)
+                ready_for_table_craft = False
+                if (
+                    rec_reentry is not None
+                    and rec_reentry.needs_table
+                    and self.item not in self.catalogue.gathering
+                    and self.item not in self.catalogue.smelting
+                ):
+                    batches_re = math.ceil(missing / rec_reentry.output_count)
+                    ready_for_table_craft = all(
+                        bb.inventory_counts.get(ing, 0) >= per_b * batches_re
+                        for ing, per_b in rec_reentry.ingredients.items()
+                    )
+                if ready_for_table_craft:
+                    self._placed_table_pos = owned_table
+                    self._reentry_checked = True
+                else:
+                    return self._pickup_table_at(bb, owned_table, return_on_ok="RUNNING")
+        self._reentry_checked = True
 
         # 1) Special fluid buckets
         if self.item == "water_bucket":
@@ -584,6 +1136,10 @@ class AcquireItemTask(Task):
                     if near_log.status == "UNKNOWN":
                         return "UNKNOWN"
                 return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+            if self.item in OVERWORLD_LOG_TYPES:
+                trunk_status = self._harvest_surface_logs(bb, gather)
+                if trunk_status is not None:
+                    return trunk_status
             # Prioritize carried gravel place->dig loop for flint before hunting distant natural gravel!
             if self.item == "flint" and bb.inventory_counts.get("gravel", 0) >= 1:
                 near_out = self._dig.dig_nearest_of_types(bb, ("gravel",), radius=5, collect=True, max_dy=2.0)
@@ -596,7 +1152,7 @@ class AcquireItemTask(Task):
                         return "RUNNING"
             underground_ore = gather.preferred_y is not None and self.item != "obsidian" and bb.pos[1] < 54.0
             gather_radius = 6 if underground_ore else 32
-            max_dy = 2.0 if underground_ore else (4.0 if gather.preferred_y is not None else None)
+            max_dy = 2.0 if underground_ore else (4.0 if (gather.preferred_y is not None or self.item in OVERWORLD_LOG_TYPES) else None)
             ore_filter = None
             if gather.preferred_y is not None and self.item != "obsidian":
                 def ore_filter(c: Coord3) -> bool:
@@ -604,7 +1160,7 @@ class AcquireItemTask(Task):
                         (c[0] + dx, c[1] + dy, c[2] + dz)
                         for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
                     ]
-                    fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, nbrs, max_age=30.0)
+                    fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, nbrs, max_age=3.0)
                     return not any(
                         (ent := fetched.get(nb)) is not None and ent.name in (LIQUID_BLOCKS | HAZARD_BLOCKS)
                         for nb in nbrs
@@ -693,9 +1249,12 @@ class AcquireItemTask(Task):
                 if out.status == "OK":
                     raw_pos = out.details.get("pos") if isinstance(out.details, dict) else None
                     if isinstance(raw_pos, (list, tuple)) and len(raw_pos) == 3:
-                        self._placed_table_pos = (int(raw_pos[0]), int(raw_pos[1]), int(raw_pos[2]))
+                        placed_tbl: Optional[Coord3] = (int(raw_pos[0]), int(raw_pos[1]), int(raw_pos[2]))
                     else:
-                        self._placed_table_pos = self._craft.find_nearby_table(bb)
+                        placed_tbl = self._craft.find_nearby_table(bb)
+                    self._placed_table_pos = placed_tbl
+                    if placed_tbl is not None:
+                        _save_owned_station(bb, self.ctx.gateway.db, "crafting_table", bb.dimension, placed_tbl, writer="acquire")
                 return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
 
         # All prerequisites met -> execute ONE craft action
