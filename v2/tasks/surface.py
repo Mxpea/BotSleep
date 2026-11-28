@@ -18,6 +18,7 @@ from v2.domain import (
     SOFT_OCCLUDERS,
     WATER_BLOCKS,
     block_coord,
+    dist2_xz,
     dist3,
     pick_best_item,
 )
@@ -222,6 +223,22 @@ class ReturnToSurfaceTask(Task):
             return True
         return False
 
+    def _relay_starts_downhill(self, bb: Blackboard, anchor: Coord3) -> bool:
+        x, y, z = block_coord(bb.pos)
+        if anchor[1] - y < 8 or dist2_xz(bb.pos, anchor) <= 22:
+            return False
+        dx, dz = max(self._dirs, key=lambda d: d[0] * (anchor[0] - x) + d[1] * (anchor[2] - z))
+        steps = [(x + dx * n, y - n, z + dz * n) for n in (1, 2)]
+        cells = [(sx, sy + dy, sz) for sx, sy, sz in steps for dy in (-1, 0, 1)]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+        for sx, sy, sz in steps:
+            floor = blocks.get((sx, sy - 1, sz))
+            if floor is None or floor.name in NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
+                return False
+            if any((e := blocks.get((sx, sy + dy, sz))) is None or e.name not in AIR_BLOCKS for dy in (0, 1)):
+                return False
+        return True
+
     def _follow_open_tread(self, bb: Blackboard, anchor: Coord3) -> Optional[str]:
         origin = block_coord(bb.pos)
         x, y, z = origin
@@ -265,6 +282,8 @@ class ReturnToSurfaceTask(Task):
             anchor = load_anchor_landmark(self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer="surface")
             if anchor is not None and dist3(bb.pos, anchor) <= 160.0:
                 anchor_center = (anchor[0] + 0.5, float(anchor[1]), anchor[2] + 0.5)
+                if not self._surface_relay_failed and self._relay_starts_downhill(bb, anchor):
+                    self._surface_relay_failed = True
                 if self._surface_relay_failed:
                     ascent = self._follow_open_tread(bb, anchor)
                     if ascent is not None:

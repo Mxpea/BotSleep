@@ -402,6 +402,30 @@ class TestMiningMemoryPlugAndDrops(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_ascent_follows_uphill_stairs_when_a_distant_exit_relays_downhill(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 42, 0.5))
+        sim.fill(-8, 30, -3, 5, 50, 3, "stone")
+        for x in range(-6, 4):
+            sim.fill(x, 42 + x, 0, x, 44 + x, 0, "air")
+        sim.give("wooden_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ReverseSlope", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ReverseSlope", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                task = ReturnToSurfaceTask(ctx)
+                db.save_landmark("overworld", "surface_entry", "latest", (-56, 79, 0))
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                with patch.object(task._nav, "step_to", wraps=task._nav.step_to) as nav:
+                    task.on_tick(bb)
+                self.assertEqual(nav.call_args.args[1], (1.5, 43.0, 0.5))
+                self.assertEqual(bb.writes_this_tick, 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_failed_surface_relay_uses_existing_uphill_treads(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.fill(-2, 14, -2, 12, 28, 2, "stone")
