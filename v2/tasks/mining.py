@@ -596,7 +596,8 @@ class MineResourceTask(Task):
                 continue
             level = -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY
             shallow_iron = self.item == "raw_iron" and max(0, y - 10) <= ore[1] < y - 1
-            if not (level or shallow_iron):
+            lower_diamond = self.item == "diamond" and max(self.target_y - 1, y - 12) <= ore[1] < y - 1
+            if not (level or shallow_iron or lower_diamond):
                 continue
             cost = dist3(origin, ore) + 0.5 * max(0, y - ore[1] - 1)
             if ore == self._survey_ore:
@@ -1064,9 +1065,13 @@ class MineResourceTask(Task):
             return detour_step
 
         # Probe from the normal mining band, using the same guarded staircase for a lower vein.
-        if fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal"):
+        diamond_descent = self.item == "diamond" and self.target_y < fy <= 16
+        if diamond_descent or (fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal")):
             self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
-        depth = min(self.target_y, self._survey_ore[1] + 1) if self._survey_ore is not None else self.target_y
+        depth = self.target_y
+        if self._survey_ore is not None:
+            vein_landing = self._survey_ore[1] + 1
+            depth = max(self.target_y, vein_landing) if diamond_descent else min(self.target_y, vein_landing)
         if fy > depth:
             for avoid_caves in cave_passes:
                 step_res = self._advance_tunnel_step(

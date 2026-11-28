@@ -16,6 +16,36 @@ from v2.tasks.mining import deep_mining_ready
 
 
 class TestDeepY53MiningAndDeepslate(unittest.TestCase):
+    def test_diamond_descent_turns_to_a_surveyed_vein_above_the_default_mining_level(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 6, 0.5))
+        sim.fill(-18, -14, -6, 15, 10, 9, "stone")
+        sim.fill(0, 6, 0, 0, 7, 0, "air")
+        sim.set_block(-12, -2, 3, "deepslate_diamond_ore")
+        sim.set_block(-13, -2, 3, "air")
+        for item, count in {"iron_pickaxe": 1, "stone_pickaxe": 1, "crafting_table": 1,
+                            "birch_log": 5, "torch": 6, "coal": 4}.items():
+            sim.give(item, count)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DescentDiamond", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DescentDiamond", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(MineResourceTask(ctx, TaskCatalogue(), "diamond", 1))
+                for _ in range(85):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.inventory_counts.get("diamond"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("diamond"), 1)
+                self.assertGreaterEqual(sim.pos[1], -3)
+                self.assertEqual(sim.block_name(0, 5, 0), "stone")
+            finally:
+                client.close()
+                db.close()
+
     def test_acquire_keeps_digging_the_tunnel_when_a_surveyed_vein_is_behind_rock(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.fill(-3, 12, -3, 8, 19, 3, "stone")
