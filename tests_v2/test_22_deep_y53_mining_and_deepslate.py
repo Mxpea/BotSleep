@@ -11,11 +11,45 @@ from v2.bt.blackboard import Blackboard
 from v2.gateway import VirtualWorldGateway
 from v2.kernel import MinecraftAgentClient, PendingTransactionJournal, UnifiedWorldDB
 from v2.primitives import PrimitiveContext
-from v2.tasks import EnterNetherTask, MineResourceTask, TaskCatalogue
+from v2.tasks import AcquireItemTask, EnterNetherTask, MineResourceTask, TaskCatalogue
 from v2.tasks.mining import deep_mining_ready
 
 
 class TestDeepY53MiningAndDeepslate(unittest.TestCase):
+    def test_acquire_keeps_digging_the_tunnel_when_a_surveyed_vein_is_behind_rock(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-3, 12, -3, 8, 19, 3, "stone")
+        sim.fill(0, 16, 0, 0, 17, 0, "air")
+        sim.set_block(5, 16, 0, "iron_ore")
+        sim.set_block(6, 16, 0, "air")
+        sim.give("stone_pickaxe", 1)
+        sim.give("coal", 4)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ApproachOre", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ApproachOre", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                ctx, cat = PrimitiveContext(gw, journal), TaskCatalogue()
+                root = AcquireItemTask(ctx, cat, "raw_iron", 1)
+                mine = MineResourceTask(ctx, cat, "raw_iron", 1)
+                mine._survey_ore = (5, 16, 0)
+                root._active_child = mine
+                rt.mount_goal(root)
+                rt.tick_once()
+                self.assertEqual(sim.write_calls[-1][0], "dig")
+                self.assertEqual(sim.write_calls[-1][1]["x"], 1)
+                for _ in range(20):
+                    rt.tick_once()
+                    if sim.inventory_counts.get("raw_iron"):
+                        break
+                self.assertGreaterEqual(sim.inventory_counts.get("raw_iron", 0), 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_level_tunnel_turns_toward_ore_without_rescanning_each_tick(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.fill(-4, 14, -4, 4, 19, 12, "stone")

@@ -39,7 +39,7 @@ class DigCollectPrimitive:
         self._vein_origin: Optional[Tuple[str, Tuple[float, float, float]]] = None
         self._last_collect_dig: Optional[Tuple[str, Coord3, int]] = None
         self._ignored_drop_keys: Set[str] = set()
-        self._requested_drop_attempts: Dict[str, int] = {}
+        self._requested_drop_attempts: Dict[str, Tuple[float, int, int]] = {}
         self._ore_support_attempted: Set[Tuple[str, Coord3]] = set()
         self._skip_upstream_collect_until: float = 0.0
 
@@ -88,10 +88,14 @@ class DigCollectPrimitive:
 
     def approach_requested_drop(self, bb: Blackboard, name: str) -> Optional[ActionOutcome]:
         """Approach a visible matching stack before spending resources on its recipe."""
-        for _, pos, key in self._extract_item_drops(bb, name):
-            attempts = self._requested_drop_attempts.get(key, 0)
-            if attempts < 6:
-                self._requested_drop_attempts[key] = attempts + 1
+        for distance, pos, key in self._extract_item_drops(bb, name):
+            if bb.pos[1] - pos[1] > 6 and self.ctx.gateway.unreachable.is_blocked(bb.dimension, block_coord(pos), "navigate"):
+                continue
+            best, stalled, total = self._requested_drop_attempts.get(key, (distance, 0, 0))
+            if best - distance >= 0.6:
+                best, stalled = distance, 0
+            if stalled < 6 and total < 14:
+                self._requested_drop_attempts[key] = (best, stalled + 1, total + 1)
                 return self._nav.step_to(bb, pos, tolerance=0.8, allow_floor_opening=True)
         return None
 
@@ -236,11 +240,17 @@ class DigCollectPrimitive:
             if material and under not in {(px, py, pz), (px, py + 1, pz)}:
                 floor = self.ctx.gateway.prefetch_blocks(bb.dimension, (under, below), max_age=3.0)
                 if all((block := floor.get(cell)) is not None and block.name in AIR_BLOCKS for cell in (under, below)):
-                    self._ore_support_attempted.add(key)
                     support = PlaceBuildPrimitive(self.ctx).place_at(bb, material, under)
                     if support.status == "UNKNOWN":
                         return support
-                    if support.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                    if support.status in {"OK", "PROGRESSED"}:
+                        return ActionOutcome("PROGRESSED", support.action, reason="ore_drop_support_attempt", details=support.details)
+                    lower = self.ctx.gateway.prefetch_blocks(bb.dimension, ((x, y - 3, z), (x, y - 4, z)), max_age=3.0)
+                    if all(block is not None and block.name in AIR_BLOCKS for block in lower.values()):
+                        self.ctx.gateway.unreachable.record_failure(bb.dimension, target, "dig", "unsupported_deep_ore")
+                        return ActionOutcome("PROGRESSED", support.action, reason="ore_support_deferred", details=support.details)
+                    self._ore_support_attempted.add(key)
+                    if bb.writes_this_tick:
                         return ActionOutcome("PROGRESSED", support.action, reason="ore_drop_support_attempt", details=support.details)
 
         if eye_dist > 4.4:

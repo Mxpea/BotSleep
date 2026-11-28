@@ -34,6 +34,65 @@ def _sync_bb(bb: Blackboard, sim: VirtualMcApiServer) -> None:
 
 
 class TestMiningMemoryPlugAndDrops(unittest.TestCase):
+    def test_nearer_iron_drop_keeps_its_pickup_attempts_while_distance_improves(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DropProgress", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DropProgress", "pass")
+            try:
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                primitive = DigCollectPrimitive(ctx)
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                near, far = [4.5, 12, 0.5], [5.5, -3, 0.5]
+                bb.entities = [{"id": n, "name": "item", "item": "raw_ironx1", "pos": p}
+                               for n, p in enumerate((near, far), 1)]
+                with patch.object(primitive._nav, "step_to",
+                                  return_value=ActionOutcome("PROGRESSED", "navigate")) as nav:
+                    for _ in range(5):
+                        primitive.approach_requested_drop(bb, "raw_iron")
+                    bb.status["pos"] = [2.5, 13, 0.5]
+                    for _ in range(6):
+                        primitive.approach_requested_drop(bb, "raw_iron")
+                        self.assertEqual(tuple(nav.call_args.args[1]), tuple(near))
+                    primitive.approach_requested_drop(bb, "raw_iron")
+                    self.assertEqual(tuple(nav.call_args.args[1]), tuple(far))
+                    for _ in range(2):
+                        ctx.gateway.unreachable.record_failure("overworld", (5, -3, 0), "navigate", "no_3d_path")
+                    self.assertIsNone(primitive.approach_requested_drop(bb, "raw_iron"))
+                    bb.status["pos"] = [5.5, -2, 0.5]
+                    primitive.approach_requested_drop(bb, "raw_iron")
+                    self.assertEqual(tuple(nav.call_args.args[1]), tuple(far))
+            finally:
+                client.close()
+                db.close()
+
+    def test_deep_unsupported_ore_survives_failed_scaffold_placement(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+        sim.fill(-2, 12, -2, 0, 12, 2, "stone")
+        sim.set_block(2, 12, 0, "iron_ore")
+        sim.give("cobblestone", 5)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DeepOreShelf", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DeepOreShelf", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                bb = Blackboard()
+                primitive = DigCollectPrimitive(ctx)
+                ctx.gateway.get_block("overworld", (2, 12, 0))
+                with patch("v2.primitives.dig_collect.PlaceBuildPrimitive.place_at",
+                           return_value=ActionOutcome("FAILED_LOCAL", "place", reason="path_not_found")):
+                    for _ in range(4):
+                        _sync_bb(bb, sim)
+                        primitive.dig_block(bb, (2, 12, 0))
+                self.assertEqual(sim.block_name(2, 12, 0), "iron_ore")
+                self.assertTrue(ctx.gateway.unreachable.is_blocked("overworld", (2, 12, 0), "dig"))
+            finally:
+                client.close()
+                db.close()
+
     def test_supports_exposed_iron_above_an_open_drop_before_mining(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
         sim.fill(-2, 12, -2, 0, 12, 2, "stone")

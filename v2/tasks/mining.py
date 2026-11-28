@@ -555,6 +555,20 @@ class MineResourceTask(Task):
                 return "UNKNOWN"
         return None
 
+    def vein_behind_wall(self, bb: Blackboard, cell: Optional[Coord3] = None) -> bool:
+        """A surveyed near vein behind rock is best reached by the active tunnel."""
+        ore = self._survey_ore
+        if ore is None or (cell is not None and dist3(cell, ore) > 4):
+            return False
+        x, y, z = cell or ore
+        center = (x + 0.5, y + 0.5, z + 0.5)
+        eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
+        if not 2.6 < dist3(eye, center) <= 8:
+            return False
+        ray = ray_cells(eye, center)[1:-1]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, ray, max_age=3.0)
+        return any(block is not None and block.name not in PASS_THROUGH_BLOCKS for block in blocks.values())
+
     def _survey_nearby_ore(
         self, bb: Blackboard, origin: Coord3, block_types: Sequence[str], *, skip_vein: Optional[Coord3] = None
     ) -> Optional[Coord3]:
@@ -961,7 +975,8 @@ class MineResourceTask(Task):
             radius=self.CLOSE_ORE_RADIUS,
             collect=True,
             max_dy=self.CLOSE_ORE_MAX_DY,
-            candidate_filter=lambda c: self._is_safe_to_dig(bb, c, allow_shallow_floor_water=False),
+            candidate_filter=lambda c: not self.vein_behind_wall(bb, c)
+            and self._is_safe_to_dig(bb, c, allow_shallow_floor_water=False),
         )
         if out.status in {"OK", "PROGRESSED"}:
             return "RUNNING"

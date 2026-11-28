@@ -1263,6 +1263,11 @@ class AcquireItemTask(Task):
                     if place_out.status in {"OK", "PROGRESSED"}:
                         return "RUNNING"
             underground_ore = gather.preferred_y is not None and self.item != "obsidian" and bb.pos[1] < 54.0
+            if underground_ore and self._active_child is not None:
+                from v2.tasks.mining import MineResourceTask
+
+                if isinstance(self._active_child, MineResourceTask) and self._active_child.vein_behind_wall(bb):
+                    return self.run_child(bb, self._active_child)
             gather_radius = 6 if underground_ore else 32
             max_dy = 2.0 if underground_ore else (4.0 if (gather.preferred_y is not None or self.item in OVERWORLD_LOG_TYPES) else None)
             ore_filter = None
