@@ -112,6 +112,31 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_depleted_vein_refreshes_from_current_depth(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 7, 0.5))
+        sim.set_block(1, 6, 0, "iron_ore")
+        sim.set_block(8, 1, 3, "iron_ore")
+        sim.set_block(4, -2, 0, "iron_ore")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "MinedVeinBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "MinedVeinBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                bb = Blackboard()
+                bb.status = client.get_status()["result"]
+                task = MineResourceTask(PrimitiveContext(gw, PendingTransactionJournal(db)), TaskCatalogue(), "raw_iron", 2)
+                origin = (0, 7, 0)
+                task._orient_tunnel_to_ore(bb, origin, ["iron_ore"])
+                self.assertEqual(task._survey_ore, (1, 6, 0))
+                sim.set_block(1, 6, 0, "air")
+                gw.write_through_dig(bb.dimension, (1, 6, 0))
+                task._orient_tunnel_to_ore(bb, origin, ["iron_ore"])
+                self.assertEqual(task._survey_ore, (8, 1, 3))
+            finally:
+                client.close()
+                db.close()
+
     def test_switches_veins_after_three_distinct_blocked_faces(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.set_block(5, 16, 0, "iron_ore")

@@ -566,13 +566,15 @@ class MineResourceTask(Task):
                 continue
             if -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY:
                 return ore
-            if lower_iron is None and self.item == "raw_iron" and max(1, self.target_y - 10) <= ore[1] < y - 1:
+            if lower_iron is None and self.item == "raw_iron" and max(1, y - 10) <= ore[1] < y - 1:
                 lower_iron = ore
         return lower_iron
 
     def _orient_tunnel_to_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> None:
         last = self._last_ore_survey
-        if last is None or last[0] != bb.dimension or dist3(origin, last[1]) >= 6:
+        cached = self.ctx.gateway.peek_block(bb.dimension, self._survey_ore) if self._survey_ore is not None else None
+        depleted = cached is not None and not cached.must_reverify and cached.name not in block_types
+        if depleted or last is None or last[0] != bb.dimension or dist3(origin, last[1]) >= 6:
             self._last_ore_survey = (bb.dimension, origin)
             target = self._survey_nearby_ore(bb, origin, block_types)
             if target != self._survey_ore:

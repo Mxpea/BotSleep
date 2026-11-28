@@ -1,5 +1,8 @@
 # 配置、客户端、生存、赛事与监控验证
 
+铁矿回归 `test_depleted_vein_refreshes_from_current_depth` 模拟在 Y=7 开采最后一块已探明铁矿。网关确认方块已变为空气时，原地重新探测，沿受保护的阶梯转向 Y=1 的候选矿脉。此浅层找铁策略只选择当前高度往下十格内且 Y≥1 的矿脉。
+
+
 > 新机 8 小时单 Bot + 仅主 API 部署指引与阶段成果总览见 [COMPETITION_DEPLOY.md](COMPETITION_DEPLOY.md)。历史基准、过夜报告与 Token 账单见 [OVERNIGHT_TEST_REPORT_20261126.md](OVERNIGHT_TEST_REPORT_20261126.md)、[API_AND_TOKEN_REPORT_20261126.md](API_AND_TOKEN_REPORT_20261126.md) 与 [LIVE9_90M_REPORT_20261126.md](LIVE9_90M_REPORT_20261126.md)。
 
 ## 单 Bot 铁器实服续跑（2026-11-29，dev-ink-v2）
