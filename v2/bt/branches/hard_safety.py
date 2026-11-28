@@ -123,6 +123,7 @@ class HardSafetyBranch(Node):
         self._burrow_deep: bool = False
         self._burrow_settle_stalls: int = 0
         self._burrow_cooldown_until: float = 0.0
+        self._knockback_after: float = 0.0
 
         # Burst-damage & hurt tracking
         self._prev_health: Optional[float] = None
@@ -921,6 +922,22 @@ class HardSafetyBranch(Node):
 
         # 4) Actionable nearby hostile threat (hysteresis + night burrow + safe eating + shield + combat/retreat)
         threat = self._find_actionable_threat(bb, recently_hurt=recently_hurt)
+
+        # A confirmed contact hit can land again before the first floor block is dug.
+        if threat is not None and bb.health <= 10 and dist3(bb.pos, threat["pos"]) <= 2.5:
+            hit_by_threat = any(
+                e.get("type") == "hurt" and str(e.get("source", "")).rsplit(":", 1)[-1] == "mob_attack"
+                and isinstance(e.get("source_entity"), dict)
+                and e["source_entity"].get("id") == threat.get("id") and threat.get("id") is not None
+                for e in bb.recent_events
+            )
+            if hit_by_threat and self._burrow_origin is None:
+                self._burrow_cooldown_until = max(self._burrow_cooldown_until, now_mono + 2.5)
+                creeper_near = any(d <= 6 and mob.get("name") == "creeper" for d, mob in self._last_all_near)
+                if (now_mono >= self._knockback_after and not creeper_near and not self._has_shield(bb)
+                        and not self._has_melee_weapon(bb.inventory_counts)):
+                    self._knockback_after = now_mono + 4.0
+                    return self._strike_with_best_weapon(bb, threat, str(threat.get("name")), max_hits=1)
 
         if (
             not bool(bb.get("in_sealed_burrow", False))

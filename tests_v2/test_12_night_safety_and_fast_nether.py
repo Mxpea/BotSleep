@@ -66,6 +66,31 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_unarmed_confirmed_melee_hit_breaks_contact_before_trying_to_dig(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 72, 0.5))
+        sim.fill(-14, 68, -14, 14, 71, 14, "stone")
+        sim.health = 5.5
+        sim.time_of_day = 20500
+        sim.give("dirt", 3)
+        sim.add_entity(211, "zombie", [2.0, 72, 0.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ContactBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ContactBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, PendingTransactionJournal(db), enable_auto_sleep=False)
+                sim.push_event("hurt", source="mob_attack", source_entity={"id": 211, "name": "zombie"})
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "safety_strike:zombie")
+                self.assertEqual(sim.block_name(0, 71, 0), "stone")
+                sim.push_event("hurt", source="mob_attack", source_entity={"id": 211, "name": "zombie"})
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "safety_retreat:zombie")
+            finally:
+                client.close()
+                db.close()
+
     def test_night_low_hp_emergency_burrow_shelter_and_exit_rules(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         # Thick 4-layer solid ground y=60..63 so digging 2 blocks down leaves safe floor y=61 and y=60
