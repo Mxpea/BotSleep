@@ -1290,6 +1290,15 @@ class AcquireItemTask(Task):
                     if entry is not None and dist2_xz(bb.pos, entry) <= 32:
                         surface_y = max(surface_y, entry[1])
                 if is_underground(bb, self.ctx.gateway, min_surface_y=surface_y):
+                    if self.item == "obsidian":
+                        out = self._dig.dig_nearest_of_types(
+                            bb, gather.block_types, radius=8, collect=True, max_dy=2,
+                            candidate_filter=lambda cell: _ore_neighbors_safe(self.ctx, bb, cell),
+                        )
+                        if out.status == "UNKNOWN":
+                            return "UNKNOWN"
+                        if out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                            return "RUNNING"
                     if self.item in OVERWORLD_LOG_TYPES:
                         near_log = self._dig.dig_nearest_of_types(bb, OVERWORLD_LOG_TYPES, radius=12, collect=True, max_dy=3.0)
                         if near_log.status in {"OK", "PROGRESSED"}:
