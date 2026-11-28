@@ -29,7 +29,7 @@ from v2.primitives.craft import CraftPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
-from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier
+from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, nearest_overworld_log, wood_equivalents
 from v2.tasks.base import Task
 from v2.tasks.catalogue import OVERWORLD_LOG_TYPES, TaskCatalogue
 from v2.tasks.food import HuntFoodTask, nearby_food_animals
@@ -773,29 +773,6 @@ class MineResourceTask(Task):
             return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
         return None
 
-    @staticmethod
-    def _wood_equivalents(inv: Dict[str, int]) -> int:
-        return (
-            4 * sum(inv.get(l, 0) for l in OVERWORLD_LOG_TYPES)
-            + sum(inv.get(p, 0) for p in PLANK_ITEMS)
-            + (inv.get("stick", 0) // 2)
-        )
-
-    def _select_nearest_log_type(self, bb: Blackboard, *, radius: int = 24) -> Tuple[str, bool]:
-        """Scan OVERWORLD_LOG_TYPES and return (nearest_log_type_or_oak_log, found_any)."""
-        rows = self.ctx.gateway.scan_blocks(bb.dimension, list(OVERWORLD_LOG_TYPES), radius=radius, limit=16)
-        best: Optional[Tuple[float, str]] = None
-        for row in rows:
-            pos = row.get("pos")
-            name = row.get("name")
-            if isinstance(pos, (list, tuple)) and len(pos) == 3 and isinstance(name, str) and name in OVERWORLD_LOG_TYPES:
-                d = dist3(bb.pos, (pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5))
-                if best is None or d < best[0]:
-                    best = (d, name)
-        if best is not None:
-            return best[1], True
-        return "oak_log", False
-
     def _select_in_place_replacement_pickaxe(self, bb: Blackboard, min_tier: str) -> Optional[str]:
         """Return pickaxe item name to craft in place underground if wood + iron/cobble exist, else None."""
         inv = bb.inventory_counts
@@ -907,7 +884,7 @@ class MineResourceTask(Task):
                     return "RUNNING"
 
         # 1b) Surface descent prep (fy >= 58, target_y <= 32): >= 24 plank-eq (32 when target_y < 0) using nearest log species
-        wood_eq = self._wood_equivalents(inv)
+        wood_eq = wood_equivalents(inv)
         if fy >= 58 and self.target_y <= 32 and self.item in _DEEP_OPPORTUNISTIC_ITEMS:
             req_wood = 32 if self.target_y < 0 else 24
             if wood_eq < req_wood:
@@ -917,7 +894,7 @@ class MineResourceTask(Task):
                     and self._active_child.name.split("x", 1)[0][8:] in OVERWORLD_LOG_TYPES
                 ):
                     return self.run_child(bb, self._active_child)
-                log_name, has_nearby_logs = self._select_nearest_log_type(bb)
+                log_name, has_nearby_logs = nearest_overworld_log(self.ctx, bb)
                 if has_nearby_logs:
                     need_logs = max(1, (req_wood - wood_eq + 3) // 4)
                     return self.run_child(
@@ -927,22 +904,28 @@ class MineResourceTask(Task):
 
         # 1c) Deep deepslate gate (target_y < 0 and fy >= 0)
         if self.target_y < 0 and fy >= 0:
-            if wood_eq < 32:
+            equipped_at_depth = (
+                fy <= 16 and inv.get("crafting_table", 0) > 0 and inv.get("stone_pickaxe", 0) > 0
+                and (inv.get("coal", 0) + inv.get("charcoal", 0) > 0 or inv.get("torch", 0) >= 4)
+            )
+            required_wood = 16 if equipped_at_depth else 32
+            if wood_eq < required_wood:
                 if (
                     self._active_child is not None
                     and self._active_child.name.startswith("acquire:")
                     and self._active_child.name.split("x", 1)[0][8:] in OVERWORLD_LOG_TYPES
                 ):
                     return self.run_child(bb, self._active_child)
-                log_name, _ = self._select_nearest_log_type(bb)
-                need_logs = max(1, (32 - wood_eq + 3) // 4)
+                log_name, _ = nearest_overworld_log(self.ctx, bb)
+                need_logs = max(1, (required_wood - wood_eq + 3) // 4)
                 return self.run_child(
                     bb,
                     AcquireItemTask(self.ctx, self.catalogue, log_name, inv.get(log_name, 0) + need_logs),
                 )
             iron_picks = sum(inv.get(p, 0) for p in _qualifying_pickaxes("iron_pickaxe"))
             iron_dur = _pickaxe_effective_durability(bb, "iron_pickaxe")
-            iron_ready = (iron_picks >= 2) or (iron_dur >= 220) or (iron_picks >= 1 and inv.get("iron_ingot", 0) >= 3)
+            descent_durability = min(220, 3 * (fy - self.target_y) + 12) if equipped_at_depth else 220
+            iron_ready = (iron_picks >= 2) or (iron_dur >= descent_durability) or (iron_picks >= 1 and inv.get("iron_ingot", 0) >= 3)
             if not iron_ready:
                 return self.run_child(
                     bb,

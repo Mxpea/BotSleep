@@ -17,6 +17,33 @@ from v2.tasks.mining import _pickaxe_effective_durability
 
 
 class TestMiningDurabilityAndTrail(unittest.TestCase):
+    def test_surface_diamond_trip_budgets_for_the_missing_iron_pick(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
+        sim.fill(-5, 75, -5, 5, 75, 5, "grass_block")
+        sim.fill(3, 76, 0, 3, 79, 0, "birch_log")
+        sim.give("stone_pickaxe", 1)
+        sim.give("birch_log", 6)
+        sim.give("birch_planks", 3)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DeepTrip", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DeepTrip", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                task = AcquireItemTask(ctx, TaskCatalogue(), "diamond", 1)
+                rt.mount_goal(task)
+                rt.tick_once()
+                self.assertEqual(task._active_child.item, "birch_log")
+                self.assertEqual(task._active_child.count, 10)
+                sim.give("birch_log", 4)
+                rt.tick_once()
+                self.assertEqual(task._active_child.item, "iron_pickaxe")
+            finally:
+                client.close()
+                db.close()
+
     def test_requested_pickaxe_on_ground_preempts_its_rebuild(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 72, 0.5))
         sim.fill(-4, 71, -4, 21, 71, 4, "grass_block")
@@ -271,6 +298,18 @@ class TestMiningDurabilityAndTrail(unittest.TestCase):
                 self.assertEqual(task4.on_tick(bb4), "RUNNING")
                 self.assertIsNone(task4._active_child)
                 self.assertTrue([w for w in sim.write_calls if w[0] == "dig"])
+
+                # A provisioned miner at Y=10 has already turned part of the surface stock into tools.
+                equipped = MineResourceTask(ctx, cat, "diamond", 1)
+                bb5 = _make_bb(
+                    items={"items": [{"name": "iron_pickaxe", "count": 1, "durability": [215, 250]}]},
+                    counts={"iron_pickaxe": 1, "stone_pickaxe": 1, "birch_log": 4,
+                            "crafting_table": 1, "coal": 3, "stick": 3},
+                )
+                sim.pos = [0.5, 10, 0.5]
+                bb5.status["pos"] = list(sim.pos)
+                equipped.on_tick(bb5)
+                self.assertIsNone(equipped._active_child)
             finally:
                 client.close()
                 db.close()

@@ -17,6 +17,7 @@ from v2.domain import (
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     PICKAXE_TIERS,
+    PLANK_ITEMS,
     block_coord,
     dist2_xz,
     dist3,
@@ -70,6 +71,29 @@ _GROUNDED_TRUNK_BASES = frozenset({
     "snow_block",
     "netherrack",
 })
+
+
+def wood_equivalents(inv: Dict[str, int]) -> int:
+    """Count carried mining supplies in planks, including convertible logs and sticks."""
+    return (4 * sum(inv.get(log, 0) for log in OVERWORLD_LOG_TYPES)
+            + sum(inv.get(plank, 0) for plank in PLANK_ITEMS)
+            + inv.get("stick", 0) // 2)
+
+
+def nearest_overworld_log(ctx: PrimitiveContext, bb: Blackboard, *, max_dy: Optional[int] = None) -> Tuple[str, bool]:
+    """Find the nearest observed log species within the current supply area."""
+    rows = ctx.gateway.scan_blocks(bb.dimension, list(OVERWORLD_LOG_TYPES), radius=24, limit=16)
+    best: Optional[Tuple[float, str]] = None
+    for row in rows:
+        pos, name = row.get("pos"), row.get("name")
+        if not isinstance(pos, (list, tuple)) or len(pos) != 3 or not isinstance(name, str) or name not in OVERWORLD_LOG_TYPES:
+            continue
+        if max_dy is not None and abs(pos[1] - bb.pos[1]) > max_dy:
+            continue
+        distance = dist3(bb.pos, (pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5))
+        if best is None or distance < best[0]:
+            best = (distance, name)
+    return (best[1], True) if best is not None else ("oak_log", False)
 
 
 def _ore_neighbors_safe(ctx: PrimitiveContext, bb: Blackboard, cell: Coord3) -> bool:
@@ -654,6 +678,7 @@ class AcquireItemTask(Task):
         self._trunk_step3_attempts: int = 0
         self._trunk_failures: int = 0
         self._exhausted_trunks: Set[Tuple[int, int]] = set()
+        self._surface_wood_steps = 0
 
     def _should_pickup_placed_table(self, bb: Blackboard) -> bool:
         if self._table_pickup_attempted:
@@ -712,6 +737,7 @@ class AcquireItemTask(Task):
         self._trunk_step3_attempts = 0
         self._trunk_failures = 0
         self._exhausted_trunks.clear()
+        self._surface_wood_steps = 0
         super().stop(bb)
 
     def _acquire_liquid_bucket(self, bb: Blackboard, liquid_name: str) -> str:
@@ -1179,6 +1205,26 @@ class AcquireItemTask(Task):
         gather = self.catalogue.gathering.get(self.item)
         if gather is not None:
             if gather.min_pickaxe and not _has_pickaxe_tier(bb.inventory_counts, gather.min_pickaxe):
+                # Budget for the first iron pick and workbench while trees are still at hand.
+                inv = bb.inventory_counts
+                if (
+                    self.item == "diamond" and self._surface_wood_steps < 16
+                    and bb.dimension == "overworld" and bb.pos[1] >= 58 and bb.health >= 10
+                    and int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
+                    and inv.get("stone_pickaxe", 0) and inv.get("raw_iron", 0) + inv.get("iron_ingot", 0) < 3
+                ):
+                    shortfall = 40 - wood_equivalents(inv)
+                    if shortfall > 0 and not is_underground(bb, self.ctx.gateway, min_surface_y=int(bb.pos[1]) + 1):
+                        log, nearby = nearest_overworld_log(self.ctx, bb, max_dy=6)
+                        if nearby:
+                            count = inv.get(log, 0) + (shortfall + 3) // 4
+                            self._surface_wood_steps += 1
+                            result = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, log, count))
+                            if result in {"UNKNOWN", "RUNNING"}:
+                                return result
+                            self._surface_wood_steps = 16
+                            if bb.writes_this_tick:
+                                return "RUNNING"
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, gather.min_pickaxe, 1, _depth=self._depth + 1))
             # Pure surface gathers (logs, sand, dirt) check local mineshaft wood first, else return via shaft mouth!
             if gather.preferred_y is None and self.item not in {"flint", "gravel"}:
