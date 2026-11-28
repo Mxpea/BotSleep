@@ -36,7 +36,7 @@ from v2.domain import (
     pick_best_item,
 )
 from v2.gateway.surface_swim import SurfaceSwimExecutor
-from v2.gateway.world_proxy import VirtualWorldGateway, ray_cells
+from v2.gateway.world_proxy import VirtualWorldGateway
 from v2.kernel.client import APIError
 from v2.kernel.journal import PendingTransactionJournal
 
@@ -352,27 +352,7 @@ class HardSafetyBranch(Node):
         return status_ret
 
     def _is_los_occluded(self, bb: Blackboard, epos: Sequence[float], *, prefetch: bool = True) -> bool:
-        """Return True if a solid block lies along ray_cells between player eye and entity eye."""
-        px, py, pz = bb.pos
-        eye = (px, py + 1.62, pz)
-        ent_eye = (float(epos[0]), float(epos[1]) + 1.5, float(epos[2]))
-        fx, fy, fz = block_coord((px, py, pz))
-        ent_cell = block_coord(ent_eye)
-        skip = {(fx, fy, fz), (fx, fy + 1, fz), ent_cell}
-        cells = [c for c in ray_cells(eye, ent_eye)[:24] if c not in skip]
-        if not cells:
-            return False
-        if prefetch:
-            fetched = self.gateway.prefetch_blocks(bb.dimension, cells)
-            return any(
-                (ent := fetched.get(c)) is not None and ent.name not in NON_SOLID_BLOCKS
-                for c in cells
-            )
-        return any(
-            (ent := self.gateway.get_block(bb.dimension, c, allow_fetch=False)) is not None
-            and ent.name not in NON_SOLID_BLOCKS
-            for c in cells
-        )
+        return self.gateway.entity_sight_blocked(bb.dimension, bb.pos, epos, prefetch=prefetch)
 
     @staticmethod
     def _pick_emergency_food(bb: Blackboard, recent_burst_damage: bool) -> Optional[str]:

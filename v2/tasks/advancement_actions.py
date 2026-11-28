@@ -623,7 +623,12 @@ class CombatAndRangedAdvTask(_AdvPluginBase):
                 bb.last_failure_reason = "deflect_arrow:no_skeleton"
                 return "NEEDS_AI"
             shooters.sort(key=lambda e: dist3(bb.pos, e["pos"]))
-            spos = shooters[0]["pos"]
+            shooter = next((e for e in shooters[:3] if not self.ctx.gateway.entity_sight_blocked(
+                bb.dimension, bb.pos, e["pos"], max_cells=64)), None)
+            if shooter is None:
+                bb.last_failure_reason = "deflect_arrow:no_line_of_fire"
+                return "NEEDS_AI"
+            spos = shooter["pos"]
             if dist3(bb.pos, spos) > 12.0:
                 nav = self._nav.step_to(bb, spos, tolerance=8.0)
                 return "UNKNOWN" if nav.status == "UNKNOWN" else "RUNNING"

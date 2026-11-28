@@ -299,6 +299,25 @@ class VirtualWorldGateway:
         self.ingest_find_blocks(dimension, rows)
         return rows
 
+    def entity_sight_blocked(
+        self, dimension: str, position: Sequence[float], entity_position: Sequence[float],
+        *, prefetch: bool = True, max_cells: int = 24,
+    ) -> bool:
+        """Check the line between player and mob eyes for observed solid blocks."""
+        px, py, pz = position
+        ex, ey, ez = entity_position
+        eye, target = (px, py + 1.62, pz), (ex, ey + 1.5, ez)
+        fx, fy, fz = block_coord(position)
+        skip = {(fx, fy, fz), (fx, fy + 1, fz), block_coord(target)}
+        cells = [c for c in ray_cells(eye, target)[:max_cells] if c not in skip]
+        if not cells:
+            return False
+        if prefetch:
+            entries = self.prefetch_blocks(dimension, cells).values()
+        else:
+            entries = (self.get_block(dimension, c, allow_fetch=False) for c in cells)
+        return any(entry is not None and entry.name not in NON_SOLID_BLOCKS for entry in entries)
+
     def is_solid(self, dimension: str, coord: Coord3, *, allow_fetch: bool = False) -> bool:
         e = self.get_block(dimension, coord, allow_fetch=allow_fetch)
         return e is not None and e.name not in NON_SOLID_BLOCKS

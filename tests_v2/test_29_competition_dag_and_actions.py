@@ -89,6 +89,28 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_deflection_ignores_a_shooter_in_a_separate_walled_cave(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 12, 0.5))
+        sim.offhand_item = "shield"
+        sim.fill(2, 9, -3, 4, 15, 3, "stone")
+        sim.add_entity(219, "skeleton", [15.5, 7, 1.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, _, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                task = CompetitionManager(TaskCatalogue()).build_task(ctx, "minecraft:story/deflect_arrow")
+                bb = Blackboard()
+                obs = SyncBlackboardNode(gw)
+                obs.tick(bb)
+                self.assertEqual(task.tick(bb), "NEEDS_AI")
+                self.assertFalse(any(ep in {"dig", "move_to", "posture"} for ep, _ in sim.write_calls))
+                sim.add_entity(220, "skeleton", [-8.5, 12, 0.5], kind="hostile")
+                obs.tick(bb)
+                self.assertEqual(task.tick(bb), "RUNNING")
+                self.assertEqual(sim.write_calls[-1][0], "posture")
+            finally:
+                client.close()
+                db.close()
+
     def test_deflection_uses_equipped_shield_with_empty_inventory(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 18, 0.5))
         sim.offhand_item = "shield"
