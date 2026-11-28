@@ -95,12 +95,14 @@ class ReturnToSurfaceTask(Task):
         ctx: PrimitiveContext,
         *,
         target_y: int = 62,
-        max_steps: int = 96,
+        max_steps: Optional[int] = None,
     ) -> None:
         super().__init__("return_to_surface")
         self.ctx = ctx
         self.target_y = int(target_y)
-        self.max_steps = max(1, int(max_steps))
+        self.max_steps = 96 if max_steps is None else max(1, int(max_steps))
+        self._credit_ascent = max_steps is None
+        self._highest_y: Optional[int] = None
         self._dig = DigCollectPrimitive(ctx)
         self._nav = NavigatePrimitive(ctx)
         self._place = PlaceBuildPrimitive(ctx)
@@ -217,6 +219,12 @@ class ReturnToSurfaceTask(Task):
         return False
 
     def on_tick(self, bb: Blackboard) -> str:
+        height = min(block_coord(bb.pos)[1], self.target_y)
+        if self._credit_ascent and (self._highest_y is None or height > self._highest_y):
+            if self._highest_y is not None:
+                # A solid staircase needs up to three clearance digs and a move per level.
+                self.max_steps += 4 * (height - self._highest_y)
+            self._highest_y = height
         self._steps += 1
         if self._steps > self.max_steps:
             bb.last_failure_reason = "surface_escape_budget_exhausted"

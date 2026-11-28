@@ -18,6 +18,7 @@ from v2.planner.deps_planner import DepsPlanner
 from v2.planner.horizon_selector import HorizonSelector
 from v2.planner.intent_compiler import IntentCompiler
 from v2.primitives.base import PrimitiveContext
+from v2.tasks.acquire import AcquireItemTask
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
 from v2.tasks.competition.graph import ADVANCEMENT_GRAPH, validate_graph
@@ -144,8 +145,8 @@ class TestCompetitionDagAndActions(unittest.TestCase):
             try:
                 bb = Blackboard()
                 obs = SyncBlackboardNode(gw)
-                # Shear wool cleanly
-                t_wool = GatherMobDropTask(ctx, "white_wool", 1, ("sheep",))
+                # Exercise recipe dispatch as well as shearing when live sheep are nearby.
+                t_wool = AcquireItemTask(ctx, TaskCatalogue(), "white_wool", 1)
                 for _ in range(6):
                     obs.tick(bb)
                     if t_wool.tick(bb) == "COMPLETED":

@@ -208,7 +208,9 @@ class HardSafetyBranch(Node):
     ) -> Optional[Dict[str, Any]]:
         """Apply enter/exit radius hysteresis + dwell timer and publish active threat coords."""
         now = time.monotonic()
-        repulsion_scan_r = max(self.threat_exit_radius + 4.0, 16.0)
+        hurt = self._is_recently_hurt(bb) if recently_hurt is None else recently_hurt
+        projectile_hit = hurt and bb.last_hurt_source.rsplit(":", 1)[-1] in {"arrow", "trident", "mob_projectile"}
+        repulsion_scan_r = max(self.threat_exit_radius + 4.0, 32.0 if projectile_hit else 16.0)
         all_near = self._collect_actionable_threats(bb, repulsion_scan_r, recently_hurt=recently_hurt)
         self._last_all_near = all_near
         bb.set(
@@ -223,6 +225,13 @@ class HardSafetyBranch(Node):
             return None
 
         closest_dist, closest_ent = all_near[0]
+        if projectile_hit and closest_dist > self.threat_radius:
+            ranged = next((ent for _, ent in all_near if ent.get("name") in RANGED_MOBS), None)
+            if ranged is not None:
+                self._evasion_active = True
+                self._evasion_dwell_until = now + self.threat_dwell_seconds
+                bb.set("threat_hysteresis_active", True, writer=self.name)
+                return ranged
         if not self._evasion_active:
             if closest_dist <= self.threat_radius:
                 self._evasion_active = True
@@ -494,11 +503,11 @@ class HardSafetyBranch(Node):
         retreat_step = min(max(5.5, self.threat_exit_radius - d + 2.0), 8.5)
         angles = (0.0, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0)
 
-        def _probe_pass(dist_cand: float, y_offsets: Sequence[int], stand_dys: Sequence[int]) -> Optional[Tuple[float, Optional[float], float]]:
+        def _probe_pass(dist_cand: float, y_offsets: Sequence[int], stand_dys: Sequence[int], headings: Sequence[float] = angles) -> Optional[Tuple[float, Optional[float], float]]:
             probe_coords: List[Coord3] = []
             raw_candidates: List[Tuple[int, int, Tuple[Tuple[int, int], ...], float]] = []
             seen_xz: set[Tuple[int, int]] = set()
-            for deg in angles:
+            for deg in headings:
                 rad = math.radians(deg)
                 ca, sa = math.cos(rad), math.sin(rad)
                 dx = ux * ca - uz * sa
@@ -569,6 +578,11 @@ class HardSafetyBranch(Node):
             ry = float(dest[1]) if dest[1] != fy else None
             return dest[0] + 0.5, ry, dest[2] + 0.5
 
+        # Under immediate attack a single verified escape lane is enough to start moving.
+        if fy >= 58 and self._is_recently_hurt(bb) and not self._has_melee_weapon(bb.inventory_counts):
+            direct = _probe_pass(retreat_step, (-2, -1, 0, 1, 2), (0, 1, -1), (0.0,))
+            if direct is not None:
+                return direct[0], direct[1], direct[2], True
         best = _probe_pass(retreat_step, (-1, 0, 1), (0,))
         if best is None:
             best = _probe_pass(4.5, (-2, -1, 0, 1, 2), (0, 1, -1))

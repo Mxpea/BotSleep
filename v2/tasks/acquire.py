@@ -1221,6 +1221,14 @@ class AcquireItemTask(Task):
             bb.last_failure_reason = f"gather_{self.item}:{out.reason}"
             return out.status
 
+        if self.item == "white_wool" and bb.inventory_counts.get("string", 0) < 4 * missing:
+            sheep_visible = any(ent.get("name") == "sheep" for ent in bb.entities)
+            unarmed = not any(n.endswith(("_sword", "_axe")) and cnt > 0 for n, cnt in bb.inventory_counts.items())
+            if sheep_visible or (unarmed and bb.pos[1] >= 58):
+                from v2.tasks.mob_gather import GatherMobDropTask
+
+                return self.run_child(bb, GatherMobDropTask(self.ctx, self.item, self.count, ("sheep",)))
+
         # 4) Craftable items (886-item TaskCatalogue!)
         rec = self.catalogue.get_best_recipe(self.item, bb.inventory_counts)
         if rec is None:

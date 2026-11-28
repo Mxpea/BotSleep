@@ -29,6 +29,84 @@ from v2.tasks.competition import CompetitionManager
 
 
 class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
+    def test_recent_arrow_hit_activates_distant_skeleton_only_with_damage_evidence(self) -> None:
+        sim = VirtualMcApiServer()
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ArcherBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ArcherBot", "pass")
+            try:
+                safety = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db)).hard_safety
+                bb = Blackboard()
+                bb.status = {"pos": [0.5, 64, 0.5], "dimension": "overworld"}
+                archer = {"id": 34, "name": "skeleton", "type": "hostile", "pos": [24.0, 64, 0.5]}
+                bb.entities = [archer]
+                self.assertIsNone(safety._find_actionable_threat(bb, recently_hurt=False))
+                bb.last_hurt_source = "fall"
+                self.assertIsNone(safety._find_actionable_threat(bb, recently_hurt=True))
+                bb.last_hurt_source = "arrow"
+                self.assertEqual(safety._find_actionable_threat(bb, recently_hurt=True), archer)
+            finally:
+                client.close()
+                db.close()
+
+    def test_injured_bot_eats_at_17_hunger_to_enable_regeneration(self) -> None:
+        sim = VirtualMcApiServer()
+        sim.health, sim.food = 15, 17
+        sim.give("cooked_mutton", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "RegenBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "RegenBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), journal, enable_auto_sleep=False)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "recovery_eat:cooked_mutton")
+                self.assertEqual(sim.food, 20)
+            finally:
+                client.close()
+                db.close()
+
+    def test_unarmed_hurt_bot_probes_one_clear_escape_lane(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-12, 63, -12, 12, 63, 12, "stone")
+        sim.add_entity(109, "zombie", (-3.5, 64, 0.5), kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "EscapeBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "EscapeBot", "pass")
+            try:
+                client.login()
+                sim.push_event("hurt", damage=2, health=16)
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "safety_retreat:zombie")
+                self.assertGreater(sim.pos[0], 4)
+                self.assertLessEqual(sum(name == "get_block" for name, _ in sim.read_calls), 26)
+            finally:
+                client.close()
+                db.close()
+
+    def test_damage_interrupt_reobserves_before_route_fallback(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "InterruptedBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "InterruptedBot", "pass")
+            try:
+                client.login()
+                nav = MultiHopNavigator(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                status = {"pos": [0.5, 64, 0.5], "dimension": "overworld"}
+                with mock.patch.object(client, "move_to", side_effect=APIError("interrupted", "hurt")) as move:
+                    for _ in range(2):
+                        result = nav.step_toward((8.5, 64, 0.5), status)
+                        self.assertEqual((result.status, result.reason), ("PROGRESSED", "interrupted"))
+                    self.assertEqual(move.call_count, 2)
+                self.assertIsNone(db.get_active_pending_tx())
+            finally:
+                client.close()
+                db.close()
+
     def test_hard_safety_retreat_bounded_probes_and_lateral_deflection(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-12, 63, -14, 0, 63, 14, "stone")

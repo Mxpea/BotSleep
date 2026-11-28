@@ -298,6 +298,9 @@ class TestP0P1AndAntiPacing(unittest.TestCase):
                 ):
                     self.assertEqual(obs.update(bb), Status.RUNNING)
                     self.assertEqual(bb.last_action_outcome, "respawn_world_loading")
+                    client.observe_tick_bundle.return_value["events"] = [{"type": "hurt", "damage": 2}]
+                    self.assertEqual(obs.update(bb), Status.SUCCESS)
+
 
                 # Tick 3: 2nd death within 24m of previous death -> fuse clears active_corpse_drop!
                 with patch.object(

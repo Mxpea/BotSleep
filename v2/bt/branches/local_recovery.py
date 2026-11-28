@@ -418,7 +418,8 @@ class LocalRecoveryBranch(Node):
                 return equip_res
 
         # 1) Urgent eating when hungry or low health
-        if (bb.food <= self.food_threshold or (bb.health <= self.low_health_threshold and bb.food < 20)):
+        needs_regeneration = bb.health <= 16.0 and bb.food < 18
+        if bb.food <= self.food_threshold or needs_regeneration or (bb.health <= self.low_health_threshold and bb.food < 20):
             food = self._best_food(bb.inventory_counts)
             if food is not None:
                 bb.last_action_outcome = f"recovery_eat:{food}"

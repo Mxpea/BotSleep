@@ -580,6 +580,9 @@ class MultiHopNavigator:
                 return err_out
             if err_out.reason == "not_ready_wait":
                 return err_out
+            if err_out.reason == "interrupted":
+                self.reset_target_state(dim, tgt_cell)
+                return NavOutcome("PROGRESSED", action_taken="move_to", reason="interrupted")
             # move_to failed (e.g. path_not_found across leaves/wall/pit) -> escalate to 3D ONCE, then report BLOCKED
             stalls = self._stall_counts.get(key, 0) + 1
             self._stall_counts[key] = stalls

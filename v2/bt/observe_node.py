@@ -220,7 +220,8 @@ class SyncBlackboardNode(Node):
         self._last_observed_dim = bb.dimension
 
         self.gateway.ingest_status_stance(bb.status)
-        if now_mono < self._respawn_settle_until and not bool(bb.status.get("on_ground", True)):
+        hurt_after_respawn = not died_this_tick and any(e.get("type") == "hurt" for e in bb.recent_events)
+        if now_mono < self._respawn_settle_until and not bb.status.get("on_ground", True) and not hurt_after_respawn:
             bb.last_action_outcome = "respawn_world_loading"
             return Status.RUNNING
         return Status.SUCCESS

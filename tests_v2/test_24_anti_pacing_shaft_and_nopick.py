@@ -16,6 +16,33 @@ from v2.tasks import AcquireItemTask, MineResourceTask, ReturnToSurfaceTask, Tas
 
 
 class TestAntiPacingShaftAndNoPick(unittest.TestCase):
+    def test_deep_surface_ascent_outlives_96_ticks_only_while_gaining_height(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-3, 14, -3, 55, 75, 3, "stone")
+        sim.set_block(0, 16, 0, "air")
+        sim.set_block(0, 17, 0, "air")
+        sim.give("iron_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "AscentBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "AscentBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(ReturnToSurfaceTask(ctx))
+                for tick in range(240):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if rt.bb.goal_status in {"COMPLETED", "NEEDS_AI", "FAILED_LOCAL"}:
+                        break
+                self.assertEqual(rt.bb.goal_status, "COMPLETED", rt.bb.last_failure_reason)
+                self.assertGreaterEqual(rt.bb.pos[1], 62)
+                self.assertGreater(tick, 96)
+            finally:
+                client.close()
+                db.close()
+
     def test_mine_resource_walks_to_surface_entry_mouth_before_reusing_deep_shaft(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(15.5, 64.0, 0.5))
         sim.fill(-4, 28, -4, 20, 63, 4, "stone")
