@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import Coord3, block_coord, dist3
+from v2.domain import AIR_BLOCKS, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, Coord3, block_coord, dist3
+from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.navigate import NavigatePrimitive
@@ -14,6 +15,25 @@ class FluidPrimitive:
         self.ctx = ctx
         self._nav = NavigatePrimitive(ctx)
         self._dig = DigCollectPrimitive(ctx)
+
+    def approach_dry_bank(self, bb: Blackboard, source: Coord3) -> ActionOutcome:
+        """Walk a verified level gallery to a dry stance with line of sight to the source."""
+        plan = self.ctx.gateway.plan_liquid_interaction(bb.dimension, source, bb.pos, mode="pickup")
+        y = block_coord(bb.pos)[1]
+        if plan.status != "READY" or plan.stand_pos is None or plan.stand_pos[1] != y:
+            return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="no_level_bank")
+        sx, _, sz = plan.stand_pos
+        target = (sx + 0.5, float(y), sz + 0.5)
+        route = ray_cells((bb.pos[0], y + 0.5, bb.pos[2]), (target[0], y + 0.5, target[2]))
+        cells = [(x, y + dy, z) for x, _, z in route for dy in (-1, 0, 1)]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+        for x, _, z in route:
+            floor = blocks.get((x, y - 1, z))
+            if floor is None or floor.name in NON_SOLID_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS:
+                return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="no_dry_bank_path")
+            if any((e := blocks.get((x, y + dy, z))) is None or e.name not in AIR_BLOCKS for dy in (0, 1)):
+                return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="no_dry_bank_path")
+        return self._nav.step_to(bb, target, tolerance=0.45, avoid_block_breaking=lambda _: True)
 
     def pickup_liquid(self, bb: Blackboard, source_pos: Coord3, *, from_current_stance: bool = False) -> ActionOutcome:
         """Pick up a water/lava source block using exact upstream y+0.85 LOS planning (<= 1 write)."""

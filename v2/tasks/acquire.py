@@ -684,6 +684,7 @@ class AcquireItemTask(Task):
         self._trunk_failures: int = 0
         self._exhausted_trunks: Set[Tuple[int, int]] = set()
         self._surface_wood_steps = 0
+        self._failed_water_bank: Optional[Tuple[Coord3, float]] = None
 
     def _should_pickup_placed_table(self, bb: Blackboard) -> bool:
         if self._table_pickup_attempted:
@@ -756,7 +757,7 @@ class AcquireItemTask(Task):
         rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
             [liquid_name],
-            radius=4 if underground_water else 48,
+            radius=16 if underground_water else 48,
             limit=24,
             properties={"level": 0},
         )
@@ -775,6 +776,18 @@ class AcquireItemTask(Task):
                     return "UNKNOWN"
                 if out.status == "OK" or bb.writes_this_tick:
                     return "RUNNING"
+            current = block_coord(bb.pos)
+            last = self._failed_water_bank
+            if sources and (last is None or dist3(current, last[0]) >= 3 or time.monotonic() >= last[1]):
+                for source in sorted(sources, key=lambda pos: dist3(bb.pos, pos))[:2]:
+                    if abs(source[1] - current[1]) > 3:
+                        continue
+                    out = self._fluid.approach_dry_bank(bb, source)
+                    if out.status == "UNKNOWN":
+                        return "UNKNOWN"
+                    if out.status == "PROGRESSED" or bb.writes_this_tick:
+                        return "RUNNING"
+                self._failed_water_bank = (current, time.monotonic() + 30)
             return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
         if not sources and liquid_name == "lava" and bb.dimension == "overworld" and bb.pos[1] < 54:
             known = load_anchor_landmark(self.ctx.gateway.db, bb, "last_lava_cave_anchor", "lava_cave", writer=self.name)

@@ -365,6 +365,42 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_mine_water_bucket_uses_a_dry_gallery_but_rejects_a_lava_gap(self) -> None:
+        for gap in (False, True):
+            with self.subTest(lava_gap=gap):
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 36, 0.5))
+                sim.fill(-3, 35, -2, 15, 35, 2, "deepslate")
+                sim.fill(-3, 39, -2, 15, 39, 2, "deepslate")
+                sim.set_block(11, 36, 0, "water", {"level": "0"})
+                if gap:
+                    sim.fill(5, 35, -2, 5, 35, 2, "lava")
+                sim.give("bucket", 1)
+                with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+                    db = UnifiedWorldDB.for_scope(td, srv.base_url, "WaterGallery", "w1")
+                    client = MinecraftAgentClient(srv.base_url, "WaterGallery", "pass")
+                    try:
+                        client.login()
+                        ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                        rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                        task = AcquireItemTask(ctx, TaskCatalogue(), "water_bucket", 1)
+                        rt.mount_goal(task)
+                        if gap:
+                            rt.bb.status = client.get_status()["result"]
+                            blocked = task._fluid.approach_dry_bank(rt.bb, (11, 36, 0))
+                            self.assertEqual(blocked.reason, "no_dry_bank_path")
+                            self.assertEqual(rt.bb.writes_this_tick, 0)
+                        else:
+                            for _ in range(8):
+                                rt.tick_once()
+                                self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                                if sim.inventory_counts.get("water_bucket"):
+                                    break
+                            self.assertEqual(sim.inventory_counts.get("water_bucket", 0), 1)
+                            self.assertEqual(sim.pos[1], 36)
+                    finally:
+                        client.close()
+                        db.close()
+
     def test_acquire_water_bucket_underground_returns_to_surface_and_flint_uses_carried_gravel(self) -> None:
         # 1) Underground with bucket and distant cave water pocket -> must trigger ReturnToSurfaceTask first!
         sim = VirtualMcApiServer(spawn_pos=(0.5, 42.0, 0.5))
