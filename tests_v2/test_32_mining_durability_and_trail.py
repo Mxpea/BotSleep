@@ -17,6 +17,32 @@ from v2.tasks.mining import _pickaxe_effective_durability
 
 
 class TestMiningDurabilityAndTrail(unittest.TestCase):
+    def test_equipped_night_miner_uses_carried_logs_instead_of_climbing_for_two_more(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 52, 0.5))
+        sim.fill(-4, 47, -4, 4, 57, 4, "stone")
+        sim.fill(0, 52, 0, 0, 53, 0, "air")
+        sim.time_of_day = 19800
+        for item, count in {"birch_log": 6, "birch_planks": 2, "iron_pickaxe": 1,
+                            "stone_pickaxe": 1, "stick": 1, "cobblestone": 34}.items():
+            sim.give(item, count)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "NightMiner", "w1")
+            client = MinecraftAgentClient(srv.base_url, "NightMiner", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                mine = MineResourceTask(PrimitiveContext(gw, journal), TaskCatalogue(), "diamond", 1)
+                rt.mount_goal(mine)
+                rt.tick_once()
+                self.assertIsNone(mine._active_child)
+                self.assertTrue(any(ep == "dig" for ep, _ in sim.write_calls))
+                self.assertLessEqual(sim.pos[1], 52)
+            finally:
+                client.close()
+                db.close()
+
     def test_surface_diamond_trip_budgets_for_the_missing_iron_pick(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
         sim.fill(-5, 75, -5, 5, 75, 5, "grass_block")

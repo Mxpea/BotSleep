@@ -908,7 +908,12 @@ class MineResourceTask(Task):
                 fy <= 16 and inv.get("crafting_table", 0) > 0 and inv.get("stone_pickaxe", 0) > 0
                 and (inv.get("coal", 0) + inv.get("charcoal", 0) > 0 or inv.get("torch", 0) >= 4)
             )
+            plank_potential = 4 * sum(inv.get(l, 0) for l in OVERWORLD_LOG_TYPES) + sum(inv.get(p, 0) for p in PLANK_ITEMS)
             required_wood = 16 if equipped_at_depth else 32
+            # Six logs cover a replacement bench, handles and fuel while the second pick works.
+            if (not equipped_at_depth and 24 <= plank_potential < 32 and inv.get("stone_pickaxe", 0)
+                    and is_underground(bb, self.ctx.gateway)):
+                required_wood = 24
             if wood_eq < required_wood:
                 if (
                     self._active_child is not None
@@ -931,7 +936,6 @@ class MineResourceTask(Task):
                     bb,
                     AcquireItemTask(self.ctx, self.catalogue, "iron_pickaxe", inv.get("iron_pickaxe", 0) + 1),
                 )
-            plank_potential = 4 * sum(inv.get(l, 0) for l in OVERWORLD_LOG_TYPES) + sum(inv.get(p, 0) for p in PLANK_ITEMS)
             if inv.get("crafting_table", 0) < 1 and plank_potential < 8:
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "crafting_table", 1))
 
