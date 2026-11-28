@@ -46,6 +46,34 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_iron_tunnel_descends_safely_to_observed_lower_vein(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-4, 3, -4, 4, 19, 17, "stone")
+        sim.set_block(0, 16, 0, "air")
+        sim.set_block(0, 17, 0, "air")
+        sim.set_block(0, 7, 13, "iron_ore")
+        sim.set_block(0, 7, 14, "air")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "LowerIronBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "LowerIronBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                rt.mount_goal(MineResourceTask(PrimitiveContext(gw, journal), TaskCatalogue(), "raw_iron", 1))
+                for _ in range(80):
+                    rt.tick_once()
+                    if sim.inventory_counts.get("raw_iron"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("raw_iron"), 1)
+                self.assertEqual(sim.block_name(0, 15, 0), "stone")
+                self.assertGreaterEqual(sim.pos[1], 7)
+            finally:
+                client.close()
+                db.close()
+
     def test_deep_mining_ready_threshold_gates(self) -> None:
         bb = Blackboard()
         bb.status = {"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "health": 14.0}

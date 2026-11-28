@@ -185,6 +185,7 @@ class MineResourceTask(Task):
         self._place = PlaceBuildPrimitive(ctx)
         self._craft = CraftPrimitive(ctx)
         self._last_ore_survey: Optional[Tuple[str, Coord3]] = None
+        self._survey_depth = self.target_y
         self._next_food_check = 0.0
         self._dir_idx: int = 0
         self._dirs = ((1, 0), (0, 1), (-1, 0), (0, -1))
@@ -211,6 +212,7 @@ class MineResourceTask(Task):
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
         self._last_ore_survey = None
+        self._survey_depth = self.target_y
         self._tried_mine_shaft = False
         self._entry_reached = False
         self._mine_shaft_stalls = 0
@@ -539,7 +541,7 @@ class MineResourceTask(Task):
         return None
 
     def _orient_tunnel_to_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> None:
-        """Use exposed ore at tunnel height to choose the heading for the next six blocks."""
+        """Prefer ore at tunnel height, then a reachable iron vein just below the usual level."""
         if self._last_ore_survey:
             dim, previous = self._last_ore_survey
             if dim == bb.dimension and dist3(origin, previous) < 6:
@@ -547,13 +549,21 @@ class MineResourceTask(Task):
         self._last_ore_survey = (bb.dimension, origin)
         rows = self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=24, limit=32)
         x, y, z = origin
-        for row in rows:  # The server sorts exposed blocks nearest first.
+        self._survey_depth = self.target_y
+        same_level: List[Coord3] = []
+        lower_iron: List[Coord3] = []
+        for row in rows:  # Keep server distance order within each group.
             raw = row.get("pos")
             if not isinstance(raw, list) or len(raw) != 3:
                 continue
             ore = tuple(int(v) for v in raw)
-            if not -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY or self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
+            if self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
                 continue
+            if -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY:
+                same_level.append(ore)
+            elif self.item == "raw_iron" and max(1, self.target_y - 10) <= ore[1] < y - 1:
+                lower_iron.append(ore)
+        for ore in same_level + lower_iron:
             dx, dz = ore[0] - x, ore[2] - z
             for heading in sorted(self._dirs, key=lambda d: d[0] * dx + d[1] * dz, reverse=True):
                 hx, hz = heading
@@ -561,6 +571,7 @@ class MineResourceTask(Task):
                     break
                 if (x + hx, y, z + hz) not in self._visited_air:
                     self._dir_idx = self._dirs.index(heading)
+                    self._survey_depth = min(self.target_y, ore[1] + 1)
                     return
 
     def _advance_tunnel_step(
@@ -892,8 +903,10 @@ class MineResourceTask(Task):
 
         cave_passes = (True, False) if fy < 58 else (False,)
 
-        # 3) Step-driven staircase descent toward target_y (prefer enclosed solid rock first)
-        if fy > self.target_y:
+        # Probe from the normal mining band, using the same guarded staircase for a lower vein.
+        if fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal"):
+            self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
+        if fy > self._survey_depth:
             for avoid_caves in cave_passes:
                 step_res = self._advance_tunnel_step(
                     bb,
@@ -910,8 +923,6 @@ class MineResourceTask(Task):
             # All 4 staircase directions blocked by drops/hazards -> try horizontal 2-high tunnel instead of spinning!
 
         # 4) Horizontal 1x2 tunnel (head then feet, prefer enclosed solid rock first)
-        if fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal"):
-            self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
         for avoid_caves in cave_passes:
             step_res = self._advance_tunnel_step(
                 bb,
