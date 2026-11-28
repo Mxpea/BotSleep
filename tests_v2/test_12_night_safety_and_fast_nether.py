@@ -170,7 +170,7 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
 
     def test_sheltered_unarmed_miner_prepares_a_portable_workbench_without_opening_the_roof(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 69, 0.5))
-        sim.fill(-2, 68, -2, 2, 71, 2, "stone")
+        sim.fill(-1, 68, -1, 1, 71, 1, "stone")
         sim.fill(0, 69, 0, 0, 70, 0, "air")
         sim.health, sim.food, sim.time_of_day = 3.33, 14, 16000
         sim.give("birch_log", 7)
@@ -193,6 +193,37 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 self.assertEqual([ep for ep, _ in sim.write_calls], ["craft", "craft"])
                 self.assertEqual(sim.block_name(0, 71, 0), "stone")
                 self.assertEqual(rt.bb.last_action_outcome, "waiting_in_shelter")
+            finally:
+                client.close()
+                db.close()
+
+    def test_sheltered_miner_can_make_a_sword_inside_a_fully_backed_workbench_alcove(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 20, 0.5))
+        sim.fill(-3, 18, -3, 3, 23, 3, "stone")
+        sim.fill(0, 20, 0, 0, 21, 0, "air")
+        sim.set_block(2, 20, 0, "lava", {"level": "0"})
+        sim.health, sim.food, sim.time_of_day = 3.33, 14, 19000
+        sim.give("crafting_table", 1)
+        sim.give("stone_pickaxe", 1)
+        sim.give("stick", 5)
+        sim.give("cobblestone", 100)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ShelterSwordBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ShelterSwordBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), journal, enable_auto_sleep=False)
+                rt.bb.set("in_sealed_burrow", True, writer="test")
+                rt.bb.set("sealed_burrow_cap", ("overworld", (0, 22, 0)), writer="test")
+                for _ in range(7):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual(sim.inventory_counts.get("stone_sword"), 1)
+                self.assertEqual(sim.inventory_counts.get("crafting_table"), 1)
+                self.assertEqual(sim.block_name(0, 22, 0), "stone")
+                self.assertEqual(sim.block_name(1, 20, 0), "stone")
+                self.assertEqual([ep for ep, _ in sim.write_calls], ["dig", "place", "craft", "dig"])
             finally:
                 client.close()
                 db.close()

@@ -50,7 +50,7 @@ _SHORE_BEARINGS: Tuple[Tuple[float, float], ...] = (
 _WATER_BANK_DIG_BLOCKS = SOFT_OCCLUDERS | LEAF_BLOCKS | frozenset({
     "sand", "red_sand", "gravel", "clay", "mud", "snow_block",
 })
-_WATER_HARD_ROCK_BANK_BLOCKS = frozenset({
+_STABLE_ROCK_BLOCKS = frozenset({
     "stone", "deepslate", "cobblestone", "cobbled_deepslate",
     "andesite", "diorite", "granite", "tuff", "sandstone",
 })
@@ -96,6 +96,7 @@ class LocalRecoveryBranch(Node):
         self._equip_cooldown_until: Dict[str, float] = {}
         self._bed_attempts: Dict[Coord3, int] = {}
         self._shelter_craft_after = 0.0
+        self._shelter_bench: Optional[Coord3] = None
 
     def _pick_swim_target(self, bb: Blackboard) -> Tuple[float, float, float]:
         """Prefetch 5x3x5 (+headroom) around player and BFS for the nearest reachable standable dry shore cell."""
@@ -241,7 +242,7 @@ class LocalRecoveryBranch(Node):
                     ent = bank_fetched.get(c)
                     if (
                         ent is None
-                        or ent.name not in _WATER_HARD_ROCK_BANK_BLOCKS
+                        or ent.name not in _STABLE_ROCK_BLOCKS
                         or ent.name in HAZARD_BLOCKS
                         or ent.name in {"bedrock", "obsidian"}
                         or self.gateway.unreachable.is_blocked(bb.dimension, c, "dig")
@@ -343,11 +344,32 @@ class LocalRecoveryBranch(Node):
 
     def _prepare_shelter_workbench(self, bb: Blackboard) -> None:
         inv = bb.inventory_counts
-        if (inv.get("crafting_table") or time.monotonic() < self._shelter_craft_after
-                or any(n and item.endswith(("_sword", "_axe")) for item, n in inv.items())
-                or max(inv.get("cobblestone", 0), inv.get("cobbled_deepslate", 0)) < 2):
+        if time.monotonic() < self._shelter_craft_after:
             return
-        if any(inv.get(plank, 0) >= 4 for plank in PLANK_ITEMS):
+        armed = any(n and item.endswith(("_sword", "_axe")) for item, n in inv.items())
+        if self._shelter_bench is not None:
+            pos = self._shelter_bench
+            block = self.gateway.get_block(bb.dimension, pos, max_age=1.0)
+            if block is None or block.name != "crafting_table" or dist3(bb.pos, pos) > 3:
+                self._shelter_bench = None
+                return
+            if armed:
+                bb.last_action_outcome = "shelter_recover_workbench"
+                res = self._write_action(bb, "dig", {"pos": list(pos), "collect": True}, lambda: self.gateway.client.dig(pos))
+                if res == Status.RUNNING and not bb.get("pending_frozen"):
+                    self.gateway.write_through_dig(bb.dimension, pos)
+                    self._shelter_bench = None
+                else:
+                    self._shelter_craft_after = time.monotonic() + 60.0
+                return
+            item = "stone_sword"
+        elif armed or max(inv.get("cobblestone", 0), inv.get("cobbled_deepslate", 0)) < 2:
+            return
+        elif inv.get("crafting_table"):
+            if inv.get("stick") and any(inv.get(p) for p in PICKAXE_TIERS):
+                self._place_sheltered_workbench(bb)
+            return
+        elif any(inv.get(plank, 0) >= 4 for plank in PLANK_ITEMS):
             item = "crafting_table"
         else:
             log = pick_best_item(inv, sorted(LOG_BLOCKS))
@@ -358,6 +380,40 @@ class LocalRecoveryBranch(Node):
         res = self._write_action(bb, "craft", {"item": item, "count": 1}, lambda: self.gateway.client.craft(item, 1))
         if res == Status.FAILURE:
             self._shelter_craft_after = time.monotonic() + 60.0
+
+    def _place_sheltered_workbench(self, bb: Blackboard) -> None:
+        x, y, z = block_coord(bb.pos)
+        for dx, dz in _CARDINAL_OFFSETS_2D:
+            cx, cz = x + dx, z + dz
+            pos = (cx, y, cz)
+            if pos in (bb.get("protected_cells") or ()):
+                continue
+            shell = [(cx, y - 1, cz), (cx, y + 1, cz), (cx + dx, y, cz + dz),
+                     (cx + dz, y, cz - dx), (cx - dz, y, cz + dx)]
+            blocks = self.gateway.prefetch_blocks(bb.dimension, [pos, *shell], max_age=2.0)
+            if any((entry := blocks.get(c)) is None or entry.name not in _STABLE_ROCK_BLOCKS for c in shell):
+                continue
+            target = blocks.get(pos)
+            if target is None:
+                continue
+            if target.name in _STABLE_ROCK_BLOCKS:
+                bb.last_action_outcome = "shelter_cut_workbench_space"
+                res = self._write_action(bb, "dig", {"pos": list(pos), "collect": True}, lambda: self.gateway.client.dig(pos))
+                if res == Status.RUNNING and not bb.get("pending_frozen"):
+                    self.gateway.write_through_dig(bb.dimension, pos)
+                    return
+            elif target.name in AIR_BLOCKS:
+                bb.last_action_outcome = "shelter_place_workbench"
+                res = self._write_action(bb, "place", {"pos": list(pos), "item": "crafting_table"},
+                                         lambda: self.gateway.client.place_block("crafting_table", *pos))
+                if res == Status.RUNNING and not bb.get("pending_frozen"):
+                    self.gateway.write_through_place(bb.dimension, pos, "crafting_table")
+                    self._shelter_bench = pos
+                    return
+            else:
+                continue
+            break
+        self._shelter_craft_after = time.monotonic() + 30.0
 
     def _write_action(self, bb: Blackboard, endpoint: str, payload: Dict[str, Any], fn: Any) -> Status:
         tx_id = self.journal.begin_write(endpoint, payload, dimension=bb.dimension, pos=bb.pos)
@@ -453,6 +509,7 @@ class LocalRecoveryBranch(Node):
             bb.last_action_outcome = "waiting_in_shelter"
             self._prepare_shelter_workbench(bb)
             return Status.RUNNING
+        self._shelter_bench = None
 
         # 2) Water shore buoyancy: escape drowning or do a bounded shore-hop without starving AI replan
         if not in_water:
