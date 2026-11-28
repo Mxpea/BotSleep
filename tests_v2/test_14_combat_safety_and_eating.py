@@ -29,6 +29,29 @@ class _CountingGoal:
 
 
 class TestCombatSafetyAndEating(unittest.TestCase):
+    def test_empty_handed_player_steps_behind_a_nearby_tree_after_an_arrow_hit(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 72, 0.5))
+        sim.fill(-12, 71, -8, 12, 71, 8, "grass_block")
+        sim.fill(2, 72, 2, 2, 76, 2, "birch_log")
+        sim.add_entity(509, "skeleton", [10.5, 72, 0.5], kind="hostile")
+        sim.health = 11.3
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ForestCover", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ForestCover", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, PendingTransactionJournal(db), enable_auto_sleep=False)
+                sim.push_event("hurt", source="arrow", damage=4, source_entity={"id": 509})
+                rt.tick_once()
+                ep, dest = sim.write_calls[-1]
+                self.assertEqual(ep, "move_to")
+                self.assertLess(dest["range"], 1)
+                self.assertTrue(gw.entity_sight_blocked("overworld", (dest["x"], dest["y"], dest["z"]), [10.5, 72, 0.5]))
+            finally:
+                client.close()
+                db.close()
+
     def test_unarmed_escape_climbs_adjacent_rock_steps_from_spawn_hollow(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 67, 0.5))
         sim.fill(-6, 63, -4, 5, 72, 4, "stone")

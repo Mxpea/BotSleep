@@ -60,6 +60,10 @@ LEAF_BLOCKS: FrozenSet[str] = frozenset({
     "dark_oak_leaves", "mangrove_leaves", "cherry_leaves", "pale_oak_leaves",
     "azalea_leaves", "flowering_azalea_leaves",
 })
+OVERWORLD_LOG_TYPES: Tuple[str, ...] = (
+    "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+    "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log",
+)
 PLANK_ITEMS: FrozenSet[str] = frozenset({
     "oak_planks", "birch_planks", "spruce_planks", "jungle_planks", "acacia_planks",
     "dark_oak_planks", "mangrove_planks", "cherry_planks", "pale_oak_planks",
@@ -74,6 +78,8 @@ FUEL_ITEMS: Tuple[str, ...] = (
     "oak_planks", "birch_planks", "spruce_planks", "jungle_planks", "acacia_planks", "dark_oak_planks",
     "oak_log", "birch_log", "spruce_log", "jungle_log", "stick",
 )
+
+
 def needs_food_to_regenerate(health: float, food: int) -> bool:
     return 0 < health < 20 and food < 18
 

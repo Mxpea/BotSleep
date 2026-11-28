@@ -26,6 +26,7 @@ from v2.domain import (
     HOSTILE_MOBS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
+    OVERWORLD_LOG_TYPES,
     PASS_THROUGH_BLOCKS,
     RANGED_MOBS,
     SCAFFOLD_BLOCKS,
@@ -125,6 +126,7 @@ class HardSafetyBranch(Node):
         self._burrow_cooldown_until: float = 0.0
         self._knockback_after: float = 0.0
         self._arrow_cover_retry_after: float = 0.0
+        self._next_tree_cover_scan: float = 0.0
 
         # Burst-damage & hurt tracking
         self._prev_health: Optional[float] = None
@@ -654,13 +656,51 @@ class HardSafetyBranch(Node):
 
         return round(px + ux * retreat_step, 1), None, round(pz + uz * retreat_step, 1), False
 
+    def _find_tree_cover(self, bb: Blackboard, shooter: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
+        """Use a nearby trunk to interrupt the archer's line of fire."""
+        now = time.monotonic()
+        if (now < self._next_tree_cover_scan or bb.dimension != "overworld" or bb.pos[1] < 58 or bb.status.get("in_water")
+                or any(d < 5 for d, _ in self._last_all_near) or not bb.status.get("on_ground", True)
+                or self._is_los_occluded(bb, shooter["pos"], prefetch=False)):
+            return None
+        self._next_tree_cover_scan = now + 4.0
+        logs = self.gateway.scan_blocks(bb.dimension, list(OVERWORLD_LOG_TYPES), radius=6, limit=32)
+        sx, _, sz = shooter["pos"]
+        fy = math.floor(bb.pos[1])
+        choices = set()
+        for row in logs:
+            pos = row.get("pos")
+            if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+                continue
+            x, y, z = block_coord(pos)
+            if y != fy + 1:
+                continue
+            dx, dz = x + 0.5 - sx, z + 0.5 - sz
+            if abs(dx) >= abs(dz):
+                x += 1 if dx >= 0 else -1
+            else:
+                z += 1 if dz >= 0 else -1
+            candidate = (x + 0.5, float(fy), z + 0.5)
+            if 0.8 < dist3(bb.pos, candidate) <= 5.5 and dist3(candidate, shooter["pos"]) >= 5:
+                choices.add(candidate)
+        for dest in sorted(choices, key=lambda c: dist3(bb.pos, c))[:3]:
+            x, y, z = block_coord(dest)
+            if self.gateway.unreachable.is_blocked(bb.dimension, (x, y, z), "arrow_cover"):
+                continue
+            self.gateway.prefetch_blocks(bb.dimension, [(x, y + dy, z) for dy in (-1, 0, 1)], max_age=1.0)
+            if (self._is_dry_ground_cell(bb.dimension, (x, y, z), allow_fetch=False)
+                    and self.gateway.entity_sight_blocked(bb.dimension, dest, shooter["pos"], prefetch=False)):
+                return dest
+        return None
+
     def _build_arrow_cover(self, bb: Blackboard, shooter: Dict[str, Any]) -> Optional[Status]:
         """Place one of two adjacent cover blocks per tick after a confirmed arrow hit."""
         if (time.monotonic() < self._arrow_cover_retry_after or self._has_shield(bb)
                 or not bb.status.get("on_ground", True) or bb.status.get("in_water")
                 or any(d < 5 for d, _ in self._last_all_near)):
             return None
-        material = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
+        materials = SCAFFOLD_BLOCKS + OVERWORLD_LOG_TYPES
+        material = pick_best_item(bb.inventory_counts, materials)
         if material is None:
             return None
         px, py, pz = bb.pos
@@ -679,7 +719,7 @@ class HardSafetyBranch(Node):
             return None
         invalid_base = NON_SOLID_BLOCKS | HAZARD_BLOCKS | self._BURROW_PROTECTED
         if column[base].name in AIR_BLOCKS:
-            stock = sum(bb.inventory_counts.get(mat, 0) for mat in SCAFFOLD_BLOCKS)
+            stock = sum(bb.inventory_counts.get(mat, 0) for mat in materials)
             if stock < 2 or column[floor].name in invalid_base:
                 return None
             cell = base
@@ -1028,7 +1068,11 @@ class HardSafetyBranch(Node):
                 return self._retreat_on_land(bb, threat, escape)
 
         if (threat is not None and threat.get("name") in {"skeleton", "stray", "bogged", "pillager"}
-                and bb.health <= 14 and recently_hurt and bb.last_hurt_source.rsplit(":", 1)[-1] == "arrow"):
+                and bb.health <= 14 and recently_hurt and bb.last_hurt_source.rsplit(":", 1)[-1] == "arrow"
+                and not self._has_shield(bb)):
+            tree = self._find_tree_cover(bb, threat)
+            if tree is not None:
+                return self._retreat_on_land(bb, threat, tree, precise_cover=True)
             cover = self._build_arrow_cover(bb, threat)
             if cover is not None:
                 return cover
@@ -1226,13 +1270,14 @@ class HardSafetyBranch(Node):
 
         return self._retreat_on_land(bb, threat, (rx, ry, rz))
 
-    def _retreat_on_land(self, bb: Blackboard, threat: Dict[str, Any], target: Tuple[float, Optional[float], float]) -> Status:
+    def _retreat_on_land(self, bb: Blackboard, threat: Dict[str, Any], target: Tuple[float, Optional[float], float],
+                         *, precise_cover: bool = False) -> Status:
         rx, ry, rz = target
         tname = str(threat.get("name") or "")
         eid = int(threat.get("id", -1))
         d = dist3(bb.pos, threat["pos"])
         short_climb = ry is not None and ry >= bb.pos[1] + 1 and math.hypot(rx - bb.pos[0], rz - bb.pos[2]) < 3.5
-        move_range = 0.7 if short_climb else 1.5
+        move_range = 0.7 if short_climb or precise_cover else 1.5
         move_payload: Dict[str, Any] = {"x": rx, "z": rz, "range": move_range, "timeout_ms": 2200, "stop_on": ["death"]}
         if ry is not None:
             move_payload["y"] = ry
@@ -1247,6 +1292,8 @@ class HardSafetyBranch(Node):
         if not ok:
             self._pending_retreat_check = None
             if eid >= 0 and self._last_write_error_code in {"path_not_found", "timeout", "stalled"}:
+                if precise_cover:
+                    self.gateway.unreachable.record_failure(bb.dimension, block_coord((rx, ry, rz)), "arrow_cover")
                 if short_climb:
                     self.gateway.unreachable.record_blocked_edge(bb.dimension, block_coord(bb.pos), block_coord((rx, ry, rz)))
                 self._retreat_path_fails[eid] = self._retreat_path_fails.get(eid, 0) + 1

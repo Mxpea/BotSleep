@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from v2.domain import OVERWORLD_LOG_TYPES
 from v2.tasks.competition.graph import ADVANCEMENT_GRAPH
 
 
@@ -52,17 +53,6 @@ SMELT_TABLE: Dict[str, SmeltEntry] = {
     "nether_brick": SmeltEntry("nether_brick", "netherrack"),
 }
 
-OVERWORLD_LOG_TYPES: Tuple[str, ...] = (
-    "oak_log",
-    "birch_log",
-    "spruce_log",
-    "jungle_log",
-    "acacia_log",
-    "dark_oak_log",
-    "mangrove_log",
-    "cherry_log",
-    "pale_oak_log",
-)
 
 GATHER_TABLE: Dict[str, GatherEntry] = {
     "oak_log": GatherEntry("oak_log", ("oak_log",)),
