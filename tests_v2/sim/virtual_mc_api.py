@@ -85,6 +85,7 @@ SIM_RECIPES: Dict[str, Tuple[bool, int, Dict[str, int]]] = {
     "furnace": (True, 1, {"cobblestone": 8}),
     "chest": (True, 1, {"oak_planks": 8}),
     "iron_pickaxe": (True, 1, {"iron_ingot": 3, "stick": 2}),
+    "diamond_pickaxe": (True, 1, {"diamond": 3, "stick": 2}),
     "iron_axe": (True, 1, {"iron_ingot": 3, "stick": 2}),
     "iron_sword": (True, 1, {"iron_ingot": 2, "stick": 1}),
     "bucket": (True, 1, {"iron_ingot": 3}),

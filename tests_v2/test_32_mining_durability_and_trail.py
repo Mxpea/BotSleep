@@ -17,6 +17,31 @@ from v2.tasks.mining import _pickaxe_effective_durability
 
 
 class TestMiningDurabilityAndTrail(unittest.TestCase):
+    def test_portal_miner_uses_spare_diamonds_for_a_replacement_pick(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 2, 0.5))
+        sim.fill(-8, 1, -8, 8, 1, 8, "stone")
+        for item, count in {"diamond": 3, "stone_pickaxe": 1, "crafting_table": 1,
+                            "birch_log": 4, "birch_planks": 2, "stick": 1, "bucket": 1}.items():
+            sim.give(item, count)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "PortalReplacement", "w1")
+            client = MinecraftAgentClient(srv.base_url, "PortalReplacement", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(EnterNetherTask(ctx, TaskCatalogue()))
+                for _ in range(20):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.inventory_counts.get("diamond_pickaxe"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("diamond_pickaxe", 0), 1, (rt.bb.last_failure_reason, rt.bb.last_action_outcome, sim.write_calls[-5:]))
+                self.assertEqual(sim.inventory_counts.get("diamond", 0), 0)
+            finally:
+                client.close()
+                db.close()
+
     def test_new_iron_pick_and_carried_workbench_allow_lower_mine_departure(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 20, 0.5))
         sim.fill(-4, 10, -4, 12, 25, 4, "stone")

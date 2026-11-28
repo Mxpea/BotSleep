@@ -33,10 +33,10 @@ from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.fluid import FluidPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
-from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier
+from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, convertible_planks
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
-from v2.tasks.mining import deep_mining_ready
+from v2.tasks.mining import _pickaxe_effective_durability, deep_mining_ready
 from v2.tasks.surface import is_underground, load_anchor_landmark
 
 
@@ -986,6 +986,15 @@ class EnterNetherTask(Task):
             self._weapon_prep_steps = 6
             if bb.writes_this_tick:
                 return "RUNNING"
+        if not self._portal_complete_unlit and bb.pos[1] < 54:
+            making_pick = isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "diamond_pickaxe"
+            if making_pick and inv.get("diamond_pickaxe", 0):
+                return self.run_child(bb, self._active_child)
+            if (inv.get("diamond", 0) >= 3 and not _has_pickaxe_tier(inv, "diamond_pickaxe")
+                    and _pickaxe_effective_durability(bb, "iron_pickaxe") < 35):
+                planks_needed = (0 if inv.get("crafting_table") or making_pick else 4) + (0 if inv.get("stick", 0) >= 2 else 2)
+                if convertible_planks(inv) >= planks_needed:
+                    return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "diamond_pickaxe", 1))
         if inv.get("flint_and_steel", 0) < 1:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "flint_and_steel", 1))
         if not self._portal_complete_unlit:

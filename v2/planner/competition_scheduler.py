@@ -8,6 +8,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.domain import FOOD_ITEMS, HOSTILE_MOBS, PASSIVE_ANIMALS, dist3
+from v2.tasks.acquire import _has_pickaxe_tier
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition.graph import ADVANCEMENT_GRAPH, can_prepare_sniper_duel, unlocked_capability_fanout
 from v2.tasks.competition.manager import CompetitionManager
@@ -164,7 +165,7 @@ class CompetitionScheduler:
         if bb.dimension != "overworld":
             return False
         inv = bb.inventory_counts
-        return inv.get("iron_pickaxe", 0) >= 1 or inv.get("iron_ingot", 0) >= 4
+        return _has_pickaxe_tier(inv, "iron_pickaxe") or inv.get("iron_ingot", 0) >= 4
 
     def select_top(
         self,
