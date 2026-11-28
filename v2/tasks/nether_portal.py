@@ -36,7 +36,7 @@ from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.mining import deep_mining_ready
-from v2.tasks.surface import is_underground
+from v2.tasks.surface import is_underground, load_anchor_landmark
 
 
 class EnterNetherTask(Task):
@@ -83,6 +83,10 @@ class EnterNetherTask(Task):
         self._underground_blocked: bool = False
         self._underground_ticks: int = 0
         self._underground_dir_idx: int = 0
+        self._lava_cave_exhausted: bool = False
+        self._lava_cave_stalls: int = 0
+        self._lava_cave_last_pos: Optional[Tuple[float, float, float]] = None
+        self._lava_cave_entry_reached: bool = False
 
     def is_finished(self, bb: Blackboard) -> bool:
         return bb.dimension == "the_nether"
@@ -699,8 +703,66 @@ class EnterNetherTask(Task):
             return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
         return None
 
+    def _try_navigate_lava_cave_landmark(self, bb: Blackboard) -> Optional[str]:
+        """Head toward a previously discovered underground lava_cave landmark before blind sweeps."""
+        if self._lava_cave_exhausted:
+            return None
+        db = self.ctx.gateway.db
+        lava_lm = load_anchor_landmark(db, bb, "last_lava_cave_anchor", "lava_cave", writer=self.name)
+        if lava_lm is None or dist3(bb.pos, lava_lm) > 160.0 or dist3(bb.pos, lava_lm) <= 24.0:
+            self._lava_cave_exhausted = True
+            return None
+
+        target = lava_lm
+        entering_mouth = False
+        _, fy, _ = block_coord(bb.pos)
+        if fy >= 58 and lava_lm[1] < 54 and not self._lava_cave_entry_reached:
+            entry = load_anchor_landmark(db, bb, "last_surface_anchor", "surface_entry", writer=self.name)
+            if entry is not None and dist3(bb.pos, entry) <= 64.0:
+                if dist3(bb.pos, entry) <= 3.0:
+                    self._lava_cave_entry_reached = True
+                    self._lava_cave_stalls = 0
+                    self._lava_cave_last_pos = None
+                else:
+                    target = entry
+                    entering_mouth = True
+
+        if self._lava_cave_last_pos is not None and dist3(self._lava_cave_last_pos, bb.pos) < 0.35:
+            self._lava_cave_stalls += 1
+        elif self._lava_cave_last_pos is not None:
+            self._lava_cave_stalls = 0
+        self._lava_cave_last_pos = bb.pos
+        if self._lava_cave_stalls >= 10:
+            self._lava_cave_exhausted = True
+            return None
+
+        tol = 3.0 if entering_mouth else 16.0
+        n_out = self._nav.step_to(bb, (target[0] + 0.5, float(target[1]), target[2] + 0.5), tolerance=tol)
+        if n_out.status == "UNKNOWN":
+            return "UNKNOWN"
+        if n_out.status == "OK":
+            if entering_mouth:
+                self._lava_cave_entry_reached = True
+                self._lava_cave_stalls = 0
+                self._lava_cave_last_pos = None
+            else:
+                self._lava_cave_exhausted = True
+            return "RUNNING" if bb.writes_this_tick >= 1 else None
+        if n_out.status == "PROGRESSED":
+            return "RUNNING"
+        if n_out.status == "FAILED_LOCAL":
+            self._lava_cave_stalls += 5 if (not entering_mouth and n_out.reason in {"no_3d_path", "path_not_found"}) else 1
+            if self._lava_cave_stalls >= 10:
+                self._lava_cave_exhausted = True
+                return None
+            return "RUNNING" if bb.writes_this_tick >= 1 else None
+        return None
+
     def _search_lava_pool(self, bb: Blackboard) -> str:
         """Bounded surface sector sweep (excluding visited sectors) with deterministic y<=11 / wide-sector fallback."""
+        lm_res = self._try_navigate_lava_cave_landmark(bb)
+        if lm_res is not None:
+            return lm_res
         if self._search_origin is None:
             self._search_origin = bb.pos
             self._mark_sector_excluded(bb, bb.pos[0], bb.pos[2])
@@ -1179,5 +1241,9 @@ class EnterNetherTask(Task):
         self._dig.clear_cache()
         self._portal_axis = "x"
         self._portal_complete_unlit = False
+        self._lava_cave_exhausted = False
+        self._lava_cave_stalls = 0
+        self._lava_cave_last_pos = None
+        self._lava_cave_entry_reached = False
         bb.set("protected_cells", None, writer=self.name)
         super().stop(bb)

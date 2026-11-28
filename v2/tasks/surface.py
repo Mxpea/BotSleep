@@ -12,6 +12,7 @@ from v2.domain import (
     LEAF_BLOCKS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
+    PASS_THROUGH_BLOCKS,
     PICKAXE_TIERS,
     SCAFFOLD_BLOCKS,
     SOFT_OCCLUDERS,
@@ -181,6 +182,40 @@ class ReturnToSurfaceTask(Task):
             for c in probe
         )
 
+    def _staircase_opens_into_cave(self, bb: Blackboard, fx: int, fy: int, fz: int, dx: int, dz: int) -> bool:
+        """Return True when upward 3-high staircase step breaks into a natural cavern or hazard."""
+        if fy >= 58:
+            return False
+        nx, nz = fx + dx, fz + dz
+        ny = fy + 1
+        lx, lz = -dz, dx
+        envelope = [
+            (nx + dx, ny, nz + dz),
+            (nx + dx, ny + 1, nz + dz),
+            (nx + lx, ny, nz + lz),
+            (nx + lx, ny + 1, nz + lz),
+            (nx - lx, ny, nz - lz),
+            (nx - lx, ny + 1, nz - lz),
+            (nx, ny + 2, nz),
+        ]
+        drop_cell = (nx + dx, ny - 1, nz + dz)
+        step_cells = [(nx, ny, nz), (nx, ny + 1, nz)]
+        probe = envelope + [drop_cell] + step_cells
+        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=3.0)
+        if any((ent := fetched.get(c)) is not None and ent.name in HAZARD_BLOCKS for c in probe):
+            return True
+        air_count = sum(
+            1 for c in envelope if (ent := fetched.get(c)) is not None and ent.name in AIR_BLOCKS
+        )
+        if air_count >= 4:
+            return True
+        step_open = all((ent := fetched.get(c)) is not None and ent.name in AIR_BLOCKS for c in step_cells)
+        front_open = all((ent := fetched.get(c)) is not None and ent.name in AIR_BLOCKS for c in envelope[:2])
+        drop_ent = fetched.get(drop_cell)
+        if (step_open or front_open) and drop_ent is not None and drop_ent.name in (AIR_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS):
+            return True
+        return False
+
     def on_tick(self, bb: Blackboard) -> str:
         self._steps += 1
         if self._steps > self.max_steps:
@@ -268,8 +303,9 @@ class ReturnToSurfaceTask(Task):
                 if bb.writes_this_tick >= 1:
                     return "RUNNING"
 
-        # Without a pickaxe, scan for any open/soft-only direction before attempting hard-rock digs
+        # Without a pickaxe, scan for any open/soft-only direction before attempting hard-rock digs (enclosed first)
         if not has_pick:
+            fallback_open_idx: Optional[int] = None
             for cand_i in range(len(self._dirs)):
                 idx = (self._dir_idx + cand_i) % len(self._dirs)
                 cdx, cdz = self._dirs[idx]
@@ -281,37 +317,37 @@ class ReturnToSurfaceTask(Task):
                     or e.name.endswith(("_log", "_planks"))
                     for cc in c_clr
                 ):
-                    self._dir_idx = idx
-                    break
-
-        for _ in range(len(self._dirs)):
-            dx, dz = self._dirs[self._dir_idx % len(self._dirs)]
-            # Clear overhead at current column + headroom at next elevated step (fy+1, fy+2)
-            clearance = [
-                (fx, fy + 2, fz),
-                (fx + dx, fy + 2, fz + dz),
-                (fx + dx, fy + 1, fz + dz),
-            ]
-            floor_cell = (fx + dx, fy, fz + dz)
-            fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, clearance + [floor_cell], max_age=3.0)
-
-            blocked = False
-            for cell in clearance:
-                ent = fetched.get(cell)
-                if ent is not None and ent.name not in (AIR_BLOCKS | LEAF_BLOCKS):
-                    if ent.name in WATER_BLOCKS:
-                        plug_res = self._try_plug_water_cell(bb, cell)
-                        if plug_res in {"RUNNING", "UNKNOWN"}:
-                            return plug_res
-                        blocked = True
-                        if plug_res == "FAILED_WRITE":
-                            self._dir_idx += 1
-                            return "RUNNING"
+                    if not self._staircase_opens_into_cave(bb, fx, fy, fz, cdx, cdz):
+                        self._dir_idx = idx
+                        fallback_open_idx = None
                         break
-                    if ent.name in (HAZARD_BLOCKS | LIQUID_BLOCKS) or not self._is_safe_to_dig(bb, cell):
-                        water_nb = self._find_plug_water_neighbor(bb, cell)
-                        if water_nb is not None:
-                            plug_res = self._try_plug_water_cell(bb, water_nb)
+                    if fallback_open_idx is None:
+                        fallback_open_idx = idx
+            if fallback_open_idx is not None:
+                self._dir_idx = fallback_open_idx
+
+        cave_passes = (True, False) if (has_pick and fy < 58) else (False,)
+        for avoid_caves in cave_passes:
+            for _ in range(len(self._dirs)):
+                dx, dz = self._dirs[self._dir_idx % len(self._dirs)]
+                if avoid_caves and self._staircase_opens_into_cave(bb, fx, fy, fz, dx, dz):
+                    self._dir_idx += 1
+                    continue
+                # Clear overhead at current column + headroom at next elevated step (fy+1, fy+2)
+                clearance = [
+                    (fx, fy + 2, fz),
+                    (fx + dx, fy + 2, fz + dz),
+                    (fx + dx, fy + 1, fz + dz),
+                ]
+                floor_cell = (fx + dx, fy, fz + dz)
+                fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, clearance + [floor_cell], max_age=3.0)
+
+                blocked = False
+                for cell in clearance:
+                    ent = fetched.get(cell)
+                    if ent is not None and ent.name not in ((PASS_THROUGH_BLOCKS - HAZARD_BLOCKS) | LEAF_BLOCKS):
+                        if ent.name in WATER_BLOCKS:
+                            plug_res = self._try_plug_water_cell(bb, cell)
                             if plug_res in {"RUNNING", "UNKNOWN"}:
                                 return plug_res
                             blocked = True
@@ -319,66 +355,77 @@ class ReturnToSurfaceTask(Task):
                                 self._dir_idx += 1
                                 return "RUNNING"
                             break
-                        blocked = True
-                        break
-                    if self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "dig"):
-                        blocked = True
-                        break
-                    is_soft_or_wood = (
-                        ent.name in _SOFT_SURFACE_DIG_BLOCKS
-                        or ent.name.endswith(("_log", "_planks"))
-                    )
-                    has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
-                    hard_digs = max(self._no_pick_hard_digs, int(bb.get("surface_no_pick_hard_digs", 0) or 0))
-                    if not is_soft_or_wood and not has_pick and hard_digs >= 2:
-                        bb.set("surface_no_pick_origin", bb.pos, writer="surface")
-                        bb.last_failure_reason = "surface_escape:no_pickaxe"
-                        return "NEEDS_AI"
-                    d_out = self._dig.dig_block(bb, cell, collect=False)
-                    if (
-                        not is_soft_or_wood
-                        and not has_pick
-                        and d_out.status == "OK"
-                        and isinstance(d_out.details, dict)
-                        and "no proper tool" in str(d_out.details.get("warning") or "").lower()
-                    ):
-                        self._no_pick_hard_digs = hard_digs + 1
-                        bb.set("surface_no_pick_hard_digs", self._no_pick_hard_digs, writer="surface")
-                    return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
-            if blocked:
-                self._dir_idx += 1
-                continue
-
-            floor_ent = fetched.get(floor_cell)
-            if floor_ent is not None and floor_ent.name in HAZARD_BLOCKS:
-                self._dir_idx += 1
-                continue
-            if floor_ent is None or floor_ent.name in NON_SOLID_BLOCKS:
-                scaffold = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
-                if scaffold is None or self.ctx.gateway.unreachable.is_blocked(bb.dimension, floor_cell, "place"):
+                        if ent.name in (HAZARD_BLOCKS | LIQUID_BLOCKS) or not self._is_safe_to_dig(bb, cell):
+                            water_nb = self._find_plug_water_neighbor(bb, cell)
+                            if water_nb is not None:
+                                plug_res = self._try_plug_water_cell(bb, water_nb)
+                                if plug_res in {"RUNNING", "UNKNOWN"}:
+                                    return plug_res
+                                blocked = True
+                                if plug_res == "FAILED_WRITE":
+                                    self._dir_idx += 1
+                                    return "RUNNING"
+                                break
+                            blocked = True
+                            break
+                        if self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "dig"):
+                            blocked = True
+                            break
+                        is_soft_or_wood = (
+                            ent.name in _SOFT_SURFACE_DIG_BLOCKS
+                            or ent.name.endswith(("_log", "_planks"))
+                        )
+                        has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+                        hard_digs = max(self._no_pick_hard_digs, int(bb.get("surface_no_pick_hard_digs", 0) or 0))
+                        if not is_soft_or_wood and not has_pick and hard_digs >= 2:
+                            bb.set("surface_no_pick_origin", bb.pos, writer="surface")
+                            bb.last_failure_reason = "surface_escape:no_pickaxe"
+                            return "NEEDS_AI"
+                        d_out = self._dig.dig_block(bb, cell, collect=False)
+                        if (
+                            not is_soft_or_wood
+                            and not has_pick
+                            and d_out.status == "OK"
+                            and isinstance(d_out.details, dict)
+                            and "no proper tool" in str(d_out.details.get("warning") or "").lower()
+                        ):
+                            self._no_pick_hard_digs = hard_digs + 1
+                            bb.set("surface_no_pick_hard_digs", self._no_pick_hard_digs, writer="surface")
+                        return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
+                if blocked:
                     self._dir_idx += 1
                     continue
-                nbs = [
-                    (floor_cell[0] + ox, floor_cell[1] + oy, floor_cell[2] + oz)
-                    for ox, oy, oz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
-                ]
-                nb_map = self.ctx.gateway.prefetch_blocks(bb.dimension, nbs, max_age=3.0)
-                if not any((nb_e := nb_map.get(nb)) is not None and nb_e.name not in NON_SOLID_BLOCKS for nb in nbs):
+
+                floor_ent = fetched.get(floor_cell)
+                if floor_ent is not None and floor_ent.name in HAZARD_BLOCKS:
                     self._dir_idx += 1
                     continue
-                p_out = self._place.place_at(bb, scaffold, floor_cell)
-                return "RUNNING" if p_out.status in {"OK", "PROGRESSED"} else p_out.status
+                if floor_ent is None or floor_ent.name in NON_SOLID_BLOCKS:
+                    scaffold = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
+                    if scaffold is None or self.ctx.gateway.unreachable.is_blocked(bb.dimension, floor_cell, "place"):
+                        self._dir_idx += 1
+                        continue
+                    nbs = [
+                        (floor_cell[0] + ox, floor_cell[1] + oy, floor_cell[2] + oz)
+                        for ox, oy, oz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+                    ]
+                    nb_map = self.ctx.gateway.prefetch_blocks(bb.dimension, nbs, max_age=3.0)
+                    if not any((nb_e := nb_map.get(nb)) is not None and nb_e.name not in NON_SOLID_BLOCKS for nb in nbs):
+                        self._dir_idx += 1
+                        continue
+                    p_out = self._place.place_at(bb, scaffold, floor_cell)
+                    return "RUNNING" if p_out.status in {"OK", "PROGRESSED"} else p_out.status
 
-            n_out = self._nav.step_to(
-                bb,
-                (fx + dx + 0.5, float(fy + 1), fz + dz + 0.5),
-                tolerance=0.6,
-                avoid_hard_rock_without_pick=True,
-            )
-            if n_out.status == "FAILED_LOCAL":
-                self._dir_idx += 1
-                continue
-            return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
+                n_out = self._nav.step_to(
+                    bb,
+                    (fx + dx + 0.5, float(fy + 1), fz + dz + 0.5),
+                    tolerance=0.6,
+                    avoid_hard_rock_without_pick=True,
+                )
+                if n_out.status == "FAILED_LOCAL":
+                    self._dir_idx += 1
+                    continue
+                return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
 
         bb.last_failure_reason = "surface_escape:all_directions_blocked"
         return "NEEDS_AI"
