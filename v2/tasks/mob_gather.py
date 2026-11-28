@@ -55,6 +55,7 @@ class GatherMobDropTask(Task):
             and str(e.get("name") or "") in self.mob_names
             and isinstance(e.get("pos"), list)
             and len(e["pos"]) == 3
+            and (self.item != "string" or abs(e["pos"][1] - bb.pos[1]) <= 8)
         ]
         if not cands:
             return None
@@ -67,10 +68,20 @@ class GatherMobDropTask(Task):
             return None
         for m in self.mob_names:
             rows = recon.get(m)
-            if isinstance(rows, list) and rows:
-                pos = rows[-1].get("pos") if isinstance(rows[-1], dict) else None
-                if isinstance(pos, (list, tuple)) and len(pos) == 3:
-                    return (float(pos[0]), float(pos[1]), float(pos[2]))
+            if not isinstance(rows, list):
+                continue
+            for row in reversed(rows):
+                if not isinstance(row, dict) or row.get("dim", bb.dimension) != bb.dimension:
+                    continue
+                pos = row.get("pos")
+                if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+                    continue
+                if self.item == "string" and (
+                    abs(pos[1] - bb.pos[1]) > 8 or dist3(bb.pos, pos) > 32
+                    or time.time() - float(row.get("ts") or 0) > 60
+                ):
+                    continue
+                return (float(pos[0]), float(pos[1]), float(pos[2]))
         return None
 
     def on_tick(self, bb: Blackboard) -> str:
@@ -112,7 +123,9 @@ class GatherMobDropTask(Task):
                 return "NEEDS_AI"
 
             self._explore_steps += 1
-            if self._explore_steps > 4:
+            # In a mine, blind horizontal exploration can route all the way up the old stairs.
+            underground_string = self.item == "string" and bb.dimension == "overworld" and bb.pos[1] < 54
+            if self._explore_steps > 4 or underground_string:
                 bb.last_failure_reason = f"mob_not_found:{self.item}"
                 if self.item == "string":
                     bb.set("string_search_miss", (bb.dimension, bb.pos, time.monotonic()), writer=self.name)

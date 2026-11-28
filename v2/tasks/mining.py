@@ -186,6 +186,8 @@ class MineResourceTask(Task):
         self._craft = CraftPrimitive(ctx)
         self._last_ore_survey: Optional[Tuple[str, Coord3]] = None
         self._survey_ore: Optional[Coord3] = None
+        self._detour: deque[Coord3] = deque()
+        self._blocked_approaches: Set[Coord3] = set()
         self._next_food_check = 0.0
         self._dir_idx: int = 0
         self._dirs = ((1, 0), (0, 1), (-1, 0), (0, -1))
@@ -213,6 +215,8 @@ class MineResourceTask(Task):
         self._dig.clear_cache()
         self._last_ore_survey = None
         self._survey_ore = None
+        self._detour.clear()
+        self._blocked_approaches.clear()
         self._tried_mine_shaft = False
         self._entry_reached = False
         self._mine_shaft_stalls = 0
@@ -561,13 +565,58 @@ class MineResourceTask(Task):
         last = self._last_ore_survey
         if last is None or last[0] != bb.dimension or dist3(origin, last[1]) >= 6:
             self._last_ore_survey = (bb.dimension, origin)
-            self._survey_ore = self._survey_nearby_ore(bb, origin, block_types)
+            target = self._survey_nearby_ore(bb, origin, block_types)
+            if target != self._survey_ore:
+                self._blocked_approaches.clear()
+            self._survey_ore = target
         if self._survey_ore is None:
             return
         x, _, z = origin
         dx, dz = self._survey_ore[0] - x, self._survey_ore[2] - z
         if dx or dz:
             self._dir_idx = max(range(len(self._dirs)), key=lambda i: self._dirs[i][0] * dx + self._dirs[i][1] * dz)
+
+    def _find_detour(self, origin: Coord3) -> None:
+        """Backtrack over confirmed treads to another face from which the vein can be approached."""
+        ore = self._survey_ore
+        if ore is None or len(self._blocked_approaches) >= 8:
+            return
+        self._blocked_approaches.add(origin)
+        pending = deque([(origin, ())])
+        seen = {origin}
+        while pending:
+            (x, y, z), path = pending.popleft()
+            if path and (x, y, z) not in self._blocked_approaches and any(
+                dx * (ore[0] - x) + dz * (ore[2] - z) > 0 and (x + dx, y, z + dz) not in self._visited_air
+                for dx, dz in self._dirs
+            ):
+                self._detour.extend(path)
+                return
+            if len(path) >= 8:
+                continue
+            for dx, dz in self._dirs:
+                for dy in (0, 1, -1):
+                    step = (x + dx, y + dy, z + dz)
+                    floor = (step[0], step[1] - 1, step[2])
+                    if step not in seen and step in self._visited_air and floor in self._protected_treads:
+                        seen.add(step)
+                        pending.append((step, (*path, step)))
+
+    def _follow_detour(self, bb: Blackboard, origin: Coord3) -> Optional[str]:
+        if self._detour and self._detour[0] == origin:
+            self._detour.popleft()
+        if not self._detour:
+            return None
+        x, y, z = self._detour[0]
+        if abs(origin[0] - x) + abs(origin[2] - z) != 1 or abs(origin[1] - y) > 1:
+            self._detour.clear()
+            return None
+        out = self._nav.step_to(bb, (x + 0.5, float(y), z + 0.5), tolerance=0.6, avoid_block_breaking=lambda _: True)
+        if out.status == "FAILED_LOCAL":
+            self._blocked_approaches.add(self._detour[-1])
+            self._detour.clear()
+            return "NEEDS_AI"
+        return "UNKNOWN" if out.status == "UNKNOWN" else "RUNNING"
 
     def _advance_tunnel_step(
         self,
@@ -904,6 +953,10 @@ class MineResourceTask(Task):
 
         cave_passes = (True, False) if fy < 58 else (False,)
 
+        detour_step = self._follow_detour(bb, (fx, fy, fz))
+        if detour_step is not None:
+            return detour_step
+
         # Probe from the normal mining band, using the same guarded staircase for a lower vein.
         if fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal"):
             self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
@@ -939,5 +992,9 @@ class MineResourceTask(Task):
             if step_res is not None:
                 return step_res
 
+        self._find_detour((fx, fy, fz))
+        detour_step = self._follow_detour(bb, (fx, fy, fz))
+        if detour_step is not None:
+            return detour_step
         bb.last_failure_reason = "mine:all_directions_blocked"
         return "NEEDS_AI"

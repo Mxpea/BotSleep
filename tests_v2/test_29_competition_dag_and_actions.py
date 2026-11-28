@@ -218,6 +218,27 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_string_search_in_mine_ignores_surface_spider_and_stale_sightings(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+        sim.add_entity(230, "spider", [0.5, 32, 0.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, journal, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                bb = Blackboard()
+                SyncBlackboardNode(gw).tick(bb)
+                bb.set("island_recon", {"spider": [
+                    {"dim": "the_nether", "pos": [4.5, 13, 0.5], "ts": time.time()},
+                    {"dim": "overworld", "pos": [11.5, 13, 0.5], "ts": time.time() - 100},
+                ]}, writer="test")
+                task = GatherMobDropTask(ctx, "string", 2, ("spider",))
+                self.assertEqual(task.tick(bb), "NEEDS_AI")
+                self.assertEqual(bb.last_failure_reason, "mob_not_found:string")
+                self.assertIsNotNone(bb.get("string_search_miss"))
+                self.assertFalse(any(ep in {"move_to", "attack"} for ep, _ in sim.write_calls))
+            finally:
+                client.close()
+                db.close()
+
     def test_all_six_behavioral_advancement_plugins(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-16, 63, -16, 16, 63, 16, "grass_block")

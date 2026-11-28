@@ -79,6 +79,39 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_blocked_miner_backtracks_to_open_a_new_face(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-6, 13, -5, 6, 20, 12, "stone")
+        for x in (-1, 0):
+            sim.set_block(x, 16, 0, "air")
+            sim.set_block(x, 17, 0, "air")
+        for x, z in ((0, 1), (1, 0), (0, -1)):
+            sim.set_block(x, 16, z, "obsidian")
+            sim.set_block(x, 17, z, "obsidian")
+        sim.set_block(0, 16, 8, "iron_ore")
+        sim.set_block(0, 16, 9, "air")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "BranchBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "BranchBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                task = MineResourceTask(PrimitiveContext(gw, journal), TaskCatalogue(), "raw_iron", 1)
+                task._record_step_and_protect(-1, 16, 0)
+                rt.mount_goal(task)
+                for _ in range(50):
+                    rt.tick_once()
+                    if sim.inventory_counts.get("raw_iron"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("raw_iron"), 1)
+                self.assertEqual(sim.block_name(0, 16, 1), "obsidian")
+            finally:
+                client.close()
+                db.close()
+
     def test_iron_tunnel_descends_safely_to_observed_lower_vein(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.fill(-4, 3, -4, 4, 19, 17, "stone")
