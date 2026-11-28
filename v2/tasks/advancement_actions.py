@@ -16,6 +16,7 @@ from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.acquire import AcquireItemTask
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
+from v2.tasks.competition.graph import can_prepare_sniper_duel
 from v2.tasks.mining import MineResourceTask
 
 
@@ -642,6 +643,9 @@ class CombatAndRangedAdvTask(_AdvPluginBase):
             out = self.ctx.execute_write(bb, "look", {"pos": list(spos)}, lambda: self.ctx.client.look_at(spos[0], spos[1] + 1.0, spos[2]))
             return "UNKNOWN" if out.status == "UNKNOWN" else "RUNNING"
 
+        if self.target == "sniper_duel" and not can_prepare_sniper_duel(bb.dimension, bb.pos[1], bb.inventory_counts):
+            bb.last_failure_reason = "sniper_duel:missing_bow_underground"
+            return "NEEDS_AI"
         weapon = "crossbow" if self.target == "ol_betsy" else "bow"
         min_arrows = 4 if self.target == "bullseye" else (6 if self.target == "sniper_duel" else 1)
         child = self._ensure_items(bb, ((weapon, 1), ("arrow", min_arrows)))

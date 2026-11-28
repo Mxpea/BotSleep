@@ -25,6 +25,11 @@ class AdvancementNodeSpec:
 _F = frozenset
 
 
+def can_prepare_sniper_duel(dimension: str, y: float, inventory: Mapping[str, int]) -> bool:
+    """Avoid initiating an underground spider hunt for a distant archery target."""
+    return dimension != "overworld" or y >= 54 or inventory.get("bow", 0) > 0 or inventory.get("string", 0) >= 3
+
+
 def _spec(
     adv_id: str,
     handler: str,

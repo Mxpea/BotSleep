@@ -1355,7 +1355,7 @@ class AcquireItemTask(Task):
             if mobs:
                 from v2.tasks.mob_gather import GatherMobDropTask
 
-                return self.run_child(bb, GatherMobDropTask(self.ctx, self.item, self.count, mobs))
+                return self.run_child(bb, GatherMobDropTask(self.ctx, self.item, self.count, mobs, catalogue=self.catalogue))
             bb.last_failure_reason = f"unknown_production_route:{self.item}"
             return "NEEDS_AI"
 

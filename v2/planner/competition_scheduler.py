@@ -9,7 +9,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 from v2.bt.blackboard import Blackboard
 from v2.domain import FOOD_ITEMS, HOSTILE_MOBS, PASSIVE_ANIMALS, dist3
 from v2.tasks.catalogue import TaskCatalogue
-from v2.tasks.competition.graph import ADVANCEMENT_GRAPH, unlocked_capability_fanout
+from v2.tasks.competition.graph import ADVANCEMENT_GRAPH, can_prepare_sniper_duel, unlocked_capability_fanout
 from v2.tasks.competition.manager import CompetitionManager
 
 
@@ -237,6 +237,8 @@ class CompetitionScheduler:
                 if iron_supply < 36 and not (is_opp or inv.get("pumpkin") or inv.get("carved_pumpkin")):
                     continue
             if aid in _ULTRA_RARE_ENTITY_ADVANCEMENTS and not is_opp:
+                continue
+            if target == "sniper_duel" and not can_prepare_sniper_duel(bb.dimension, bb.pos[1], inv):
                 continue
 
             # Estimate remaining step cost cleanly (preserving test_23 est_steps=44 for avoid_vibration)

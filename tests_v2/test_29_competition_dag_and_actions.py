@@ -38,6 +38,62 @@ def _make_runtime_ctx(sim: VirtualMcApiServer, td: str, url: str, name: str = "C
 
 
 class TestCompetitionDagAndActions(unittest.TestCase):
+    def test_underground_sniper_requires_a_bow_or_its_string(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, -6, 0.5))
+        sim.add_entity(501, "skeleton", [8.5, -6, 0.5], kind="hostile")
+        sim.offhand_item = "shield"
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, _, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                cat = TaskCatalogue()
+                mgr = CompetitionManager(cat)
+                sched = CompetitionScheduler(cat, mgr)
+                aid = "minecraft:adventure/sniper_duel"
+                bb = Blackboard()
+                SyncBlackboardNode(gw).tick(bb)
+                def offered():
+                    return aid in {c.item for c in sched.select_top(bb, limit=100)}
+                self.assertFalse(offered())
+                self.assertEqual(mgr.build_task(ctx, aid).tick(bb), "NEEDS_AI")
+                self.assertEqual(bb.last_failure_reason, "sniper_duel:missing_bow_underground")
+                self.assertFalse(sim.write_calls)
+                bb.inventory_counts["string"] = 3
+                self.assertTrue(offered())
+                bb.inventory_counts = {"bow": 1, "arrow": 6}
+                self.assertTrue(offered())
+                bb.inventory_counts = {}
+                bb.status["pos"] = [0.5, 66, 0.5]
+                bb.entities[0]["pos"] = [8.5, 66, 0.5]
+                self.assertTrue(offered())
+            finally:
+                client.close()
+                db.close()
+
+    def test_string_hunter_crafts_a_sword_before_walking_toward_a_cave_spider(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, -6, 0.5))
+        sim.fill(-4, -7, -4, 18, -7, 4, "deepslate")
+        sim.add_entity(502, "spider", [12.5, -6, 0.5], kind="hostile")
+        sim.give("crafting_table", 1)
+        sim.give("cobblestone", 4)
+        sim.give("stick", 4)
+        sim.offhand_item = "shield"
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, _, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                bb = Blackboard()
+                obs = SyncBlackboardNode(gw)
+                task = AcquireItemTask(ctx, TaskCatalogue(), "string", 3)
+                for _ in range(6):
+                    obs.tick(bb)
+                    task.tick(bb)
+                    if sim.inventory_counts.get("stone_sword"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("stone_sword"), 1)
+                self.assertFalse(any(ep in {"attack", "move_to"} for ep, _ in sim.write_calls))
+            finally:
+                client.close()
+                db.close()
+
     def test_unsuccessful_string_search_applies_to_both_bow_and_rod(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
