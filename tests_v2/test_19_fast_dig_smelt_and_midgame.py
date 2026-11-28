@@ -191,6 +191,78 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_smelt_returns_to_furnace_after_mining_shortfall(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-4, 63, -4, 14, 63, 4, "stone")
+        sim.set_block(10, 64, 0, "furnace")
+        sim.set_block(2, 64, 0, "iron_ore")
+        sim.set_block(3, 64, 0, "iron_ore")
+        sim.smelt_ticks_required = 1
+        sim.give("iron_ingot", 1)
+        sim.give("coal", 1)
+        sim.give("stone_pickaxe", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ShortfallBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ShortfallBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(SmeltItemTask(ctx, TaskCatalogue(), "iron_ingot", 3, poll_interval_seconds=0))
+                for _ in range(25):
+                    rt.tick_once()
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertEqual(rt.bb.goal_status, "COMPLETED")
+                self.assertEqual(sim.inventory_counts.get("iron_ingot"), 3)
+                self.assertEqual(sum(ep == "dig" for ep, _ in sim.write_calls), 2)
+            finally:
+                client.close()
+                db.close()
+
+    def test_resume_refuels_loaded_furnace_without_remining_its_input(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-4, 63, -4, 14, 63, 4, "stone")
+        furnace = (10, 64, 0)
+        sim.set_block(*furnace, "furnace")
+        sim.containers[furnace] = {"type": "furnace", "input": {"name": "raw_iron", "count": 3},
+                                   "fuel": None, "output": None, "remaining_ticks": 0}
+        sim.give("stone_pickaxe", 1)
+        sim.give("iron_ingot", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "RelightBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "RelightBot", "pass")
+            try:
+                client.login()
+                db.save_checkpoint("owned_portable_stations", {"furnace": {"dim": "overworld", "pos": list(furnace)}})
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                task = SmeltItemTask(ctx, TaskCatalogue(), "iron_ingot", 4, poll_interval_seconds=0)
+                rt.mount_goal(task)
+                seeking_coal = 0
+                for _ in range(24):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if task._active_child:
+                        self.assertNotEqual(task._active_child.name, "acquire:raw_ironx3")
+                        if task._active_child.name == "acquire:coalx1":
+                            seeking_coal += 1
+                            if seeking_coal == 2:
+                                sim.give("birch_planks", 2)
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertGreaterEqual(seeking_coal, 2)
+                self.assertEqual(sim.inventory_counts.get("iron_ingot"), 4)
+                fuel_ops = [op for name, args in sim.write_calls if name == "window/act"
+                            for op in args["ops"] if op.get("to") == "fuel"]
+                self.assertEqual([(op["item"], op["count"]) for op in fuel_ops], [("birch_planks", 2)])
+            finally:
+                client.close()
+                db.close()
+
     def test_mine_resource_opportunistically_harvests_diamond_gold_and_coal(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16.0, 0.5))
         sim.fill(-3, 14, -3, 3, 19, 3, "stone")

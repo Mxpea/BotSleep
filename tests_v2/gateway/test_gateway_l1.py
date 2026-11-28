@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from tests_v2.sim.scenarios import (
     scenario_v31_64m_lava_portal,
@@ -101,6 +102,12 @@ class TestGatewayL1(unittest.TestCase):
                 self.assertEqual(len(sim.read_calls), reads_after_first + 1)
             finally:
                 client.close()
+
+    def test_pathfinder_within_tolerance_skips_world_reads(self) -> None:
+        gateway = Mock(spec=VirtualWorldGateway)
+        steps = Pathfinder3D(gateway).plan("overworld", (1, 16, 0), (0, 16, 0), tolerance=1.0)
+        self.assertEqual(steps, [])
+        self.assertEqual(gateway.mock_calls, [])
 
     def test_pathfinder_3d_respects_avoid_block_breaking(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))

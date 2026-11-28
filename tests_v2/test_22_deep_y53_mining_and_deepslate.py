@@ -16,6 +16,36 @@ from v2.tasks.mining import deep_mining_ready
 
 
 class TestDeepY53MiningAndDeepslate(unittest.TestCase):
+    def test_level_tunnel_turns_toward_ore_without_rescanning_each_tick(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-4, 14, -4, 4, 19, 12, "stone")
+        sim.set_block(0, 16, 0, "air")
+        sim.set_block(0, 17, 0, "air")
+        sim.set_block(0, 16, 9, "iron_ore")
+        sim.set_block(0, 16, 10, "air")
+        sim.give("stone_pickaxe", 1)
+        sim.give("coal", 4)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ProspectBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ProspectBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                rt.mount_goal(MineResourceTask(PrimitiveContext(gw, journal), TaskCatalogue(), "raw_iron", 1))
+                for _ in range(3):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                digs = [[args["x"], args["y"], args["z"]] for name, args in sim.write_calls if name == "dig"]
+                self.assertEqual(digs[:2], [[0, 17, 1], [0, 16, 1]])
+                surveys = [args for name, args in sim.read_calls if name == "find_blocks"
+                           and "iron_ore" in args.get("types", []) and args.get("radius") == 24]
+                self.assertEqual(len(surveys), 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_deep_mining_ready_threshold_gates(self) -> None:
         bb = Blackboard()
         bb.status = {"pos": [0.5, 64.0, 0.5], "dimension": "overworld", "health": 14.0}

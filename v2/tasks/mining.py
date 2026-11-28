@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Sequence, Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.domain import (
@@ -182,6 +182,7 @@ class MineResourceTask(Task):
         self._nav = NavigatePrimitive(ctx)
         self._place = PlaceBuildPrimitive(ctx)
         self._craft = CraftPrimitive(ctx)
+        self._last_ore_survey: Optional[Tuple[str, Coord3]] = None
         self._dir_idx: int = 0
         self._dirs = ((1, 0), (0, 1), (-1, 0), (0, -1))
         self._tried_mine_shaft: bool = False
@@ -206,6 +207,7 @@ class MineResourceTask(Task):
 
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
+        self._last_ore_survey = None
         self._tried_mine_shaft = False
         self._entry_reached = False
         self._mine_shaft_stalls = 0
@@ -513,6 +515,31 @@ class MineResourceTask(Task):
             if opp_coal.status == "UNKNOWN":
                 return "UNKNOWN"
         return None
+
+    def _orient_tunnel_to_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> None:
+        """Use exposed ore at tunnel height to choose the heading for the next six blocks."""
+        if self._last_ore_survey:
+            dim, previous = self._last_ore_survey
+            if dim == bb.dimension and dist3(origin, previous) < 6:
+                return
+        self._last_ore_survey = (bb.dimension, origin)
+        rows = self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=24, limit=32)
+        x, y, z = origin
+        for row in rows:  # The server sorts exposed blocks nearest first.
+            raw = row.get("pos")
+            if not isinstance(raw, list) or len(raw) != 3:
+                continue
+            ore = tuple(int(v) for v in raw)
+            if not -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY or self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
+                continue
+            dx, dz = ore[0] - x, ore[2] - z
+            for heading in sorted(self._dirs, key=lambda d: d[0] * dx + d[1] * dz, reverse=True):
+                hx, hz = heading
+                if hx * dx + hz * dz <= 0:
+                    break
+                if (x + hx, y, z + hz) not in self._visited_air:
+                    self._dir_idx = self._dirs.index(heading)
+                    return
 
     def _advance_tunnel_step(
         self,
@@ -855,6 +882,8 @@ class MineResourceTask(Task):
             # All 4 staircase directions blocked by drops/hazards -> try horizontal 2-high tunnel instead of spinning!
 
         # 4) Horizontal 1x2 tunnel (head then feet, prefer enclosed solid rock first)
+        if fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal"):
+            self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
         for avoid_caves in cave_passes:
             step_res = self._advance_tunnel_step(
                 bb,

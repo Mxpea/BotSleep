@@ -2,6 +2,12 @@
 
 > 新机 8 小时单 Bot + 仅主 API 部署指引与阶段成果总览见 [COMPETITION_DEPLOY.md](COMPETITION_DEPLOY.md)。历史基准、过夜报告与 Token 账单见 [OVERNIGHT_TEST_REPORT_20261126.md](OVERNIGHT_TEST_REPORT_20261126.md)、[API_AND_TOKEN_REPORT_20261126.md](API_AND_TOKEN_REPORT_20261126.md) 与 [LIVE9_90M_REPORT_20261126.md](LIVE9_90M_REPORT_20261126.md)。
 
+## 单 Bot 铁器实服续跑（2026-11-29，dev-ink-v2）
+
+基于 `main` 的 `c79b64d`，macOS 单角色赛事世界沿用此前的 10 分。第一次暂停前，服务端确认 `smelt_iron`，得分升至 15。恢复后，机器人返回已登记的熔炉，沿同高度煤脉取煤，回炉炼铁并制作铁靴，服务端确认 `obtain_armor`，得分升至 20。铁靴后的任务为制作铁镐。
+
+标准库离线回归共 217 项，全部通过（112.673 秒）。新增用例覆盖同一任务采够缺口即返回熔炉、熄火时沿用炉内原料并按木板燃烧时长补燃料、按距离限制矿脉扫描、已在寻路容差内时零读，以及续跑恢复任务和拍间停止。分数以实服 `/advancements` 为准。
+
 ## BotSleep v2 非串行赛事任务调度与 3 轮 9-Bot 实服对照（2026-11-28，`developer-tianya/competition-task-advancements`）
 
 - **源码基线与环境**：`developer-tianya/competition-task-advancements`（最新代码 `150d2de`，基于 `main` @ `7feb2e2`，**尚未合入 `main`**），Windows 11 / `.venv` Python 3.13，Leaves `1.21.11`（`difficulty=easy`、每轮重置世界），原版零修改 `mc-agent-api` `1.3.19` + `BotSleepDebug v1.0.0`。

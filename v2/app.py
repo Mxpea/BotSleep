@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from v2.bt import BTRuntime, Status
 from v2.gateway import VirtualWorldGateway
@@ -203,6 +203,7 @@ def run_v2_session(
     acknowledge_model_idle: bool = False,
     debug_commands: bool = False,
     max_ticks_override: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> int:
     """Execute a complete BotSleep v2 runtime session across all modes (sleep/starter/daily/competition)."""
     agent_cfg = config["agent"]
@@ -320,6 +321,9 @@ def run_v2_session(
                 sleep_radius=sleep_cfg["radius"],
             )
 
+            if resume and comp_mgr and comp_mgr.active_task_id and not comp_mgr.ended and not journal.has_pending_unknown():
+                rt.mount_goal(comp_mgr.build_task(ctx, comp_mgr.active_task_id))
+
             if mode == "survival":
                 compiler = IntentCompiler(ctx, catalogue, objective=objective, competition=comp_mgr)
                 horizon = HorizonSelector(catalogue, objective=objective, intent=surv_cfg["intent"], competition=comp_mgr)
@@ -358,7 +362,7 @@ def run_v2_session(
 
             for tick_idx in range(max_ticks):
                 now_loop = time.monotonic()
-                if now_loop >= deadline or rt.bb.stop_requested:
+                if now_loop >= deadline or rt.bb.stop_requested or (should_stop and should_stop()):
                     break
                 rt.bb.set("competition_remaining_seconds", max(0.0, deadline - now_loop), writer="app")
                 tick_t0 = time.perf_counter()

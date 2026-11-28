@@ -60,6 +60,8 @@ class Pathfinder3D:
         max_expansions: int = 800,
     ) -> Optional[List[NavStep]]:
         """Find a short 3D step sequence from start to within `tolerance` of goal."""
+        if dist3(start, goal) <= tolerance:
+            return []
         gw = self.gateway
         avoid_fn = avoid_block_breaking or (lambda _c: False)
         threats = [tuple(float(v) for v in tp) for tp in (threat_positions or ()) if len(tp) == 3]
@@ -151,9 +153,6 @@ class Pathfinder3D:
 
         def heuristic(c: Coord3) -> float:
             return dist3(c, goal)
-
-        if heuristic(start) <= tolerance:
-            return []
 
         open_heap: List[Tuple[float, float, Coord3]] = [(heuristic(start), 0.0, start)]
         g_score: Dict[Coord3, float] = {start: 0.0}

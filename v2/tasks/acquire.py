@@ -70,6 +70,16 @@ _GROUNDED_TRUNK_BASES = frozenset({
 })
 
 
+def _ore_neighbors_safe(ctx: PrimitiveContext, bb: Blackboard, cell: Coord3) -> bool:
+    x, y, z = cell
+    neighbors = [
+        (x + 1, y, z), (x - 1, y, z), (x, y + 1, z),
+        (x, y - 1, z), (x, y, z + 1), (x, y, z - 1),
+    ]
+    blocks = ctx.gateway.prefetch_blocks(bb.dimension, neighbors, max_age=3.0)
+    return not any(entry.name in LIQUID_BLOCKS | HAZARD_BLOCKS for entry in blocks.values() if entry is not None)
+
+
 def _is_valid_trunk_ground(name: Optional[str]) -> bool:
     if name is None or name in (AIR_BLOCKS | LEAF_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | NON_SOLID_BLOCKS):
         return False
@@ -184,8 +194,7 @@ class SmeltItemTask(Task):
         self._awaiting_placed_furnace: bool = False
         self._furnace_pickup_attempted: bool = False
         self._furnace_pickup_failures: int = 0
-        self._batch_mine_active: bool = False
-        self._batch_mine_done: bool = False
+        self._vein_bonus_ticks = 0
         self._furnace_landmark_exhausted: bool = False
         self._furnace_nav_stalls: int = 0
         self._furnace_nav_steps: int = 0
@@ -310,15 +319,18 @@ class SmeltItemTask(Task):
         raw_have = bb.inventory_counts.get(smelt.input_item, 0)
         fuel_avail = self._pick_fuel(bb.inventory_counts)
 
-        # 0) Inspect an immediately adjacent (<= 5m) furnace ONCE to catch an already-smelting batch
+        # Inspect nearby furnaces and our own recently placed one for outstanding input.
         if not self._initial_near_check_done and not self._furnace_has_active_batch and (raw_have < missing or fuel_avail is None):
-            near_f = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=5, limit=2)
+            owned = self._placed_furnace_pos
+            scan_radius = 16 if owned is not None and dist3(bb.pos, owned) <= 16 else 5
+            near_f = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=scan_radius, limit=6)
+            near_f.sort(key=lambda row: tuple(row.get("pos") or ()) != owned)
             near_coord: Optional[Coord3] = None
             for r in near_f:
                 pos_r = r.get("pos")
                 if isinstance(pos_r, list) and len(pos_r) == 3:
                     c = (int(pos_r[0]), int(pos_r[1]), int(pos_r[2]))
-                    if dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) <= 5.0:
+                    if c == owned or dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) <= 5.0:
                         near_coord = c
                         break
             if near_coord is None:
@@ -334,10 +346,7 @@ class SmeltItemTask(Task):
                     if snap is not None:
                         s_out = _section_count(snap, "output")
                         s_in = _section_count(snap, "input", smelt.input_item)
-                        s_fuel = _section_count(snap, "fuel")
-                        s_burn = bool((snap.get("info") if isinstance(snap.get("info"), dict) else {}).get("burning", False))
-                        if s_out > 0 or (s_in > 0 and (s_burn or s_fuel > 0)):
-                            self._furnace_has_active_batch = True
+                        self._furnace_has_active_batch = s_out > 0 or s_in > 0
                         if self._is_actively_smelting(snap, smelt.input_item):
                             self._next_inspect_at = self._last_window_at + self.poll_interval_seconds
                             bb.last_action_outcome = "smelt_waiting_furnace"
@@ -359,28 +368,36 @@ class SmeltItemTask(Task):
                 if raw_have < missing:
                     self.count = have + raw_have
                     missing = raw_have
-            batch_eligible = (
-                self.output_item in {"iron_ingot", "gold_ingot"}
-                and self.count >= 3
-                and bb.health >= 12.0
-                and not self._batch_mine_done
-            )
-            if raw_have < missing or (batch_eligible and self._batch_mine_active):
-                if batch_eligible:
-                    target_raw = min(10, max(6, missing + 3))
-                    self._batch_mine_active = True
-                    res = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, smelt.input_item, target_raw))
-                    if bb.inventory_counts.get(smelt.input_item, 0) >= target_raw or res in {"COMPLETED", "FAILED_LOCAL", "NEEDS_AI"}:
-                        self._batch_mine_done = True
-                        self._batch_mine_active = False
-                        self._clear_child(bb)
-                        if bb.inventory_counts.get(smelt.input_item, 0) >= missing:
-                            return "RUNNING"
-                    return "RUNNING" if res == "COMPLETED" else res
+            if raw_have < missing:
+                self._vein_bonus_ticks = 6 if missing >= 3 and smelt.input_item in {"raw_iron", "raw_gold"} else 0
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, smelt.input_item, missing))
+            if isinstance(self._active_child, AcquireItemTask) and self._active_child.item == smelt.input_item:
+                self._clear_child(bb)
+            # Spend spare ticks on an adjacent vein, never on a new tunnel once the order is funded.
+            if self._vein_bonus_ticks and raw_have < min(10, max(6, missing + 3)) and bb.health >= 12:
+                gather = self.catalogue.gathering[smelt.input_item]
+                if _has_pickaxe_tier(bb.inventory_counts, gather.min_pickaxe):
+                    self._vein_bonus_ticks -= 1
+                    out = self._dig.dig_nearest_of_types(
+                        bb, gather.block_types, radius=5, max_dy=2,
+                        candidate_filter=lambda cell: _ore_neighbors_safe(self.ctx, bb, cell),
+                    )
+                    if out.status == "UNKNOWN":
+                        return "UNKNOWN"
+                    if out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                        return "RUNNING"
+            self._vein_bonus_ticks = 0
             if fuel_avail is None:
                 coal_need = max(1, math.ceil(max(missing, min(raw_have, 16)) / 8))
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "coal", coal_need))
+
+        if self._furnace_has_active_batch and isinstance(self._active_child, AcquireItemTask):
+            child = self._active_child
+            if child.item == "coal" and fuel_avail is None:
+                return self.run_child(bb, child)
+            if child.item == smelt.input_item and raw_have < child.count:
+                return self.run_child(bb, child)
+            self._clear_child(bb)
 
         # 1) Check placed furnaces within 16m (reuse 24m landmark or place/craft) ONLY once ready or active batch exists
         furnaces = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=16, limit=6)
@@ -510,8 +527,8 @@ class SmeltItemTask(Task):
         fuel_cnt = _section_count(win, "fuel") if win else 0
         info = (win.get("info") if isinstance(win.get("info"), dict) else {}) if win else {}
         burning = bool(info.get("burning", False))
-        if win is not None and in_cnt == 0 and _section_count(win, "output") == 0:
-            self._furnace_has_active_batch = False
+        if win is not None:
+            self._furnace_has_active_batch = in_cnt > 0 or _section_count(win, "output") > 0
 
         need_raw_more = max(0, missing - in_cnt)
         raw_have = bb.inventory_counts.get(smelt.input_item, 0)
@@ -528,13 +545,11 @@ class SmeltItemTask(Task):
                 else:
                     need_raw_more = raw_have
             else:
-                self._furnace_has_active_batch = False
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, smelt.input_item, need_raw_more))
 
         need_fuel = not burning and fuel_cnt <= 0
         fuel = self._pick_fuel(bb.inventory_counts) if need_fuel else None
         if need_fuel and fuel is None:
-            self._furnace_has_active_batch = False
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "coal", max(1, math.ceil(missing / 8))))
 
         if smelt.input_item in _BATCH_SMELT_INPUTS and raw_have > need_raw_more:
@@ -546,15 +561,11 @@ class SmeltItemTask(Task):
         else:
             load_input_count = need_raw_more
 
-        if fuel is None:
-            fuel_load_count = 0
-        elif smelt.input_item in _BATCH_SMELT_INPUTS and raw_have > need_raw_more:
-            fuel_load_count = min(
-                bb.inventory_counts.get(fuel, 1),
-                max(1, math.ceil(load_input_count / 8)) if fuel in {"coal", "charcoal", "coal_block", "blaze_rod"} else max(1, load_input_count),
-            )
-        else:
-            fuel_load_count = max(1, math.ceil(missing / 8))
+        fuel_load_count = 0
+        if fuel is not None:
+            # Furnace burn time in ticks. One standard furnace recipe takes 200 ticks.
+            burn_ticks = {"coal": 1600, "charcoal": 1600, "coal_block": 16000, "blaze_rod": 2400, "stick": 100}
+            fuel_load_count = math.ceil((in_cnt + load_input_count) * 200 / burn_ticks.get(fuel, 300))
 
         load_out = self._container.load_furnace(
             bb,
@@ -581,8 +592,7 @@ class SmeltItemTask(Task):
         self._awaiting_placed_furnace = False
         self._furnace_pickup_attempted = False
         self._furnace_pickup_failures = 0
-        self._batch_mine_active = False
-        self._batch_mine_done = False
+        self._vein_bonus_ticks = 0
         self._furnace_landmark_exhausted = False
         self._furnace_nav_stalls = 0
         self._furnace_nav_steps = 0
@@ -1156,15 +1166,7 @@ class AcquireItemTask(Task):
             ore_filter = None
             if gather.preferred_y is not None and self.item != "obsidian":
                 def ore_filter(c: Coord3) -> bool:
-                    nbrs = [
-                        (c[0] + dx, c[1] + dy, c[2] + dz)
-                        for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
-                    ]
-                    fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, nbrs, max_age=3.0)
-                    return not any(
-                        (ent := fetched.get(nb)) is not None and ent.name in (LIQUID_BLOCKS | HAZARD_BLOCKS)
-                        for nb in nbrs
-                    )
+                    return _ore_neighbors_safe(self.ctx, bb, c)
             out = self._dig.dig_nearest_of_types(
                 bb, gather.block_types, radius=gather_radius, collect=True, max_dy=max_dy, candidate_filter=ore_filter
             )

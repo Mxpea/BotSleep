@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import signal
 import sys
+import threading
 
 from v2.app import run_v2_session
 from v2.kernel.config import ConfigError, load_config
@@ -69,16 +71,25 @@ def main(argv=None) -> int:
         print("Configuration valid.")
         return 0
 
-    return run_v2_session(
-        config,
-        once=args.once,
-        keep_connected=args.keep_connected,
-        resume=args.resume,
-        new_competition=args.new_competition,
-        acknowledge_model_idle=args.acknowledge_model_idle,
-        debug_commands=args.debug,
-        max_ticks_override=args.max_steps,
-    )
+    stop = threading.Event()
+    main_thread = threading.current_thread() is threading.main_thread()
+    if main_thread:
+        previous_handler = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        return run_v2_session(
+            config,
+            once=args.once,
+            keep_connected=args.keep_connected,
+            resume=args.resume,
+            new_competition=args.new_competition,
+            acknowledge_model_idle=args.acknowledge_model_idle,
+            debug_commands=args.debug,
+            max_ticks_override=args.max_steps,
+            should_stop=stop.is_set,
+        )
+    finally:
+        if main_thread:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 if __name__ == "__main__":
