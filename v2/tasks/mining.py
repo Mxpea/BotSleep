@@ -963,6 +963,7 @@ class MineResourceTask(Task):
 
         self._update_mining_anchors(bb, fx, fy, fz)
         self._record_step_and_protect(fx, fy, fz)
+        bb.set("active_mining_level", (bb.tick_index, bb.dimension, self.item, fy, self.target_y), writer=self.name)
         self._sync_trail_to_bb_and_db(bb)
         self._scan_opportunistic_lava_cave(bb, fy)
 

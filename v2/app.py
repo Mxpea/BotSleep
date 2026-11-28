@@ -90,6 +90,8 @@ class CompetitionSupervisor:
         self.last_inv_sig: Tuple[Tuple[str, int], ...] = ()
         self.last_completed: set[str] = set(comp_mgr.completed_ids)
         self.prepared_capabilities: Optional[set[str]] = None
+        self.mining_depths: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        self.descent_phase_used = False
 
     def step(self, rt: BTRuntime, client: MinecraftAgentClient, *, now_mono: Optional[float] = None) -> Optional[str]:
         now = time.monotonic() if now_mono is None else float(now_mono)
@@ -101,6 +103,8 @@ class CompetitionSupervisor:
             self.last_progress_mono = now
             self.last_shelter_mono = None
             self.prepared_capabilities = None
+            self.mining_depths.clear()
+            self.descent_phase_used = False
             if cur_id is not None and self.recorder:
                 self.recorder.record("INFO", "v2.competition", "COMPETITION_SELECT", {
                     "task_id": cur_id,
@@ -123,6 +127,22 @@ class CompetitionSupervisor:
         self.last_inv_sig = inv_sig
 
         if self.active_id is not None and not bb.get("pending_frozen"):
+            level = bb.get("active_mining_level")
+            if level and level[0] == bb.tick_index:
+                _, dim, item, feet_y, target_y = level
+                depth = max(feet_y, target_y)
+                low, steps = self.mining_depths.setdefault((dim, item), (depth, 0))
+                if depth < low:
+                    steps += 1
+                    self.mining_depths[(dim, item)] = depth, steps
+                    self.last_progress_mono = now
+                    if not self.descent_phase_used and steps >= 16:
+                        self.descent_phase_used = True
+                        self.started_mono = now
+                        if self.recorder:
+                            self.recorder.record("INFO", "v2.competition", "MINING_DESCENT_PHASE", {
+                                "task_id": self.active_id, "resource": item, "y": feet_y, "distinct_levels": steps,
+                            })
             spec = get_advancement_spec(self.active_id)
             if spec and spec.capabilities_req:
                 ready = CompetitionScheduler.owned_capabilities(bb, set()) & spec.capabilities_req

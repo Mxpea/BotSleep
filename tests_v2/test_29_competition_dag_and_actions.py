@@ -575,6 +575,31 @@ class TestCompetitionDagAndActions(unittest.TestCase):
         self.assertEqual(sup.started_mono, 570.0)
         self.assertEqual(sup.start_mono, 0.0)
 
+    def test_active_mining_descent_grants_one_task_phase_for_distinct_lower_levels(self) -> None:
+        from types import SimpleNamespace
+        from v2.app import CompetitionSupervisor
+
+        mgr = CompetitionManager(TaskCatalogue())
+        mgr.select_task("minecraft:story/shiny_gear")
+        sup = CompetitionSupervisor(mgr, start_mono=0)
+        rt = SimpleNamespace(bb=Blackboard())
+        def sample(y, now):
+            rt.bb.begin_tick()
+            rt.bb.set("active_mining_level", (rt.bb.tick_index, "overworld", "raw_iron", y, 16), writer="mining")
+            sup.step(rt, None, now_mono=now)
+        sample(80, 5)
+        sample(65, 10)
+        for i in range(20):
+            sample(65+i % 2, 12+i)
+        self.assertEqual(sup.started_mono, 0)
+        for i in range(1, 16):
+            sample(65-i, 40+i)
+        self.assertEqual(sup.started_mono, 55)
+        for i in range(1, 25):
+            sample(50-i, 60+i)
+        self.assertEqual(sup.started_mono, 55)
+        self.assertEqual(sup.start_mono, 0)
+
     def test_multi_bot_runner_and_workbench_competition_summary(self) -> None:
         from scripts.multi_bot_runner import build_bot_config
         from scripts.debug_workbench import summarize_competition_scores
