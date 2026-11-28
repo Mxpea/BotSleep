@@ -199,6 +199,29 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
         self.assertEqual(top_comp[0].item, "minecraft:story/enter_the_nether")
         self.assertEqual(top_comp[0].priority_tag, "PORTAL_GATE_READY")
 
+    def test_underground_miner_fills_bucket_from_visible_source_at_its_feet(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 12, 0.5))
+        sim.fill(-4, 10, -4, 4, 16, 4, "stone")
+        sim.fill(-1, 12, -1, 3, 13, 1, "air")
+        sim.set_block(2, 12, 0, "water", {"level": "0"})
+        sim.give("bucket", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "CaveTap", "w1")
+            client = MinecraftAgentClient(srv.base_url, "CaveTap", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "water_bucket", 1))
+                rt.tick_once()
+                self.assertEqual(sim.inventory_counts.get("water_bucket"), 1)
+                self.assertEqual(rt.bb.writes_this_tick, 1)
+                self.assertFalse(any(ep == "move_to" for ep, _ in sim.write_calls))
+            finally:
+                client.close()
+                db.close()
+
     def test_acquire_water_bucket_underground_returns_to_surface_and_flint_uses_carried_gravel(self) -> None:
         # 1) Underground with bucket and distant cave water pocket -> must trigger ReturnToSurfaceTask first!
         sim = VirtualMcApiServer(spawn_pos=(0.5, 42.0, 0.5))

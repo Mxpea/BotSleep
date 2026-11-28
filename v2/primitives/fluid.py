@@ -15,7 +15,7 @@ class FluidPrimitive:
         self._nav = NavigatePrimitive(ctx)
         self._dig = DigCollectPrimitive(ctx)
 
-    def pickup_liquid(self, bb: Blackboard, source_pos: Coord3) -> ActionOutcome:
+    def pickup_liquid(self, bb: Blackboard, source_pos: Coord3, *, from_current_stance: bool = False) -> ActionOutcome:
         """Pick up a water/lava source block using exact upstream y+0.85 LOS planning (<= 1 write)."""
         if bb.inventory_counts.get("bucket", 0) < 1:
             return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="missing_bucket")
@@ -25,6 +25,8 @@ class FluidPrimitive:
 
         # Approach general neighborhood first if far (> 5m)
         if dist3(bb.pos, (target[0] + 0.5, target[1] + 0.5, target[2] + 0.5)) > 5.0:
+            if from_current_stance:
+                return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="out_of_reach")
             return self._nav.step_to(
                 bb,
                 (target[0] + 0.5, target[1] + 1.0, target[2] + 0.5),
@@ -33,6 +35,8 @@ class FluidPrimitive:
             )
 
         plan = self.ctx.gateway.plan_liquid_interaction(bb.dimension, target, bb.pos, mode="pickup")
+        if from_current_stance and (plan.status != "READY" or plan.stand_pos != block_coord(bb.pos)):
+            return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="no_current_stance")
         if plan.status == "CLEAR_OCCLUDER" and plan.occluder_pos is not None:
             out = self._dig.dig_block(bb, plan.occluder_pos, collect=False)
             return ActionOutcome("PROGRESSED" if out.status == "OK" else out.status, "fluid_clear_occluder", reason=plan.reason, details={"occluder": list(plan.occluder_pos)})

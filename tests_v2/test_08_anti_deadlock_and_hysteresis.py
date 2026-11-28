@@ -41,6 +41,29 @@ class TestAntiDeadlockAndHysteresis(unittest.TestCase):
                     finally:
                         client.close()
 
+    def test_requested_drop_under_an_andesite_ceiling_has_a_pickaxe_route(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 10, 0.5))
+        sim.fill(-3, 7, -2, 5, 13, 2, "bedrock")
+        sim.fill(0, 10, 0, 1, 11, 0, "air")
+        sim.set_block(2, 8, 0, "cobblestone")
+        sim.set_block(2, 9, 0, "air")
+        sim.fill(2, 10, 0, 2, 11, 0, "andesite")
+        with VirtualMcHttpServer(sim) as srv:
+            client = MinecraftAgentClient(srv.base_url, "AndesiteMiner", "pass")
+            try:
+                client.login()
+                pf = Pathfinder3D(VirtualWorldGateway(client))
+                route = pf.plan("overworld", (0, 10, 0), (2, 9, 0), tolerance=0.5, allow_floor_opening=True)
+                self.assertIsNotNone(route)
+                digs = [s for s in route if s.action == "dig"]
+                self.assertEqual(digs[0].stand_after, (2, 9, 0))
+                self.assertIn(digs[0].target, {(2, 10, 0), (2, 11, 0)})
+                bare = pf.plan("overworld", (0, 10, 0), (2, 9, 0), tolerance=0.5, allow_floor_opening=True,
+                               avoid_block_breaking=lambda c: sim.block_name(*c) == "andesite")
+                self.assertIsNone(bare)
+            finally:
+                client.close()
+
     def test_hysteresis_enter_exit_radii_and_shield_raise_lower(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-20, 63, -20, 20, 63, 20, "stone")

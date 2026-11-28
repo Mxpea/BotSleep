@@ -743,12 +743,11 @@ class AcquireItemTask(Task):
     def _acquire_liquid_bucket(self, bb: Blackboard, liquid_name: str) -> str:
         if bb.inventory_counts.get("bucket", 0) < 1:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "bucket", 1, _depth=self._depth + 1))
-        if liquid_name == "water" and is_underground(bb, self.ctx.gateway):
-            return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+        underground_water = liquid_name == "water" and is_underground(bb, self.ctx.gateway)
         rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
             [liquid_name],
-            radius=48,
+            radius=4 if underground_water else 48,
             limit=24,
             properties={"level": 0},
         )
@@ -760,6 +759,14 @@ class AcquireItemTask(Task):
                 c = (int(pos[0]), int(pos[1]), int(pos[2]))
                 if not self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "fluid_pickup"):
                     sources.append(c)
+        if underground_water:
+            for source in sorted(sources, key=lambda pos: dist3(bb.pos, pos))[:3]:
+                out = self._fluid.pickup_liquid(bb, source, from_current_stance=True)
+                if out.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if out.status == "OK" or bb.writes_this_tick:
+                    return "RUNNING"
+            return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
         if not sources:
             return self.run_child(
                 bb,

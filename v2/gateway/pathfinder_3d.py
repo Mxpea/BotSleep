@@ -140,11 +140,15 @@ class Pathfinder3D:
             nm = block_name(c)
             return nm is not None and (nm in WATER_BLOCKS or (nm in PASS_THROUGH_BLOCKS and nm not in HAZARD_BLOCKS))
 
+        diggable = MICRO_DIG_ALLOWED
+        if allow_floor_opening:
+            diggable = diggable | {"andesite", "diorite", "granite", "tuff"}
+
         def can_dig_cell(c: Coord3) -> bool:
             if not allow_dig or avoid_fn(c) or gw.unreachable.is_blocked(dimension, c, "dig"):
                 return False
             nm = block_name(c)
-            if nm is None or nm not in MICRO_DIG_ALLOWED:
+            if nm is None or nm not in diggable:
                 return False
             # Never dig directly under lava or liquid
             above = block_name((c[0], c[1] + 1, c[2]))
@@ -271,27 +275,30 @@ class Pathfinder3D:
                                     if not gw.unreachable.is_edge_blocked(dimension, cur, nxt):
                                         neighbors.append((nxt, NavStep("bridge", (nx, cy - 1, nz), nxt), 3.5))
 
-                # A nearby item can land beneath the mine floor. Open an adjacent shelf only
-                # when the entire drop and its landing are known, dry and at most three blocks deep.
-                shelf = (nx, cy - 1, nz)
+                # A nearby item can land below a solid shelf or beneath a low cave ceiling.
                 if (
-                    allow_floor_opening and not cur_in_water and 1 <= cy - goal[1] <= 3
+                    allow_floor_opening and allow_dig and not cur_in_water and 1 <= cy - goal[1] <= 3
                     and abs(nx - goal[0]) + abs(nz - goal[2]) <= 6
-                    and shelf != (start[0], start[1] - 1, start[2])
-                    and is_safe_air((nx, cy, nz)) and is_safe_air((nx, cy + 1, nz))
-                    and can_dig_cell(shelf)
                 ):
-                    sides = [(nx + dx, cy - 1, nz + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
-                    if all((name := block_name(side)) is not None and name not in LIQUID_BLOCKS | HAZARD_BLOCKS for side in sides):
-                        for drop in (1, 2, 3):
-                            floor = (nx, cy - drop - 1, nz)
-                            if is_safe_solid(floor):
-                                nxt = (nx, cy - drop, nz)
-                                if not gw.unreachable.is_edge_blocked(dimension, cur, nxt):
-                                    neighbors.append((nxt, NavStep("dig", shelf, nxt), 3.4 + 0.4 * drop))
-                                break
-                            if not is_safe_air(floor):
-                                break
+                    for drop in (1, 2, 3):
+                        floor = (nx, cy - drop - 1, nz)
+                        if not is_safe_solid(floor):
+                            if is_safe_air(floor):
+                                continue
+                            break
+                        landing = (nx, cy - drop, nz)
+                        if gw.unreachable.is_edge_blocked(dimension, cur, landing):
+                            break
+                        column = [(nx, y, nz) for y in range(cy + 1, landing[1] - 1, -1)]
+                        blocked = [cell for cell in column if not is_safe_air(cell)]
+                        if not blocked or (start[0], start[1] - 1, start[2]) in blocked or not all(can_dig_cell(c) for c in blocked):
+                            break
+                        sides = {(nx + dx, y, nz + dz) for _, y, _ in blocked for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))}
+                        if all((name := block_name(c)) is not None and name not in LIQUID_BLOCKS | HAZARD_BLOCKS for c in sides):
+                            extra = blocked[1] if len(blocked) > 1 else None
+                            step = NavStep("dig", blocked[0], landing, extra=extra)
+                            neighbors.append((landing, step, 2.5 + 0.9 * len(blocked) + 0.4 * drop))
+                        break
 
                 # Micro-dig through 1x2 barrier (leaves/dirt/wall)
                 if allow_dig and is_safe_solid((nx, cy - 1, nz)):
