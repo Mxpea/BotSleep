@@ -423,7 +423,8 @@ def run_v2_session(
                     transient_tick_errors = 0
                 except APIError as err:
                     if (
-                        err.code in {"not_ready", "wrong_server", "dead", "backend_unavailable", "request_timeout"}
+                        (err.code in {"not_ready", "wrong_server", "dead", "backend_unavailable", "request_timeout"}
+                         or (err.code == "invalid_json" and err.details.get("read_only") is True))
                         and err.details.get("action_state") != "unknown"
                         and not once
                         and transient_tick_errors < 20

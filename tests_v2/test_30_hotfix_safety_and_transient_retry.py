@@ -10,6 +10,8 @@ import time
 import unittest
 from unittest import mock
 
+import requests
+
 from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
 from v2.app import run_v2_session
 from v2.bt import BTRuntime
@@ -344,6 +346,46 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
             finally:
                 client2.close()
                 db2.close()
+
+    def test_malformed_block_read_recovers_but_malformed_dig_keeps_unknown_outcome(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-5, 63, -5, 5, 63, 5, "stone")
+        real_json = requests.Response.json
+        bad = {"get_block": 1, "dig": 1}
+
+        def malformed_once(response, *args, **kwargs):
+            endpoint = response.url.rsplit("/", 1)[-1]
+            if bad.get(endpoint):
+                bad[endpoint] -= 1
+                raise ValueError("truncated gateway response")
+            return real_json(response, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv, mock.patch.object(requests.Response, "json", malformed_once):
+            cfg = copy.deepcopy(DEFAULTS)
+            cfg["mc_api"]["base_url"] = srv.base_url
+            cfg["agent"].update(name="ReadRetryBot", password="pass", mode="survival")
+            cfg["survival"].update(objective="starter", world_id="read_retry", state_dir=str(Path(td) / "runtime"))
+            cfg["debug"]["flight_recorder"].update(enabled=True, output_dir=str(Path(td) / "logs"))
+            cfg["debug"]["monitor"]["enabled"] = cfg["llm"]["enabled"] = False
+            with mock.patch("v2.app.time.sleep"):
+                self.assertEqual(run_v2_session(cfg, max_ticks_override=2), 0)
+            flight = next((Path(td) / "logs").glob("v2_flight_*.jsonl"))
+            events = [json.loads(line) for line in flight.read_text().splitlines()]
+            self.assertTrue(any(e["event"] == "TRANSIENT_TICK_RETRY" and e["data"]["code"] == "invalid_json" for e in events))
+            self.assertEqual(bad["get_block"], 0)
+
+            sim.set_block(1, 64, 0, "dirt")
+            client = MinecraftAgentClient(srv.base_url, "ReadRetryBot", "pass")
+            try:
+                client.login()
+                with self.assertRaises(APIError) as err:
+                    client.dig([1, 64, 0])
+                self.assertEqual(err.exception.details.get("action_state"), "unknown")
+                self.assertEqual(sim.block_name(1, 64, 0), "air")
+                self.assertEqual(sum(ep == "dig" and (args["x"], args["y"], args["z"]) == (1, 64, 0)
+                                     for ep, args in sim.write_calls), 1)
+            finally:
+                client.close()
 
     def test_run_v2_session_retries_transient_not_ready_and_never_swallows_unknown(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
