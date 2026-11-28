@@ -634,6 +634,9 @@ class MineResourceTask(Task):
         for _ in range(len(self._dirs)):
             dx, dz = self._dirs[self._dir_idx % len(self._dirs)]
             next_cell = (fx + dx, fy - int(descending), fz + dz)
+            if next_cell in self._blocked_approaches:
+                self._dir_idx += 1
+                continue
             if next_cell in self._visited_air and (
                 self._survey_ore is None or dist3(next_cell, self._survey_ore) >= dist3((fx, fy, fz), self._survey_ore)
             ):

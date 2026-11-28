@@ -114,6 +114,32 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_advancement_preserves_preparation_while_mining_descends(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 48, 0.5))
+        sim.fill(-5, 10, -5, 48, 51, 6, "stone")
+        sim.set_block(0, 48, 0, "air")
+        sim.set_block(0, 49, 0, "air")
+        for item, count in (("stone_pickaxe", 2), ("oak_log", 8), ("crafting_table", 1), ("coal", 4)):
+            sim.give(item, count)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, journal, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                mgr = CompetitionManager(TaskCatalogue())
+                task = mgr.build_task(ctx, "minecraft:adventure/summon_iron_golem")
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                rt.mount_goal(task)
+                for _ in range(task.max_steps + 12):
+                    rt.tick_once()
+                    self.assertNotEqual(rt.bb.goal_status, "NEEDS_AI", rt.bb.last_failure_reason)
+                self.assertLess(sim.pos[1], 40.0)
+                # Mere passage of ticks at the same best depth still consumes the local allowance.
+                task._steps = task.max_steps
+                self.assertEqual(task.tick(rt.bb), "NEEDS_AI")
+                self.assertEqual(rt.bb.last_failure_reason, "adv_timeout:summon_iron_golem")
+            finally:
+                client.close()
+                db.close()
+
     def test_graph_validation_and_catalogue_sync(self) -> None:
         validate_graph()
         cat = TaskCatalogue()

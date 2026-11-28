@@ -16,6 +16,7 @@ from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.acquire import AcquireItemTask
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
+from v2.tasks.mining import MineResourceTask
 
 
 def _as_coord3(raw: Any) -> Optional[Coord3]:
@@ -38,11 +39,15 @@ class _AdvPluginBase(Task):
         self._dig = DigCollectPrimitive(ctx)
         self._combat = CombatPrimitive(ctx)
         self._steps: int = 0
+        self._ingredient_highs: Dict[str, int] = {}
+        self._remaining_descent: Dict[Tuple[str, str], int] = {}
         self._placed_pos: Optional[Coord3] = None
         self._completed: bool = False
 
     def stop(self, bb: Blackboard) -> None:
         self._steps = 0
+        self._ingredient_highs.clear()
+        self._remaining_descent.clear()
         self._placed_pos = None
         self._completed = False
         super().stop(bb)
@@ -51,6 +56,21 @@ class _AdvPluginBase(Task):
         return self._completed
 
     def on_tick(self, bb: Blackboard) -> str:
+        child = self._active_child
+        while child is not None:
+            if isinstance(child, AcquireItemTask):
+                count = min(child.count, bb.inventory_counts.get(child.item, 0))
+                if count > self._ingredient_highs.get(child.item, 0):
+                    self._ingredient_highs[child.item] = count
+                    self._steps = 0
+            elif isinstance(child, MineResourceTask):
+                key = (bb.dimension, child.item)
+                remaining = max(0, math.floor(bb.pos[1]) - child.target_y)
+                previous = self._remaining_descent.setdefault(key, remaining)
+                if previous - remaining >= 4:
+                    self._remaining_descent[key] = remaining
+                    self._steps = 0
+            child = child._active_child
         res = self.step(bb)
         if res == "COMPLETED":
             self._completed = True

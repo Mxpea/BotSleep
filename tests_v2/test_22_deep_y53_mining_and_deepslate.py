@@ -81,15 +81,15 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
 
     def test_blocked_miner_backtracks_to_open_a_new_face(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
-        sim.fill(-6, 13, -5, 6, 20, 12, "stone")
+        sim.fill(-6, 13, -5, 12, 20, 12, "stone")
         for x in (-1, 0):
             sim.set_block(x, 16, 0, "air")
             sim.set_block(x, 17, 0, "air")
         for x, z in ((0, 1), (1, 0), (0, -1)):
             sim.set_block(x, 16, z, "obsidian")
             sim.set_block(x, 17, z, "obsidian")
-        sim.set_block(0, 16, 8, "iron_ore")
-        sim.set_block(0, 16, 9, "air")
+        sim.set_block(8, 16, 3, "iron_ore")
+        sim.set_block(9, 16, 3, "air")
         sim.give("stone_pickaxe", 1)
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
             db = UnifiedWorldDB.for_scope(td, srv.base_url, "BranchBot", "w1")
