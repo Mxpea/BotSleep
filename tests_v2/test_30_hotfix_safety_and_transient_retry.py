@@ -499,6 +499,16 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
                 self.assertEqual(sim_t.inventory_counts.get("coal"), 1)
                 self.assertEqual(sim_t.inventory_counts.get("stick"), 3)
                 self.assertEqual(task_t._steps_since_torch, 0)
+                # Backtracking along the same lit corridor must not consume a second torch.
+                sim_t.set_block(2, 16, 0, "air")
+                gw_t.write_through_dig(rt_t.bb.dimension, (2, 16, 0))
+                task_t._last_step_cell = (2, 16, 0)
+                task_t._steps_since_torch = MineResourceTask.TORCH_INTERVAL_STEPS
+                rt_t.bb.begin_tick()
+                rt_t.bb.inventory_counts = dict(sim_t.inventory_counts)
+                self.assertIsNone(task_t._try_place_torch(rt_t.bb, 1, 16, 0))
+                self.assertEqual(rt_t.bb.writes_this_tick, 0)
+                self.assertEqual(sim_t.inventory_counts.get("torch"), 3)
             finally:
                 client_t.close()
                 db_t.close()

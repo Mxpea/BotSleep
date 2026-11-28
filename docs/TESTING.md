@@ -1,5 +1,11 @@
 # 配置、客户端、生存、赛事与监控验证
 
+地下库存只有一个铁锭时，`test_golem_waits_for_a_pumpkin_or_iron_stock_underground` 检查规划器是否保留铁料。持有雕刻南瓜或凑齐四块铁块后，召唤铁傀儡重新进入候选。
+
+
+`test_level_miner_fills_dry_gap_before_stepping` 复现矿道横向路面缺一格的现场，检查填实路面前角色留在支撑点，并覆盖下方有熔岩时跳过填补。照明回归另检查折返回旧矿道时可以利用直通走廊内的火把，节省工具手柄和熔炉用煤。
+
+
 铁矿回归 `test_depleted_vein_refreshes_from_current_depth` 模拟在 Y=7 开采最后一块已探明铁矿。网关确认方块已变为空气时，原地重新探测，沿受保护的阶梯转向 Y=1 的候选矿脉。此浅层找铁策略只选择当前高度往下十格内且 Y≥1 的矿脉。
 
 

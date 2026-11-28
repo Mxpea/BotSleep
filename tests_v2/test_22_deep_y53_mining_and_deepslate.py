@@ -112,6 +112,37 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_level_miner_fills_dry_gap_before_stepping(self) -> None:
+        for below in ("stone", "lava"):
+            with self.subTest(below=below):
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+                sim.fill(-2, 11, -2, 4, 15, 2, "stone")
+                sim.set_block(0, 13, 0, "air")
+                sim.set_block(0, 14, 0, "air")
+                sim.set_block(1, 12, 0, "air")
+                sim.set_block(1, 11, 0, below)
+                for x, z in ((-1, 0), (0, 1), (0, -1)):
+                    sim.set_block(x, 13, z, "obsidian")
+                sim.give("cobblestone", 32)
+                with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+                    db = UnifiedWorldDB.for_scope(td, srv.base_url, "GapBot", "w1")
+                    client = MinecraftAgentClient(srv.base_url, "GapBot", "pass")
+                    try:
+                        client.login()
+                        gw = VirtualWorldGateway(client, db=db)
+                        bb = Blackboard()
+                        bb.status = client.get_status()["result"]
+                        bb.inventory_counts = dict(sim.inventory_counts)
+                        task = MineResourceTask(PrimitiveContext(gw, PendingTransactionJournal(db)), TaskCatalogue(), "raw_iron", 2)
+                        task._survey_ore = (9, 12, 0)
+                        task._advance_tunnel_step(bb, 0, 13, 0, {"iron_ore"}, False, descending=False, avoid_caves=False)
+                        self.assertEqual(sim.block_name(1, 12, 0), "cobblestone" if below == "stone" else "air")
+                        self.assertEqual(list(sim.pos), [0.5, 13.0, 0.5])
+                        self.assertLessEqual(bb.writes_this_tick, 1)
+                    finally:
+                        client.close()
+                        db.close()
+
     def test_depleted_vein_refreshes_from_current_depth(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 7, 0.5))
         sim.set_block(1, 6, 0, "iron_ore")

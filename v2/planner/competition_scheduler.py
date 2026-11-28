@@ -231,6 +231,10 @@ class CompetitionScheduler:
                     )
                 else:
                     is_opp = True
+            if aid == "minecraft:adventure/summon_iron_golem" and is_underground_band:
+                iron_supply = inv.get("iron_block", 0) * 9 + inv.get("iron_ingot", 0) + inv.get("raw_iron", 0)
+                if iron_supply < 36 and not (is_opp or inv.get("pumpkin") or inv.get("carved_pumpkin")):
+                    continue
             if aid in _ULTRA_RARE_ENTITY_ADVANCEMENTS and not is_opp:
                 continue
 

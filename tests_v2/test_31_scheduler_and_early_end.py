@@ -36,6 +36,23 @@ def _make_ctx(sim: VirtualMcApiServer, td: str, url: str, name: str = "SchedBot"
 
 
 class TestSchedulerAndEarlyEnd(unittest.TestCase):
+    def test_golem_waits_for_a_pumpkin_or_iron_stock_underground(self) -> None:
+        cat = TaskCatalogue()
+        mgr = CompetitionManager(cat)
+        scheduler = CompetitionScheduler(cat, mgr)
+        bb = Blackboard()
+        bb.status = {"dimension": "overworld", "pos": [0, 13, 0], "health": 13, "food": 13}
+        bb.inventory_counts = {"stone_pickaxe": 2, "iron_ingot": 1}
+        golem = "minecraft:adventure/summon_iron_golem"
+        def offered() -> bool:
+            return any(c.item == golem for c in scheduler.select_top(bb, limit=200))
+        self.assertFalse(offered())
+        bb.inventory_counts["carved_pumpkin"] = 1
+        self.assertTrue(offered())
+        del bb.inventory_counts["carved_pumpkin"]
+        bb.inventory_counts["iron_block"] = 4
+        self.assertTrue(offered())
+
     def test_rebuilding_after_death_keeps_iron_pick_visible_and_ignores_buried_skeletons(self) -> None:
         cat = TaskCatalogue()
         mgr = CompetitionManager(cat)

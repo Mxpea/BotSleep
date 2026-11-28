@@ -23,6 +23,7 @@ from v2.domain import (
     dist3,
     pick_best_item,
 )
+from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.craft import CraftPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
@@ -450,6 +451,16 @@ class MineResourceTask(Task):
         ):
             self._steps_since_torch = 0
             return None
+        nearby_lights = self.ctx.gateway.scan_blocks(bb.dimension, ["torch", "wall_torch"], radius=6, limit=8)
+        for light in nearby_lights:
+            pos = light.get("pos")
+            if not isinstance(pos, list) or len(pos) != 3 or sum(abs(a - b) for a, b in zip(pos, target)) > 5:
+                continue
+            ray = ray_cells(tuple(v + 0.5 for v in target), tuple(v + 0.5 for v in pos))[1:-1]
+            corridor = self.ctx.gateway.prefetch_blocks(bb.dimension, ray, max_age=3.0)
+            if all((cell := corridor.get(c)) is not None and cell.name in PASS_THROUGH_BLOCKS for c in ray):
+                self._steps_since_torch = 0
+                return None
         if not inv.get("torch"):
             sticks = inv.get("stick", 0)
             item = "torch"
@@ -645,6 +656,34 @@ class MineResourceTask(Task):
             return "NEEDS_AI"
         return "UNKNOWN" if out.status == "UNKNOWN" else "RUNNING"
 
+    def _fill_level_gap(self, bb: Blackboard, origin: Coord3, dx: int, dz: int) -> Optional[str]:
+        ore = self._survey_ore
+        x, y, z = origin
+        if ore is None or dx * (ore[0] - x) + dz * (ore[2] - z) <= 0:
+            return None
+        material = pick_best_item(bb.inventory_counts, ("cobblestone", "cobbled_deepslate", "dirt", "stone", "andesite", "diorite", "granite"))
+        floor = (x + dx, y - 1, z + dz)
+        if material is None or self.ctx.gateway.unreachable.is_blocked(bb.dimension, floor, "place"):
+            return None
+        anchor = (x, y - 1, z)
+        landing = (x + 2 * dx, y - 1, z + 2 * dz)
+        beneath = (floor[0], y - 2, floor[2])
+        feet = (floor[0], y, floor[2])
+        head = (floor[0], y + 1, floor[2])
+        sides = [(floor[0] + dz, y - 1, floor[2] - dx), (floor[0] - dz, y - 1, floor[2] + dx)]
+        cells = [anchor, landing, beneath, feet, head, *sides]
+        entries = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+        if any((e := entries.get(c)) is None or e.name in HAZARD_BLOCKS | LIQUID_BLOCKS for c in cells):
+            return None
+        if entries[anchor].name in NON_SOLID_BLOCKS:
+            return None
+        if entries[beneath].name in NON_SOLID_BLOCKS and entries[landing].name in NON_SOLID_BLOCKS:
+            return None
+        out = self._place.place_at(bb, material, floor)
+        if out.status == "UNKNOWN":
+            return "UNKNOWN"
+        return "RUNNING" if bb.writes_this_tick else None
+
     def _advance_tunnel_step(
         self,
         bb: Blackboard,
@@ -690,6 +729,10 @@ class MineResourceTask(Task):
                 if plug_res == "FAILED_WRITE":
                     return "RUNNING"
                 continue
+            if not descending and not avoid_caves and floor_ent is not None and floor_ent.name in AIR_BLOCKS:
+                fill = self._fill_level_gap(bb, (fx, fy, fz), dx, dz)
+                if fill is not None:
+                    return fill
             if floor_ent is None or floor_ent.name in NON_SOLID_BLOCKS or floor_ent.name in HAZARD_BLOCKS:
                 self._dir_idx += 1
                 continue
