@@ -30,6 +30,7 @@ from v2.domain import (
     PASS_THROUGH_BLOCKS,
     RANGED_MOBS,
     SCAFFOLD_BLOCKS,
+    WATER_BLOCKS,
     Coord3,
     block_coord,
     dist2_xz,
@@ -117,6 +118,7 @@ class HardSafetyBranch(Node):
         self._shield_raised: bool = False
         self._drown_last_pos: Optional[Tuple[float, float, float]] = None
         self._drown_stalls: int = 0
+        self._air_pocket_attempts: Dict[Tuple[Coord3, Coord3], int] = {}
         self._last_all_near: List[Tuple[float, Dict[str, Any]]] = []
         self._last_retreat_failed: bool = False
         self._last_write_error_code: str = ""
@@ -872,6 +874,36 @@ class HardSafetyBranch(Node):
             self._burrow_deep = False
         return status_ret
 
+    def _swim_to_adjacent_air(self, bb: Blackboard) -> Optional[Status]:
+        origin = x, y, z = block_coord(bb.pos)
+        sides = [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)]
+        cells = [(sx, yy, sz) for sx, sz in sides for yy in range(y - 2, y + 3)]
+        blocks = self.gateway.prefetch_blocks(bb.dimension, cells + [(x, y + 2, z)], max_age=0.6)
+        names = {c: e.name for c, e in blocks.items() if e is not None}
+        passable = AIR_BLOCKS | WATER_BLOCKS
+        for offset in (0, 1, -1):
+            for sx, sz in sides:
+                step = (sx, y + offset, sz)
+                floor = names.get((sx, step[1] - 1, sz))
+                if floor is None or floor in NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
+                    continue
+                if names.get(step) not in passable or names.get((sx, step[1] + 1, sz)) not in AIR_BLOCKS:
+                    continue
+                if offset > 0 and names.get((x, y + 2, z)) not in passable:
+                    continue
+                if offset < 0 and names.get((sx, y + 1, sz)) not in passable:
+                    continue
+                key = (origin, step)
+                if self._air_pocket_attempts.get(key, 0) >= 2:
+                    continue
+                self._air_pocket_attempts[key] = self._air_pocket_attempts.get(key, 0) + 1
+                yaw = math.atan2(bb.pos[0] - (sx + 0.5), bb.pos[2] - (sz + 0.5))
+                payload = {"forward": True, "jump": offset >= 0, "yaw": yaw, "ms": 300, "wait": True, "stop_on": ["death"]}
+                bb.last_action_outcome = "safety_swim_to_air"
+                result, _, _ = self._write_action(bb, "control", payload, lambda: self.gateway.client.control(**payload))
+                return result
+        return None
+
     def update(self, bb: Blackboard) -> Status:
         st = bb.status
         if not st.get("alive", True):
@@ -962,12 +994,17 @@ class HardSafetyBranch(Node):
             return status_ret
 
         # 2) Low oxygen / drowning -> dig ceiling if trapped, else surface buoyancy pulse
-        if st.get("submerged") and bb.oxygen <= self.low_oxygen_threshold:
+        wounded_in_mine = bb.health <= 6 and bb.pos[1] < 54 and bb.oxygen <= 15
+        if st.get("submerged") and (bb.oxygen <= self.low_oxygen_threshold or wounded_in_mine):
             if self._drown_last_pos is not None and (bb.pos[1] - self._drown_last_pos[1]) < 0.35:
                 self._drown_stalls += 1
             else:
                 self._drown_stalls = 0
             self._drown_last_pos = bb.pos
+            if wounded_in_mine or self._drown_stalls >= 1:
+                escape = self._swim_to_adjacent_air(bb)
+                if escape is not None:
+                    return escape
             if self._drown_stalls >= 1:
                 fx, fy, fz = block_coord(bb.pos)
                 for dy in (2, 1):
@@ -991,6 +1028,7 @@ class HardSafetyBranch(Node):
             return Status.RUNNING
         self._drown_stalls = 0
         self._drown_last_pos = None
+        self._air_pocket_attempts.clear()
 
         # 2b) Void-island cliff/edge guard: avoid stepping off sheer drop into void_air
         if (

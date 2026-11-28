@@ -31,6 +31,30 @@ from v2.tasks.competition import CompetitionManager
 
 
 class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
+    def test_wounded_submerged_miner_swims_to_adjacent_air_before_losing_health(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 46, 0.5))
+        sim.fill(-3, 43, -3, 3, 51, 3, "deepslate")
+        sim.fill(0, 46, 0, 0, 50, 0, "water")
+        sim.fill(1, 46, 0, 2, 47, 0, "air")
+        sim.fill(-1, 46, 0, -1, 47, 0, "air")
+        sim.set_block(-1, 45, 0, "lava")
+        sim.health, sim.oxygen = 3.33, 11
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "FloodedMine", "w1")
+            client = MinecraftAgentClient(srv.base_url, "FloodedMine", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), journal, enable_auto_sleep=False)
+                rt.tick_once()
+                self.assertEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual(rt.bb.last_action_outcome, "safety_swim_to_air")
+                self.assertGreater(sim.pos[0], 1)
+                self.assertFalse(client.get_status()["result"]["submerged"])
+            finally:
+                client.close()
+                db.close()
+
     def test_armed_miner_moves_away_from_creeper_before_the_first_hit(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
         sim.fill(-16, 63, -5, 16, 63, 5, "stone")
