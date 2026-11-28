@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 from v2.kernel.client import MinecraftAgentClient
 from v2.kernel.storage import UnifiedWorldDB
@@ -25,6 +26,22 @@ COMPETITION_TOOL_NAMES = (
 )
 
 
+_CORE_DEFERRED_RELEASE_ORDER: Dict[str, int] = {
+    "minecraft:story/mine_stone": 0,
+    "minecraft:story/upgrade_tools": 1,
+    "minecraft:story/smelt_iron": 2,
+    "minecraft:story/iron_tools": 3,
+    "minecraft:story/obtain_armor": 4,
+    "minecraft:story/mine_diamond": 5,
+    "minecraft:story/shiny_gear": 6,
+    "minecraft:story/lava_bucket": 7,
+    "minecraft:story/form_obsidian": 8,
+    "minecraft:story/enter_the_nether": 9,
+    "minecraft:story/enchant_item": 10,
+    "minecraft:story/deflect_arrow": 11,
+}
+
+
 class CompetitionManager:
     """Manages scoring eligibility, server /advancements truth, and TaskCatalogue route binding."""
 
@@ -36,11 +53,13 @@ class CompetitionManager:
         db: Optional[UnifiedWorldDB] = None,
         defer_seconds: float = 300.0,
         reset: bool = False,
+        allow_early_end: bool = False,
     ) -> None:
         self.catalogue = catalogue
         self.catalog: Dict[str, CompetitionEntry] = scoring_catalog(eligibility_overrides)
         self.db = db
         self.defer_seconds = float(defer_seconds)
+        self.allow_early_end: bool = bool(allow_early_end)
         self.completed_ids: set[str] = set()
         self.active_task_id: Optional[str] = None
         self.progress_note: str = ""
@@ -186,7 +205,59 @@ class CompetitionManager:
         self._persist()
         return {"ok": True, "exited": target, "reason": reason, "fails": fails, "defer_seconds": backoff}
 
-    def end_competition(self, reason: str = "completed") -> Dict[str, Any]:
+    def _has_uncompleted_executable(self) -> bool:
+        return any(aid not in self.completed_ids and self.is_executable(aid) for aid in self.catalog)
+
+    def release_earliest_deferred(self, now: Optional[float] = None, *, force: bool = False) -> Optional[str]:
+        """Clear the earliest-expiring deferred entry when no selectable tasks remain (tie-breaking to core story/mining)."""
+        ts = time.time() if now is None else float(now)
+        if not force and self.selectable_tasks(now=ts):
+            return None
+        cands = [
+            (aid, float(exp))
+            for aid, exp in self.deferred_until.items()
+            if aid in self.catalog and aid not in self.completed_ids and self.is_executable(aid)
+        ]
+        if not cands:
+            return None
+
+        def _release_key(item: Tuple[str, float]) -> Tuple[float, int, int, int, str]:
+            aid, exp = item
+            core_rank = _CORE_DEFERRED_RELEASE_ORDER.get(aid, 50 if aid.startswith("minecraft:story/") else 100)
+            entry = self.catalog[aid]
+            return (exp, core_rank, -entry.points, entry.difficulty, aid)
+
+        chosen_aid, _ = min(cands, key=_release_key)
+        self.deferred_until.pop(chosen_aid, None)
+        self._persist()
+        return chosen_aid
+
+    def end_competition(
+        self,
+        reason: str = "completed",
+        *,
+        remaining_seconds: Optional[float] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        rem_val: Optional[float] = None
+        if remaining_seconds is not None:
+            try:
+                rem_val = float(remaining_seconds)
+            except (TypeError, ValueError):
+                rem_val = None
+        if (
+            not self.allow_early_end
+            and not force
+            and rem_val is not None
+            and math.isfinite(rem_val)
+            and rem_val > 60.0
+            and self._has_uncompleted_executable()
+        ):
+            return {
+                "ok": False,
+                "error": "competition_time_remaining",
+                "remaining_seconds": round(rem_val, 1),
+            }
         self.ended = True
         self.end_reason = reason
         self.active_task_id = None

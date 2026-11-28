@@ -249,7 +249,12 @@ class DepsPlanner:
             or bb.get("pending_frozen")
         ):
             return None, None
+        if not self.compiler.competition.selectable_tasks():
+            self.compiler.competition.release_earliest_deferred()
         top = self.horizon.select_top(bb, limit=1)
+        if not top:
+            if self.compiler.competition.release_earliest_deferred(force=True) is not None:
+                top = self.horizon.select_top(bb, limit=1)
         if top and top[0].goal == "select_task":
             fb_task, fb_res = self.compiler.compile_tool_call("select_task", {"task_id": top[0].item}, bb)
             if fb_task is not None:
@@ -269,6 +274,12 @@ class DepsPlanner:
             fb_task, fb_res = self._competition_idle_fallback(bb, "idle_update_progress")
             if fb_task is not None and fb_res is not None:
                 task, res = fb_task, fb_res
+        elif task is None and tc.name == "end_competition" and res.get("error") == "competition_time_remaining":
+            cnt = int(bb.get("early_end_blocked_count", 0) or 0) + 1
+            bb.set("early_end_blocked_count", cnt, writer="deps_planner")
+            fb_task, fb_res = self._competition_idle_fallback(bb, "early_end_blocked")
+            if fb_task is not None and fb_res is not None:
+                task, res = fb_task, {**fb_res, "early_end_blocked_count": cnt}
         self.compactor.record_tool_turn(
             call_id=tc.id,
             tool_name=tc.name,
@@ -283,6 +294,14 @@ class DepsPlanner:
         self._refresh_opportunity_signals(bb)
         if self.brain is None:
             top = self.horizon.select_top(bb, limit=1)
+            if (
+                not top
+                and self.compiler.objective == "competition"
+                and self.compiler.competition is not None
+                and not bb.get("pending_frozen")
+            ):
+                if self.compiler.competition.release_earliest_deferred(force=True) is not None:
+                    top = self.horizon.select_top(bb, limit=1)
             if not top:
                 return None, {"ok": True, "action": "wait"}, None
             cand = top[0]

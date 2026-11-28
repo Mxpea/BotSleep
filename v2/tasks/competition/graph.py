@@ -98,7 +98,7 @@ ADVANCEMENT_GRAPH: Dict[str, AdvancementNodeSpec] = dict([
     _spec("minecraft:husbandry/ride_a_boat_with_a_goat", "interact_entity", "ride_a_boat_with_a_goat", req_items=(("oak_boat", 1),), triggers=_F({"goat"}), base_min=2.5, timeout_s=150.0, tier=1),
 
     # ---- Plugin 3: UseItemAndFishAdvTask ----
-    _spec("minecraft:husbandry/fishy_business", "use_item", "fishy_business", req_items=(("fishing_rod", 1),), triggers=_F({"water"}), base_min=2.2, timeout_s=180.0, tier=1),
+    _spec("minecraft:husbandry/fishy_business", "use_item", "fishy_business", req_items=(("fishing_rod", 1),), base_min=2.2, timeout_s=180.0, tier=1),
     _spec("minecraft:adventure/spyglass_at_parrot", "use_item", "spyglass_at_parrot", req_items=(("spyglass", 1),), triggers=_F({"parrot"}), base_min=2.5, timeout_s=150.0, tier=1),
     _spec("minecraft:adventure/spyglass_at_ghast", "use_item", "spyglass_at_ghast", req_items=(("spyglass", 1),), req_caps=_F({"nether"}), triggers=_F({"ghast"}), base_min=2.5, timeout_s=150.0, tier=2),
 

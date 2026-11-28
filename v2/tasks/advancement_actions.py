@@ -318,22 +318,35 @@ class InteractEntityAdvTask(_AdvPluginBase):
         super().stop(bb)
 
     def _step_breed(self, bb: Blackboard) -> str:
-        # Pick species where >= 2 entities exist nearby; fallback to chicken+wheat_seeds
+        # Pick species where >= 2 entities exist nearby AND at least one accepted food is owned (>= need_food) or producible.
+        need_food = max(0, 2 - len(self._fed_ids))
         chosen_species: Optional[str] = None
         chosen_food: str = "wheat_seeds"
         matched: List[dict] = []
+        fallback_choice: Optional[Tuple[str, str, List[dict]]] = None
+        saw_pair_without_food = False
+
         for sp, foods in self._BREED_SPECIES:
             rows = [e for e in bb.entities if str(e.get("name") or "") == sp and isinstance(e.get("pos"), list)]
-            if len(rows) >= 2:
+            if len(rows) < 2:
+                continue
+            owned_food = next((f for f in foods if bb.inventory_counts.get(f, 0) >= max(1, need_food)), None)
+            if owned_food is not None:
                 chosen_species = sp
-                owned_food = next((f for f in foods if bb.inventory_counts.get(f, 0) > 0), foods[0])
                 chosen_food = owned_food
                 matched = sorted(rows, key=lambda e: dist3(bb.pos, e["pos"]))
                 break
+            producible_food = next((f for f in foods if self.catalogue.can_produce(f)), None)
+            if producible_food is not None and fallback_choice is None:
+                fallback_choice = (sp, producible_food, sorted(rows, key=lambda e: dist3(bb.pos, e["pos"])))
+            elif producible_food is None:
+                saw_pair_without_food = True
+
+        if chosen_species is None and fallback_choice is not None:
+            chosen_species, chosen_food, matched = fallback_choice
         if chosen_species is None:
-            bb.last_failure_reason = "breed:need_two_matching_animals"
+            bb.last_failure_reason = "breed:no_producible_food" if saw_pair_without_food else "breed:need_two_matching_animals"
             return "NEEDS_AI"
-        need_food = max(0, 2 - len(self._fed_ids))
         if bb.inventory_counts.get(chosen_food, 0) < need_food:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, chosen_food, max(2, need_food)))
         for ent in matched:

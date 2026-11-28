@@ -48,6 +48,40 @@ _ENTITY_GATED_ADVANCEMENTS: FrozenSet[str] = frozenset({
     "minecraft:story/deflect_arrow",
     "minecraft:nether/distract_piglin",
 })
+_ULTRA_RARE_ENTITY_ADVANCEMENTS: FrozenSet[str] = frozenset({
+    "minecraft:husbandry/ride_a_boat_with_a_goat",
+    "minecraft:adventure/sniper_duel",
+    "minecraft:adventure/brush_armadillo",
+    "minecraft:adventure/spyglass_at_parrot",
+})
+_SURFACE_COMBAT_ADVANCEMENTS: FrozenSet[str] = frozenset({
+    "minecraft:adventure/kill_a_mob",
+    "minecraft:story/deflect_arrow",
+    "minecraft:adventure/shoot_arrow",
+    "minecraft:adventure/ol_betsy",
+    "minecraft:adventure/sniper_duel",
+})
+_SPINE_STAGE_0: FrozenSet[str] = frozenset({
+    "minecraft:story/mine_stone",
+    "minecraft:story/upgrade_tools",
+    "minecraft:husbandry/plant_seed",
+})
+_SPINE_STAGE_1: FrozenSet[str] = frozenset({
+    "minecraft:story/smelt_iron",
+    "minecraft:story/iron_tools",
+    "minecraft:story/obtain_armor",
+})
+_SPINE_STAGE_2: FrozenSet[str] = frozenset({
+    "minecraft:story/mine_diamond",
+    "minecraft:story/shiny_gear",
+})
+_SPINE_STAGE_3: FrozenSet[str] = frozenset({
+    "minecraft:story/enchant_item",
+    "minecraft:story/deflect_arrow",
+    "minecraft:story/lava_bucket",
+    "minecraft:story/form_obsidian",
+    "minecraft:story/enter_the_nether",
+})
 
 
 def _horizon_candidate_cls():
@@ -140,16 +174,26 @@ class CompetitionScheduler:
         rem_sec = float(rem_s) if isinstance(rem_s, (int, float)) and math.isfinite(float(rem_s)) else None
         portal_ready = self._is_portal_gate_ready(bb)
         is_underground_band = bb.dimension == "overworld" and bb.pos[1] < 54.0
-        has_unfinished_ug_core = any(
-            aid not in self.competition.completed_ids and aid in self.competition.catalog
-            for aid in _UNDERGROUND_CORE_REMAINING
-        )
         fail_counts = getattr(self.competition, "failure_counts", {})
         tod = int(bb.status.get("time_of_day", 1000)) % 24000
         is_night_or_rain = (12541 <= tod <= 23458) or bool(bb.status.get("is_raining"))
+        selectable = self.competition.selectable_tasks()
+        selectable_ids = {e.id for e in selectable}
+        has_unfinished_ug_core = any(aid in selectable_ids for aid in _UNDERGROUND_CORE_REMAINING)
+        if "stone_pick" not in caps and (
+            "minecraft:story/mine_stone" in selectable_ids
+            or "minecraft:story/upgrade_tools" in selectable_ids
+        ):
+            active_spine_stage = 0
+        elif any(aid in selectable_ids for aid in _SPINE_STAGE_1):
+            active_spine_stage = 1
+        elif any(aid in selectable_ids for aid in _SPINE_STAGE_2):
+            active_spine_stage = 2
+        else:
+            active_spine_stage = 3
 
         scored: List[Tuple[int, float, int, Any]] = []
-        for entry in self.competition.selectable_tasks():
+        for entry in selectable:
             aid = entry.id
             route = self.catalogue.advancement_route(aid)
             if route is None:
@@ -157,6 +201,22 @@ class CompetitionScheduler:
             kind, target = route
             spec = ADVANCEMENT_GRAPH.get(aid)
             if spec is not None and "nether" in spec.capabilities_req and bb.dimension != "the_nether":
+                continue
+
+            # Compute 24m opportunistic trigger early so ultra-rare entity tasks can be skipped when unseen
+            is_opp = False
+            if spec is not None and spec.world_triggers and (spec.world_triggers & signals):
+                if aid == "minecraft:husbandry/breed_an_animal":
+                    is_opp = (
+                        any(sig_counts.get(a, 0) >= 2 for a in ("chicken", "cow", "sheep"))
+                        or (
+                            sig_counts.get("pig", 0) >= 2
+                            and any(inv.get(f, 0) >= 2 for f in ("carrot", "potato", "beetroot"))
+                        )
+                    )
+                else:
+                    is_opp = True
+            if aid in _ULTRA_RARE_ENTITY_ADVANCEMENTS and not is_opp:
                 continue
 
             # Estimate remaining step cost cleanly (preserving test_23 est_steps=44 for avoid_vibration)
@@ -192,17 +252,17 @@ class CompetitionScheduler:
                 if inv.get("white_bed", 0) > 0:
                     gate_mult *= 0.05
 
-            # 2) Opportunistic 24m trigger boost + unseen-entity gating
-            is_opp = False
-            if spec is not None and spec.world_triggers and (spec.world_triggers & signals):
-                if aid == "minecraft:husbandry/breed_an_animal":
-                    is_opp = any(sig_counts.get(a, 0) >= 2 for a in ("chicken", "cow", "sheep", "pig"))
-                else:
-                    is_opp = True
+            # 2) Opportunistic 24m trigger boost + unseen-entity gating (all unseen entity tasks gated regardless of inventory)
             opp_mult = 2.2 if (is_opp and not unmet_caps) else (1.25 if is_opp else 1.0)
-            if aid in _ENTITY_GATED_ADVANCEMENTS and not is_opp and miss_steps > 0:
-                # Avoid blind 40x wandering for rare mobs/structures; let deterministic mining/crafting lead!
+            if aid in _ENTITY_GATED_ADVANCEMENTS and not is_opp:
+                # Avoid blind wandering for rare mobs/structures even when items are held; let deterministic mining/crafting lead!
                 gate_mult *= 0.12
+
+            # Underground low-HP guard: heavily down-weight surface combat advancements when injured underground
+            combat_hp_mult = 1.0
+            if is_underground_band and bb.health < 10.0 and aid in _SURFACE_COMBAT_ADVANCEMENTS:
+                combat_hp_mult = 0.03
+                opp_mult = 1.0
 
             # 3) UnlockSynergy fanout (prioritize T0/T1 unlockers naturally)
             fanout_pts = unlocked_capability_fanout(aid, self.competition.completed_ids, self.competition.catalog)
@@ -214,7 +274,7 @@ class CompetitionScheduler:
                 if est_minutes * 60.0 > rem_sec * _TIME_FIT_WINDOW:
                     time_fit = 0.05
 
-            # 5) Exponential failure decay + surface-first T0 sweep
+            # 5) Exponential failure decay + surface-first T0 sweep + Soft Spine progression
             fails = int(fail_counts.get(aid, 0))
             decay = 0.55 ** fails
             surface_mult = 1.0
@@ -231,7 +291,37 @@ class CompetitionScheduler:
             else:
                 mining_mult = 1.0
 
-            ppm = (eff_pts / max(0.35, est_minutes)) * opp_mult * gate_mult * time_fit * decay * surface_mult * mining_mult
+            task_stage: Optional[int] = (
+                0 if aid in _SPINE_STAGE_0 else (
+                    1 if aid in _SPINE_STAGE_1 else (
+                        2 if aid in _SPINE_STAGE_2 else (
+                            3 if aid in _SPINE_STAGE_3 else None
+                        )
+                    )
+                )
+            )
+            if task_stage is None:
+                spine_mult = 1.0
+            elif task_stage == active_spine_stage:
+                spine_mult = 1.45
+            elif task_stage < active_spine_stage:
+                spine_mult = 1.0
+            elif is_opp and not unmet_caps:
+                spine_mult = 0.85
+            else:
+                spine_mult = max(0.55, 1.0 - 0.18 * (task_stage - active_spine_stage))
+
+            ppm = (
+                (eff_pts / max(0.35, est_minutes))
+                * opp_mult
+                * gate_mult
+                * combat_hp_mult
+                * time_fit
+                * decay
+                * surface_mult
+                * mining_mult
+                * spine_mult
+            )
 
             allow_portal_pin = (
                 not is_underground_band
