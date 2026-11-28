@@ -60,20 +60,95 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
                 self.assertEqual(rt.bb.last_action_outcome, "safety_retreat:zombie")
                 self.assertLessEqual(sim.pos[0], 0.5)
                 self.assertGreaterEqual(abs(sim.pos[2] - 0.5), 4.0)
-                self.assertLessEqual(get_block_calls, 75)
+                self.assertLessEqual(get_block_calls, 120)
                 move_calls = [pl for ep, pl in sim.write_calls if ep == "move_to"]
                 self.assertTrue(move_calls)
-                self.assertEqual(move_calls[-1].get("stop_on"), [])
+                self.assertEqual(move_calls[-1].get("stop_on"), ["death"])
 
                 swim = SurfaceSwimExecutor(client, journal, pulse_ms=300)
                 st_swim = {"pos": [0.5, 62.0, 0.5], "dimension": "overworld", "oxygen": 20, "submerged": False}
                 swim.swim_step((2.5, 62.0, 0.5), st_swim)
                 ctrl_calls = [pl for ep, pl in sim.write_calls if ep == "control"]
                 self.assertTrue(ctrl_calls)
-                self.assertEqual(ctrl_calls[-1].get("stop_on"), [])
+                self.assertEqual(ctrl_calls[-1].get("stop_on"), ["death"])
             finally:
                 client.close()
                 db.close()
+
+    def test_hard_safety_retreat_rejects_headroom_block_two_block_drop_and_uses_death_stop_on(self) -> None:
+        # Threat at (-2.5, 64, 0.5) pushes straight retreat toward +X (0 deg):
+        # - Straight (+X) has a solid overhang block at (3, 65, 0) (headroom blocked!)
+        # - +45 deg (+X/+Z) has a 2-block drop trench at z=2..4 (y=63 & y=62 both air!)
+        # - -45 deg (+X/-Z) has solid ground at y=63 and clear headroom -> MUST pick z < 0.5!
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-10, 62, -12, 12, 62, 12, "stone")
+        sim.fill(-10, 63, -12, 12, 63, 12, "stone")
+        # Carve 2-block drop chasm on +45 deg (+X/+Z) sector
+        sim.fill(2, 62, 2, 7, 63, 7, "air")
+        # Low ceiling / solid headroom along straight +X ray at y=65
+        sim.fill(2, 65, -1, 7, 65, 1, "stone")
+        sim.add_entity(201, "zombie", (-2.5, 64.0, 0.5), kind="hostile")
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HeadDropBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HeadDropBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False, threat_radius=8.0)
+
+                with mock.patch.object(gw, "prefetch_blocks", wraps=gw.prefetch_blocks) as pf_mock:
+                    rt.tick_once()
+                # 1 call for LOS check + 1 single-batch call for _probe_pass (zero extra RTT!)
+                self.assertEqual(pf_mock.call_count, 2)
+                self.assertEqual(rt.bb.last_action_outcome, "safety_retreat:zombie")
+                self.assertLess(sim.pos[2], 0.0)
+                move_calls = [pl for ep, pl in sim.write_calls if ep == "move_to"]
+                self.assertEqual(move_calls[-1].get("stop_on"), ["death"])
+            finally:
+                client.close()
+                db.close()
+
+        # Verify lava escape and void edge guard also use stop_on=["death"] and no blind move_to when boxed by drops
+        sim2 = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim2.fill(-1, 63, -1, 1, 63, 1, "stone")
+        sim2.on_fire = True
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim2) as srv2:
+            db2 = UnifiedWorldDB.for_scope(td, srv2.base_url, "LavaStopBot", "w1")
+            client2 = MinecraftAgentClient(srv2.base_url, "LavaStopBot", "pass")
+            try:
+                client2.login()
+                journal2 = PendingTransactionJournal(db2)
+                gw2 = VirtualWorldGateway(client2, db=db2)
+                rt2 = BTRuntime(gw2, journal2, enable_auto_sleep=False)
+                rt2.tick_once()
+                self.assertEqual(rt2.bb.last_action_outcome, "safety_escape_lava")
+                ctrl_calls = [pl for ep, pl in sim2.write_calls if ep == "control"]
+                self.assertEqual(ctrl_calls[-1].get("stop_on"), ["death"])
+            finally:
+                client2.close()
+                db2.close()
+
+        # Surrounded by 2-block drops on all sides with creeper -> must NOT issue blind move_to off cliff
+        sim3 = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim3.set_block(0, 63, 0, "stone")
+        sim3.set_block(-4, 63, 0, "stone")
+        sim3.add_entity(202, "creeper", (-3.5, 64.0, 0.5), kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim3) as srv3:
+            db3 = UnifiedWorldDB.for_scope(td, srv3.base_url, "CliffSafeBot", "w1")
+            client3 = MinecraftAgentClient(srv3.base_url, "CliffSafeBot", "pass")
+            try:
+                client3.login()
+                journal3 = PendingTransactionJournal(db3)
+                gw3 = VirtualWorldGateway(client3, db=db3)
+                rt3 = BTRuntime(gw3, journal3, enable_auto_sleep=False, threat_radius=8.0)
+                rt3.tick_once()
+                self.assertEqual([ep for ep, _ in sim3.write_calls if ep == "move_to"], [])
+                self.assertEqual(rt3.bb.last_action_outcome, "safety_retreat_blocked:creeper")
+            finally:
+                client3.close()
+                db3.close()
 
     def test_walled_threat_exempts_after_single_fail_for_45s_and_resets_on_hurt(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))

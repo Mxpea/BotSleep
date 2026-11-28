@@ -253,6 +253,10 @@ def load_client_traces(run_dir: Path) -> Dict[str, Any]:
         llm_mounted = 0
         llm_discarded = 0
         no_pickaxe_hits = 0
+        flight_tool_locks = 0
+        trace_tool_locks = 0
+        flight_early_end_blocked = 0
+        trace_early_end_blocked = 0
         stalled_hits = 0
         descents = []
         was_above = True
@@ -281,6 +285,8 @@ def load_client_traces(run_dir: Path) -> Dict[str, Any]:
                         pr = d.get("plan_result") or {}
                         if pr.get("ok") and (pr.get("mounted") or pr.get("active_task_id")):
                             llm_mounted += 1
+                        if str(pr.get("error") or "") == "competition_time_remaining":
+                            flight_early_end_blocked += 1
                         if not trace_files:
                             timeline.append({
                                 "ts_ms": ts_ms, "ts_fmt": _fmt_ts_ms(ts_ms), "source": "client_llm",
@@ -312,6 +318,10 @@ def load_client_traces(run_dir: Path) -> Dict[str, Any]:
                         fail_str = str(d.get("fail") or "")
                         if "no_pickaxe" in fail_str:
                             no_pickaxe_hits += 1
+                        if "dig:no_proper_tool" in fail_str or "surface_escape:no_pickaxe" in fail_str:
+                            flight_tool_locks += 1
+                        if "competition_time_remaining" in fail_str:
+                            flight_early_end_blocked += 1
                         if "stalled_no_displacement" in fail_str:
                             stalled_hits += 1
                         if not trace_files:
@@ -348,13 +358,25 @@ def load_client_traces(run_dir: Path) -> Dict[str, Any]:
                     ts_ms = _safe_int(ev.get("ts_ms"), _safe_int(_safe_float(ev.get("ts")) * 1000))
                     if et == "STATE_TRANSITION":
                         to = d.get("to") or {}
-                        if "no_pickaxe" in str(to.get("fail") or ""):
+                        to_fail = str(to.get("fail") or "")
+                        if "no_pickaxe" in to_fail:
                             no_pickaxe_hits += 1
+                        if "dig:no_proper_tool" in to_fail or "surface_escape:no_pickaxe" in to_fail:
+                            trace_tool_locks += 1
+                        if "competition_time_remaining" in to_fail:
+                            trace_early_end_blocked += 1
+                    elif et == "LLM_RESPONSE":
+                        pr = d.get("plan_result") or {}
+                        if str(pr.get("error") or "") == "competition_time_remaining":
+                            trace_early_end_blocked += 1
                     src = "client_llm" if et.startswith("LLM_") else ("client_api" if et == "API_ERROR" else "client_bt")
                     timeline.append({
                         "ts_ms": ts_ms, "ts_fmt": _fmt_ts_ms(ts_ms), "source": src,
                         "player": player_name, "event": et, "summary": _summarize_client_event(et, d), "data": d,
                     })
+
+        tool_break_locks = trace_tool_locks if trace_tool_locks > 0 else flight_tool_locks
+        early_end_blocked = flight_early_end_blocked if flight_early_end_blocked > 0 else trace_early_end_blocked
 
         # Cluster shaft entries (>16m apart = distinct shaft sites)
         clusters: List[List[Any]] = []
@@ -377,6 +399,8 @@ def load_client_traces(run_dir: Path) -> Dict[str, Any]:
             "llm_mounted": llm_mounted,
             "llm_discarded": llm_discarded,
             "no_pickaxe_hits": no_pickaxe_hits,
+            "tool_break_locks": tool_break_locks,
+            "early_end_blocked": early_end_blocked,
             "stalled_hits": stalled_hits,
             "descents": len(descents),
             "distinct_shaft_sites": len(clusters),
@@ -681,10 +705,13 @@ def summarize_competition_scores(heatmap: Dict[str, Any], client: Dict[str, Any]
                 seen.add(aid)
                 scored_ids.append(aid)
         raw_score = sum(catalog[aid].points for aid in scored_ids)
+        adv_count = len(scored_ids)
         # Prefer client score checkpoint if server events omitted key
         cs_list = cb.get("comp_scores") or []
         if cs_list and raw_score == 0:
             raw_score = max(_safe_int(c.get("total_score")) for c in cs_list)
+        if cs_list and adv_count == 0:
+            adv_count = max(_safe_int(c.get("completed_count")) for c in cs_list)
         hb = hm_bots.get(bid) or {}
         ticks = max(1, _safe_int(hb.get("total_ticks")))
         elapsed_min = max(1.0, ((t_max - t_min) / 60000.0) if (t_min and t_max and t_max > t_min) else (ticks / 60.0))
@@ -692,7 +719,7 @@ def summarize_competition_scores(heatmap: Dict[str, Any], client: Dict[str, Any]
             "bot_id": bid,
             "player": pname,
             "score": raw_score,
-            "adv_count": len(scored_ids),
+            "adv_count": adv_count,
             "ppm": round(raw_score / elapsed_min, 2),
             "deaths": len(sp.get("deaths") or []),
             "timeouts": _safe_int(cb.get("comp_timeouts")),
@@ -700,10 +727,26 @@ def summarize_competition_scores(heatmap: Dict[str, Any], client: Dict[str, Any]
             "bare_hand_rock": len(sp.get("bare_hand_rock_breaks") or []),
             "stuck_pct": round(100.0 * _safe_int(hb.get("total_stuck_ticks")) / ticks, 1),
             "scored_ids": scored_ids,
+            "tool_break_locks": _safe_int(cb.get("tool_break_locks")),
+            "early_end_blocked": _safe_int(cb.get("early_end_blocked")),
         })
     rows.sort(key=lambda r: (-r["score"], -r["adv_count"], r["deaths"], r["bot_id"]))
     top3 = rows[:3]
     bot3 = rows[-3:] if len(rows) >= 3 else rows
+    worst_row = min(rows, key=lambda r: (r["score"], r["adv_count"], -r["deaths"], r["bot_id"])) if rows else None
+    worst_bot = (
+        {
+            "bot_id": worst_row["bot_id"],
+            "player": worst_row["player"],
+            "score": worst_row["score"],
+            "adv_count": worst_row["adv_count"],
+            "deaths": worst_row["deaths"],
+        }
+        if worst_row is not None
+        else None
+    )
+    tool_break_locks = sum(_safe_int(cb.get("tool_break_locks")) for cb in client["bots"].values())
+    early_end_blocked = sum(_safe_int(cb.get("early_end_blocked")) for cb in client["bots"].values())
     def _avg(sub: List[Dict[str, Any]], k: str) -> float:
         return round(sum(float(x[k]) for x in sub) / max(1, len(sub)), 2)
     return {
@@ -711,6 +754,11 @@ def summarize_competition_scores(heatmap: Dict[str, Any], client: Dict[str, Any]
         "has_scores": any(r["score"] > 0 or r["selects"] > 0 for r in rows),
         "mean_score": _avg(rows, "score"),
         "max_score": max((r["score"] for r in rows), default=0),
+        "min_score": min((r["score"] for r in rows), default=0),
+        "min_achievements": min((r["adv_count"] for r in rows), default=0),
+        "worst_bot": worst_bot,
+        "tool_break_locks": tool_break_locks,
+        "early_end_blocked": early_end_blocked,
         "top3_avg": {"score": _avg(top3, "score"), "deaths": _avg(top3, "deaths"), "timeouts": _avg(top3, "timeouts"), "stuck_pct": _avg(top3, "stuck_pct")},
         "bot3_avg": {"score": _avg(bot3, "score"), "deaths": _avg(bot3, "deaths"), "timeouts": _avg(bot3, "timeouts"), "stuck_pct": _avg(bot3, "stuck_pct")},
     }
@@ -734,6 +782,14 @@ def render_workbench_markdown(
         lines.append(f"- 服务端真值日志：`{server['path']}`（已对齐事件 `{server['event_count']}` 条，追踪玩家 `{len(server['players'])}` 名）")
     else:
         lines.append("- 服务端真值日志：未挂载（本报告使用客户端时间线与热力图重建；后续开启 `BotSleepDebug.jar` 后自动双端对齐）")
+    comp = summarize_competition_scores(heatmap, client, server)
+    wb = comp["worst_bot"]
+    wb_str = f"{wb['bot_id']}({wb['player']}, score={wb['score']}, adv={wb['adv_count']}, deaths={wb['deaths']})" if wb else "-"
+    lines.append(
+        f"- 底线指标：`worst_bot`=`{wb_str}` | `min_score`=**`{comp['min_score']}`** | "
+        f"`min_achievements`=**`{comp['min_achievements']}`** | `tool_break_locks`=**`{comp['tool_break_locks']}`** | "
+        f"`early_end_blocked`=**`{comp['early_end_blocked']}`**"
+    )
     if diff is not None:
         sd = diff["summary_deltas"]
         lines.append(f"- 较基线 `{diff['baseline_name']}`：停滞率 `{sd['stuck_pct']:+.2f} pp`、`>=6s 慢挖 {sd['dig_ge6s']:+d}`、`place:no_support {sd['place_no_support']:+d}`")
@@ -766,12 +822,12 @@ def render_workbench_markdown(
             f"{cb['llm_http']}/{cb['llm_mounted']}/{cb['llm_discarded']} | {srv_str} |"
         )
     lines.append("")
-    comp = summarize_competition_scores(heatmap, client, server)
     if comp["has_scores"]:
         lines.append("## 三、 竞赛得分排行榜与优胜 Bot 共性对比")
         lines.append("")
         lines.append(
-            f"- 均分：**`{comp['mean_score']}`** | 最高分：**`{comp['max_score']}`** | "
+            f"- 均分：**`{comp['mean_score']}`** | 最高分：**`{comp['max_score']}`** | 最低分：**`{comp['min_score']}`** | "
+            f"最末 Bot：`{wb_str}` | 最低成就：**`{comp['min_achievements']}`** | "
             f"Top-3 均值(`score={comp['top3_avg']['score']}`, `deaths={comp['top3_avg']['deaths']}`, `timeouts={comp['top3_avg']['timeouts']}`, `stuck={comp['top3_avg']['stuck_pct']}%`) "
             f"vs Bottom-3 均值(`score={comp['bot3_avg']['score']}`, `deaths={comp['bot3_avg']['deaths']}`, `timeouts={comp['bot3_avg']['timeouts']}`, `stuck={comp['bot3_avg']['stuck_pct']}%`)"
         )
@@ -824,6 +880,7 @@ def render_workbench_html(
         for c in sorted(heatmap["code_hotspots"].values(), key=lambda x: (-x["stuck_ticks"], -x["ticks"]))[:50]
     ]
 
+    comp_summary = summarize_competition_scores(heatmap, client, server)
     payload = {
         "run_name": heatmap["run_name"],
         "server_available": server["available"],
@@ -833,9 +890,14 @@ def render_workbench_html(
         "total_stuck": heatmap["total_stuck_ticks"],
         "dig_ge6s": heatmap["dig_ge6s"],
         "place_no_support": heatmap["place_no_support"],
+        "worst_bot": comp_summary["worst_bot"],
+        "min_score": comp_summary["min_score"],
+        "min_achievements": comp_summary["min_achievements"],
+        "tool_break_locks": comp_summary["tool_break_locks"],
+        "early_end_blocked": comp_summary["early_end_blocked"],
         "anomalies": anomalies,
         "diff": diff,
-        "competition": summarize_competition_scores(heatmap, client, server),
+        "competition": comp_summary,
         "timelines": merged_timelines,
         "bots_hm": bots_hm,
         "codes": codes_list,
@@ -1055,6 +1117,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--compare", default="", help="Optional baseline client run directory")
     parser.add_argument("--html-out", default="", help="Optional output HTML workbench path")
     parser.add_argument("--md-out", default="", help="Optional output Markdown report path")
+    parser.add_argument("--json-out", default="", help="Optional output JSON summary path")
     parser.add_argument("--top", type=int, default=20, help="Top hotspots to retain")
     args = parser.parse_args(argv)
 
@@ -1073,6 +1136,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     server = load_server_events(server_path)
     pacing = detect_pacing_episodes(server, client)
     anomalies = classify_anomalies(heatmap, client, server, baseline_hm, pacing=pacing)
+    comp = summarize_competition_scores(heatmap, client, server)
 
     md = render_workbench_markdown(heatmap, client, server, anomalies, diff=diff, pacing=pacing)
     if args.md_out:
@@ -1081,6 +1145,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         mp.write_text(md, encoding="utf-8")
     else:
         print(md)
+
+    if args.json_out:
+        jp = Path(args.json_out)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        summary_json = {
+            "run_name": heatmap["run_name"],
+            "total_ticks": heatmap["total_ticks"],
+            "stuck_pct": heatmap["stuck_pct"],
+            "worst_bot": comp["worst_bot"],
+            "min_score": comp["min_score"],
+            "min_achievements": comp["min_achievements"],
+            "mean_score": comp["mean_score"],
+            "max_score": comp["max_score"],
+            "tool_break_locks": comp["tool_break_locks"],
+            "early_end_blocked": comp["early_end_blocked"],
+            "competition": comp,
+            "anomalies": anomalies,
+        }
+        jp.write_text(json.dumps(summary_json, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if args.html_out:
         hp = Path(args.html_out)

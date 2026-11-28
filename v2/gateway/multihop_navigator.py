@@ -282,7 +282,7 @@ class MultiHopNavigator:
                 continue
             if c[0] != fx or c[2] != fz:
                 above_c = fetched.get((c[0], c[1] + 1, c[2]))
-                if above_c is None or above_c.name in WATER_BLOCKS:
+                if above_c is None or above_c.name in (WATER_BLOCKS | HAZARD_BLOCKS):
                     continue
             if avoid_block_breaking is not None and avoid_block_breaking(c):
                 continue

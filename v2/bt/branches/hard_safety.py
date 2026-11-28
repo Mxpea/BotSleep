@@ -514,8 +514,10 @@ class HardSafetyBranch(Node):
                     sz = math.floor(pz + dz * (dist_cand * frac))
                     if (sx, sz) != (start_cell[0], start_cell[2]) and (sx, sz) != (bx, bz) and (sx, sz) not in samples:
                         samples.append((sx, sz))
+                        probe_coords.append((sx, fy - 2, sz))
                         probe_coords.append((sx, fy - 1, sz))
                         probe_coords.append((sx, fy, sz))
+                        probe_coords.append((sx, fy + 1, sz))
                 raw_candidates.append((bx, bz, tuple(samples), abs(deg)))
                 for oy in y_offsets:
                     probe_coords.append((bx, fy + oy, bz))
@@ -526,12 +528,26 @@ class HardSafetyBranch(Node):
             for bx, bz, samples, abs_deg in raw_candidates:
                 blocked_mid = False
                 for sx, sz in samples:
+                    s_floor2 = self.gateway.get_block(bb.dimension, (sx, fy - 2, sz), allow_fetch=False)
                     s_floor = self.gateway.get_block(bb.dimension, (sx, fy - 1, sz), allow_fetch=False)
                     s_feet = self.gateway.get_block(bb.dimension, (sx, fy, sz), allow_fetch=False)
-                    if s_floor is not None and s_floor.name in (LIQUID_BLOCKS | HAZARD_BLOCKS):
+                    s_head = self.gateway.get_block(bb.dimension, (sx, fy + 1, sz), allow_fetch=False)
+                    if s_floor is None or s_feet is None or s_head is None:
                         blocked_mid = True
                         break
-                    if s_feet is not None and s_feet.name not in PASS_THROUGH_BLOCKS:
+                    if s_floor.name in (LIQUID_BLOCKS | HAZARD_BLOCKS):
+                        blocked_mid = True
+                        break
+                    if (
+                        s_floor.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS)
+                        and (s_floor2 is None or s_floor2.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS))
+                    ):
+                        blocked_mid = True
+                        break
+                    if s_feet.name not in PASS_THROUGH_BLOCKS or s_feet.name in HAZARD_BLOCKS:
+                        blocked_mid = True
+                        break
+                    if s_head.name not in PASS_THROUGH_BLOCKS or s_head.name in HAZARD_BLOCKS:
                         blocked_mid = True
                         break
                 if blocked_mid:
@@ -777,8 +793,8 @@ class HardSafetyBranch(Node):
                 return status_ret
             bb.last_action_outcome = "safety_escape_lava"
             status_ret, _, _ = self._write_action(
-                bb, "control", {"forward": True, "jump": True, "ms": 400, "stop_on": []},
-                lambda: self.gateway.client.control(forward=True, jump=True, ms=400, stop_on=[]),
+                bb, "control", {"forward": True, "jump": True, "ms": 400, "stop_on": ["death"]},
+                lambda: self.gateway.client.control(forward=True, jump=True, ms=400, stop_on=["death"]),
             )
             return status_ret
 
@@ -843,8 +859,8 @@ class HardSafetyBranch(Node):
                     status_ret, _, _ = self._write_action(
                         bb,
                         "move_to",
-                        {"x": safe_nb[0], "y": safe_nb[1], "z": safe_nb[2], "range": 0.8, "stop_on": []},
-                        lambda _s=safe_nb: self.gateway.client.move_to(x=_s[0], y=_s[1], z=_s[2], range=0.8, timeout_ms=2500, stop_on=[]),
+                        {"x": safe_nb[0], "y": safe_nb[1], "z": safe_nb[2], "range": 0.8, "stop_on": ["death"]},
+                        lambda _s=safe_nb: self.gateway.client.move_to(x=_s[0], y=_s[1], z=_s[2], range=0.8, timeout_ms=2500, stop_on=["death"]),
                     )
                     return status_ret
 
@@ -964,19 +980,12 @@ class HardSafetyBranch(Node):
 
         # Terrain-aware retreat via Pathfinder3D
         rx, ry, rz, found_path = self._select_terrain_retreat_target(bb, threat, d)
-        if not found_path:
-            if not occluded or recently_hurt:
-                if tname != "creeper" and ((d <= 3.5 and has_weapon) or d <= 2.5):
-                    return self._strike_with_best_weapon(bb, threat, tname, max_hits=2 if has_weapon else 1)
-                burrow_res = self._step_emergency_burrow(bb)
-                if burrow_res is not None:
-                    return burrow_res
-            elif d > 3.5 and eid >= 0 and self._retreat_path_fails.get(eid, 0) >= 1:
-                self._retreat_path_fails[eid] = self._retreat_path_fails.get(eid, 0) + 1
-                if self._try_exempt_walled_threat(bb, threat, d, recently_hurt, occluded):
-                    if self._shield_raised or bool(st.get("blocking", False)):
-                        return self._lower_shield(bb)
-                    return Status.FAILURE
+        if not found_path and (not occluded or recently_hurt):
+            if tname != "creeper" and ((d <= 3.5 and has_weapon) or d <= 2.5):
+                return self._strike_with_best_weapon(bb, threat, tname, max_hits=2 if has_weapon else 1)
+            burrow_res = self._step_emergency_burrow(bb)
+            if burrow_res is not None:
+                return burrow_res
 
         if bool(st.get("in_water") or st.get("submerged")):
             if eid >= 0 and self._swim_retreat_stalls.get(eid, 0) >= 2:
@@ -992,19 +1001,49 @@ class HardSafetyBranch(Node):
                 bb.last_action_outcome = f"safety_swim_retreat_yield:{tname}"
                 return Status.FAILURE
             bb.last_action_outcome = f"safety_swim_retreat:{tname}"
-            swim_target_y = (float(ry) if ry is not None else py) + 0.5
-            swim_res = self._swimmer.swim_step((rx, swim_target_y, rz), st)
+            # Never swim toward unprobed dry/hazard coordinates when no path was found; tread upward safely.
+            swim_target = (
+                (rx, (float(ry) if ry is not None else py) + 0.5, rz)
+                if found_path
+                else (px, py + 2.0, pz)
+            )
+            swim_res = self._swimmer.swim_step(swim_target, st)
             bb.writes_this_tick += 1
             if swim_res.status == "UNKNOWN":
                 bb.set("pending_frozen", True, writer=self.name)
                 return Status.RUNNING
             ok = swim_res.status not in {"FAILED"}
-            self._last_retreat_failed = not ok
+            self._last_retreat_failed = (not ok) or (not found_path)
             if eid >= 0:
                 self._swim_retreat_check = (eid, bb.pos, d)
             return Status.RUNNING
 
-        move_payload: Dict[str, Any] = {"x": rx, "z": rz, "range": 1.5, "timeout_ms": 2200, "stop_on": []}
+        if not found_path:
+            # Never issue a blind unprobed move_to into unverified hazards when _probe_pass found no dry path.
+            self._last_retreat_failed = True
+            self._pending_retreat_check = None
+            if eid >= 0:
+                self._retreat_path_fails[eid] = self._retreat_path_fails.get(eid, 0) + 1
+                self._retreat_blocked_eid = eid
+                if self._try_exempt_walled_threat(bb, threat, d, recently_hurt, occluded):
+                    if self._shield_raised or bool(st.get("blocking", False)):
+                        return self._lower_shield(bb)
+                    return Status.FAILURE
+            if self._has_shield(bb) and not bool(st.get("blocking", False)) and not self._shield_raised:
+                bb.last_action_outcome = f"safety_shield_raise:{tname}"
+                status_ret, _, ok = self._write_action(
+                    bb, "posture", {"sneak": False, "shield": True, "jump": False},
+                    lambda: self.gateway.client.posture(sneak=False, shield=True, jump=False),
+                )
+                if ok:
+                    self._shield_raised = True
+                return status_ret
+            bb.last_action_outcome = f"safety_retreat_blocked:{tname}"
+            if occluded and not recently_hurt:
+                return Status.RUNNING
+            return Status.FAILURE
+
+        move_payload: Dict[str, Any] = {"x": rx, "z": rz, "range": 1.5, "timeout_ms": 2200, "stop_on": ["death"]}
         if ry is not None:
             move_payload["y"] = ry
         bb.last_action_outcome = f"safety_retreat:{tname}"
@@ -1012,7 +1051,7 @@ class HardSafetyBranch(Node):
             bb,
             "move_to",
             move_payload,
-            lambda: self.gateway.client.move_to(x=rx, y=ry, z=rz, range=1.5, timeout_ms=2200, stop_on=[]),
+            lambda: self.gateway.client.move_to(x=rx, y=ry, z=rz, range=1.5, timeout_ms=2200, stop_on=["death"]),
         )
         self._last_retreat_failed = (not ok) or (not found_path)
         if not ok:

@@ -223,6 +223,7 @@ def run_v2_session(
     heatmap: Optional[HeatmapTracker] = None
     debug_tracer: Optional[DebugStateTracer] = None
     brain: Optional[OpenAIBrain] = None
+    replan_node: Optional[AsyncLLMReplanNode] = None
     db: Optional[UnifiedWorldDB] = None
     client: Optional[MinecraftAgentClient] = None
     login_attempted = False
@@ -319,7 +320,6 @@ def run_v2_session(
                 sleep_radius=sleep_cfg["radius"],
             )
 
-            replan_node: Optional[AsyncLLMReplanNode] = None
             if mode == "survival":
                 compiler = IntentCompiler(ctx, catalogue, objective=objective, competition=comp_mgr)
                 horizon = HorizonSelector(catalogue, objective=objective, intent=surv_cfg["intent"], competition=comp_mgr)
@@ -540,6 +540,11 @@ def run_v2_session(
         print(f"[v2] API error ({err.code}): {err.message}")
         return 1
     finally:
+        if replan_node is not None:
+            try:
+                replan_node.worker.join(timeout=8.0)
+            except Exception:
+                pass
         if client is not None:
             if login_attempted and client.token and not keep_session:
                 try:

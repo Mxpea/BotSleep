@@ -9,6 +9,7 @@ read-only monitor ports strictly isolated.
 
 import argparse
 import copy
+import json
 import math
 from pathlib import Path
 import subprocess
@@ -22,6 +23,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.analyze_heatmap import load_run_heatmaps
+from scripts.debug_workbench import (
+    DEFAULT_MC_PLUGINS_RUNS,
+    classify_anomalies,
+    detect_pacing_episodes,
+    load_client_traces,
+    load_server_events,
+    render_workbench_markdown,
+    summarize_competition_scores,
+)
 from v2.kernel.client import MinecraftAgentClient
 
 try:
@@ -165,8 +176,55 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-runtime-seconds", type=int, default=None, help="Override survival.max_runtime_seconds")
     parser.add_argument("--max-steps", type=int, default=None, help="Override survival.max_steps")
     parser.add_argument("--keep-connected", action="store_true", help="Pass --keep-connected to each bot worker")
+    parser.add_argument("--server-log", default="", help="Optional BotSleepDebug server_events.jsonl for post-run summary")
     parser.add_argument("--dry-run", action="store_true", help="Generate per-bot configs without connecting or running")
     return parser.parse_args(argv)
+
+
+def summarize_run_bottom_line(
+    run_log_dir: Path,
+    *,
+    server_log_path: Optional[Path] = None,
+    write_files: bool = True,
+) -> Dict[str, Any]:
+    """Compute post-run fleet bottom-line metrics and optionally write summary.json / summary.md."""
+    run_log_dir = Path(run_log_dir)
+    srv_path = server_log_path
+    if srv_path is None:
+        auto_srv = DEFAULT_MC_PLUGINS_RUNS / run_log_dir.name / "server_events.jsonl"
+        if auto_srv.is_file():
+            srv_path = auto_srv
+
+    heatmap = load_run_heatmaps(run_log_dir)
+    client = load_client_traces(run_log_dir)
+    server = load_server_events(srv_path)
+    comp = summarize_competition_scores(heatmap, client, server)
+    pacing = detect_pacing_episodes(server, client)
+    anomalies = classify_anomalies(heatmap, client, server, pacing=pacing)
+
+    summary: Dict[str, Any] = {
+        "run_id": run_log_dir.name,
+        "bot_count": len(comp["rows"]),
+        "total_ticks": heatmap["total_ticks"],
+        "stuck_pct": heatmap["stuck_pct"],
+        "worst_bot": comp["worst_bot"],
+        "min_score": comp["min_score"],
+        "min_achievements": comp["min_achievements"],
+        "mean_score": comp["mean_score"],
+        "max_score": comp["max_score"],
+        "tool_break_locks": comp["tool_break_locks"],
+        "early_end_blocked": comp["early_end_blocked"],
+        "bots": comp["rows"],
+        "competition": comp,
+    }
+    if write_files:
+        (run_log_dir / "summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        md = render_workbench_markdown(heatmap, client, server, anomalies, pacing=pacing)
+        (run_log_dir / "summary.md").write_text(md, encoding="utf-8")
+    return summary
 
 
 _SAFE_SPAWN_GROUND = frozenset({"grass_block", "dirt", "coarse_dirt", "podzol", "stone", "sand", "gravel"})
@@ -402,6 +460,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"{args.bot_prefix}{idx} exited rc={rc}", flush=True)
             time.sleep(2.0)
         print("ALL_DONE", results, flush=True)
+        run_log_dir = log_root / args.run_id
+        if run_log_dir.is_dir():
+            try:
+                srv_path = Path(args.server_log) if getattr(args, "server_log", "") else None
+                summary = summarize_run_bottom_line(run_log_dir, server_log_path=srv_path, write_files=True)
+                wb = summary.get("worst_bot") or {}
+                wb_label = wb.get("bot_id") or "-"
+                print(
+                    f"WORST_BOT_SUMMARY worst_bot={wb_label} min_score={summary['min_score']} "
+                    f"min_achievements={summary['min_achievements']} tool_break_locks={summary['tool_break_locks']} "
+                    f"early_end_blocked={summary['early_end_blocked']}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"SUMMARY_WARN {exc}", flush=True)
         return 0
     finally:
         for _idx, proc in bot_procs:
