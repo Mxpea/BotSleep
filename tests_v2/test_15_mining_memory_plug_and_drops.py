@@ -67,6 +67,33 @@ class TestMiningMemoryPlugAndDrops(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_requested_iron_behind_a_dry_diagonal_wall(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(2.5, 28, 0.5))
+        sim.fill(0, 26, -1, 3, 26, 3, "stone")
+        sim.fill(2, 27, 0, 2, 27, 1, "andesite")
+        sim.set_block(2, 28, 1, "andesite")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "OreAlcove", "w1")
+            client = MinecraftAgentClient(srv.base_url, "OreAlcove", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                primitive, bb = DigCollectPrimitive(ctx), Blackboard()
+                sim.entities = [{"id": 5, "name": "item", "item": "raw_ironx1", "pos": [1.5, 27, 1.9]}]
+                with patch.object(primitive._nav, "step_to", return_value=ActionOutcome("FAILED_LOCAL", "navigate")):
+                    _sync_bb(bb, sim)
+                    primitive.approach_requested_drop(bb, "raw_iron")
+                    _sync_bb(bb, sim)
+                    out = primitive.approach_requested_drop(bb, "raw_iron")
+                self.assertEqual(out.reason, "drop_wall_cleared")
+                self.assertEqual(sim.block_name(2, 28, 1), "air")
+                self.assertEqual(sim.block_name(2, 27, 0), "andesite")
+                self.assertEqual(bb.writes_this_tick, 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_deep_unsupported_ore_survives_failed_scaffold_placement(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
         sim.fill(-2, 12, -2, 0, 12, 2, "stone")
@@ -97,6 +124,9 @@ class TestMiningMemoryPlugAndDrops(unittest.TestCase):
         sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
         sim.fill(-2, 12, -2, 0, 12, 2, "stone")
         sim.set_block(1, 12, 0, "iron_ore")
+        # North opens into a lower gallery. The other exposed face contains water.
+        sim.set_block(1, 12, 1, "water")
+        sim.set_block(2, 12, 0, "stone")
         sim.give("cobblestone", 5)
         sim.give("stone_pickaxe", 1)
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
@@ -112,6 +142,12 @@ class TestMiningMemoryPlugAndDrops(unittest.TestCase):
                 primitive.dig_block(bb, (1, 12, 0), collect=True)
                 self.assertEqual(sim.block_name(1, 11, 0), "cobblestone")
                 self.assertEqual(sim.block_name(1, 12, 0), "iron_ore")
+                self.assertEqual(bb.writes_this_tick, 1)
+                _sync_bb(bb, sim)
+                primitive.dig_block(bb, (1, 12, 0), collect=True)
+                self.assertEqual(sim.block_name(1, 11, -1), "cobblestone")
+                self.assertEqual(sim.block_name(1, 12, 0), "iron_ore")
+                self.assertEqual(sim.block_name(1, 11, 1), "air")
                 self.assertEqual(bb.writes_this_tick, 1)
                 _sync_bb(bb, sim)
                 primitive.dig_block(bb, (1, 12, 0), collect=True)
