@@ -24,6 +24,7 @@ from v2.domain import (
     NON_SOLID_BLOCKS,
     PASS_THROUGH_BLOCKS,
     PICKAXE_TIERS,
+    PLANK_ITEMS,
     SCAFFOLD_BLOCKS,
     SOFT_OCCLUDERS,
     WATER_BLOCKS,
@@ -94,6 +95,7 @@ class LocalRecoveryBranch(Node):
         self._open_water_bearing_steps: int = 0
         self._equip_cooldown_until: Dict[str, float] = {}
         self._bed_attempts: Dict[Coord3, int] = {}
+        self._shelter_craft_after = 0.0
 
     def _pick_swim_target(self, bb: Blackboard) -> Tuple[float, float, float]:
         """Prefetch 5x3x5 (+headroom) around player and BFS for the nearest reachable standable dry shore cell."""
@@ -339,6 +341,24 @@ class LocalRecoveryBranch(Node):
         avail.sort(reverse=True)
         return avail[0][1]
 
+    def _prepare_shelter_workbench(self, bb: Blackboard) -> None:
+        inv = bb.inventory_counts
+        if (inv.get("crafting_table") or time.monotonic() < self._shelter_craft_after
+                or any(n and item.endswith(("_sword", "_axe")) for item, n in inv.items())
+                or max(inv.get("cobblestone", 0), inv.get("cobbled_deepslate", 0)) < 2):
+            return
+        if any(inv.get(plank, 0) >= 4 for plank in PLANK_ITEMS):
+            item = "crafting_table"
+        else:
+            log = pick_best_item(inv, sorted(LOG_BLOCKS))
+            if not log:
+                return
+            item = log.removesuffix("_log") + "_planks"
+        bb.last_action_outcome = f"shelter_craft:{item}"
+        res = self._write_action(bb, "craft", {"item": item, "count": 1}, lambda: self.gateway.client.craft(item, 1))
+        if res == Status.FAILURE:
+            self._shelter_craft_after = time.monotonic() + 60.0
+
     def _write_action(self, bb: Blackboard, endpoint: str, payload: Dict[str, Any], fn: Any) -> Status:
         tx_id = self.journal.begin_write(endpoint, payload, dimension=bb.dimension, pos=bb.pos)
         bb.writes_this_tick += 1
@@ -431,6 +451,7 @@ class LocalRecoveryBranch(Node):
 
         if not in_water and bb.get("in_sealed_burrow") and bb.get("sealed_burrow_cap"):
             bb.last_action_outcome = "waiting_in_shelter"
+            self._prepare_shelter_workbench(bb)
             return Status.RUNNING
 
         # 2) Water shore buoyancy: escape drowning or do a bounded shore-hop without starving AI replan

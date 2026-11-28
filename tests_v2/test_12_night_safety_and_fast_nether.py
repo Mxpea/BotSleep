@@ -168,6 +168,35 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_sheltered_unarmed_miner_prepares_a_portable_workbench_without_opening_the_roof(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 69, 0.5))
+        sim.fill(-2, 68, -2, 2, 71, 2, "stone")
+        sim.fill(0, 69, 0, 0, 70, 0, "air")
+        sim.health, sim.food, sim.time_of_day = 3.33, 14, 16000
+        sim.give("birch_log", 7)
+        sim.give("stick", 4)
+        sim.give("cobblestone", 100)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ShelterBenchBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ShelterBenchBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), journal, enable_auto_sleep=False)
+                rt.bb.set("in_sealed_burrow", True, writer="test")
+                rt.bb.set("sealed_burrow_cap", ("overworld", (0, 71, 0)), writer="test")
+                for _ in range(4):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual(sim.inventory_counts.get("crafting_table"), 1)
+                self.assertEqual(sim.inventory_counts.get("birch_log"), 6)
+                self.assertEqual([ep for ep, _ in sim.write_calls], ["craft", "craft"])
+                self.assertEqual(sim.block_name(0, 71, 0), "stone")
+                self.assertEqual(rt.bb.last_action_outcome, "waiting_in_shelter")
+            finally:
+                client.close()
+                db.close()
+
     def test_night_burrow_refuses_lava_below_and_respects_pending_unknown(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-10, 60, -10, 10, 63, 10, "stone")
