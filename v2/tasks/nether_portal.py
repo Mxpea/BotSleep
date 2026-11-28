@@ -998,9 +998,11 @@ class EnterNetherTask(Task):
         if inv.get("flint_and_steel", 0) < 1:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "flint_and_steel", 1))
         if not self._portal_complete_unlit:
-            if not _has_pickaxe_tier(inv, "iron_pickaxe"):
-                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "iron_pickaxe", 1))
-            has_any_bucket = (inv.get("water_bucket", 0) + inv.get("lava_bucket", 0) + inv.get("bucket", 0)) >= 1
+            has_any_bucket = any(inv.get(item, 0) for item in ("bucket", "water_bucket", "lava_bucket"))
+            # A stone pick can clear the mold and scaffold when casting from a carried bucket.
+            kit_pick = "stone_pickaxe" if has_any_bucket else "iron_pickaxe"
+            if not _has_pickaxe_tier(inv, kit_pick):
+                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, kit_pick, 1))
             if not has_any_bucket:
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "water_bucket", 1))
             if inv.get("water_bucket", 0) < 1 and inv.get("lava_bucket", 0) < 1 and self._portal_anchor is None:
