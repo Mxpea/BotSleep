@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
 from v2.bt import BTRuntime
@@ -42,6 +43,36 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 self.assertEqual(sim.inventory_counts.get("diamond"), 1)
                 self.assertGreaterEqual(sim.pos[1], -3)
                 self.assertEqual(sim.block_name(0, 5, 0), "stone")
+            finally:
+                client.close()
+                db.close()
+
+    def test_worn_iron_pick_reaches_surveyed_diamonds_before_making_a_spare(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 0, 0.5))
+        sim.fill(-4, -5, -5, 12, 5, 5, "deepslate")
+        sim.fill(0, 0, 0, 0, 1, 0, "air")
+        sim.set_block(6, 0, 0, "deepslate_diamond_ore")
+        sim.set_block(7, 0, 0, "air")
+        for item, count in {"iron_pickaxe": 1, "stone_pickaxe": 1, "crafting_table": 1,
+                            "birch_log": 4, "coal": 2, "stick": 1}.items():
+            sim.give(item, count)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "NearVein", "w1")
+            client = MinecraftAgentClient(srv.base_url, "NearVein", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                mine = MineResourceTask(ctx, TaskCatalogue(), "diamond", 1)
+                rt.mount_goal(mine)
+                with patch("v2.tasks.mining._pickaxe_effective_durability", return_value=40):
+                    for _ in range(32):
+                        rt.tick_once()
+                        self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                        self.assertIsNone(mine._active_child)
+                        if sim.inventory_counts.get("diamond"):
+                            break
+                self.assertEqual(sim.inventory_counts.get("diamond"), 1)
             finally:
                 client.close()
                 db.close()

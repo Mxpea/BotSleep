@@ -922,6 +922,10 @@ class MineResourceTask(Task):
                         AcquireItemTask(self.ctx, self.catalogue, log_name, inv.get(log_name, 0) + need_logs),
                     )
 
+        diamond_descent = self.item == "diamond" and self.target_y < fy <= 16
+        if diamond_descent:
+            self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
+
         # 1c) Deep deepslate gate (target_y < 0 and fy >= 0)
         if self.target_y < 0 and fy >= 0:
             equipped_at_depth = (
@@ -954,6 +958,10 @@ class MineResourceTask(Task):
             # A miner carrying a replacement kit can reassess after entering deepslate.
             first_landing = max(self.target_y, -8)
             descent_durability = min(220, 3 * (fy - first_landing) + 24) if equipped_at_depth else 220
+            if equipped_at_depth and diamond_descent and self._survey_ore is not None:
+                ox, oy, oz = self._survey_ore
+                steps_to_vein = abs(ox - fx) + abs(oy - fy) + abs(oz - fz)
+                descent_durability = min(descent_durability, 3 * steps_to_vein + 12)
             iron_ready = (iron_picks >= 2) or (iron_dur >= descent_durability) or (iron_picks >= 1 and inv.get("iron_ingot", 0) >= 3)
             if not iron_ready:
                 return self.run_child(
@@ -1064,9 +1072,8 @@ class MineResourceTask(Task):
         if detour_step is not None:
             return detour_step
 
-        # Probe from the normal mining band, using the same guarded staircase for a lower vein.
-        diamond_descent = self.item == "diamond" and self.target_y < fy <= 16
-        if diamond_descent or (fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal")):
+        # Also survey from the normal mining band when there was no descent survey.
+        if fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal"):
             self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
         depth = self.target_y
         if self._survey_ore is not None:
