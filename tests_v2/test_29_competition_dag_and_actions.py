@@ -235,6 +235,41 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_armed_daylight_wool_search_tries_sheep_before_falling_back_to_string(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-25, 63, -25, 25, 63, 25, "grass_block")
+        sim.give("stone_sword", 1)
+        sim.give("string", 2)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, _, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                bb = Blackboard()
+                obs = SyncBlackboardNode(gw)
+                obs.tick(bb)
+                task = AcquireItemTask(ctx, TaskCatalogue(), "white_wool", 3)
+                self.assertEqual(task.tick(bb), "RUNNING")
+                search = task._active_child
+                self.assertIsInstance(search, GatherMobDropTask)
+                self.assertEqual(search.mob_names, ("sheep",))
+                search._explore_steps = 4
+                obs.tick(bb)
+                self.assertEqual(task.tick(bb), "RUNNING")
+                # A remount at the same spot uses the crafting fallback after an empty survey.
+                remount = AcquireItemTask(ctx, TaskCatalogue(), "white_wool", 3)
+                obs.tick(bb)
+                remount.tick(bb)
+                self.assertEqual(remount._active_child.name, "acquire:stringx12")
+                # A fresh sheep sighting supersedes the remembered local miss.
+                x, y, z = bb.pos
+                sim.add_entity(301, "sheep", [x + 2, y, z], kind="passive", health=8.0)
+                obs.tick(bb)
+                remount.tick(bb)
+                self.assertIsInstance(remount._active_child, GatherMobDropTask)
+                self.assertEqual(remount._active_child.mob_names, ("sheep",))
+            finally:
+                client.close()
+                db.close()
+
     def test_gather_mob_drop_shears_and_cobweb(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-6, 63, -6, 6, 63, 6, "grass_block")

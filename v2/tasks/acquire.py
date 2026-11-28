@@ -1326,10 +1326,21 @@ class AcquireItemTask(Task):
         if self.item == "white_wool" and bb.inventory_counts.get("string", 0) < 4 * missing:
             sheep_visible = any(ent.get("name") == "sheep" for ent in bb.entities)
             unarmed = not any(n.endswith(("_sword", "_axe")) and cnt > 0 for n, cnt in bb.inventory_counts.items())
-            if sheep_visible or (unarmed and bb.pos[1] >= 58):
+            surface = bb.dimension == "overworld" and bb.pos[1] >= 58
+            daylight = int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
+            miss = bb.get("sheep_search_miss")
+            recent_miss = (miss and miss[0] == bb.dimension and dist3(bb.pos, miss[1]) <= 32
+                           and time.monotonic() - miss[2] < 180)
+            if sheep_visible or (surface and (unarmed or (daylight and not recent_miss))):
                 from v2.tasks.mob_gather import GatherMobDropTask
 
-                return self.run_child(bb, GatherMobDropTask(self.ctx, self.item, self.count, ("sheep",)))
+                search = GatherMobDropTask(self.ctx, self.item, self.count, ("sheep",), max_steps=12)
+                result = self.run_child(bb, search)
+                if result == "NEEDS_AI" and not sheep_visible and not unarmed:
+                    bb.set("sheep_search_miss", (bb.dimension, bb.pos, time.monotonic()), writer=self.name)
+                    self._clear_child(bb)
+                    return "RUNNING"
+                return result
 
         # 4) Craftable items (886-item TaskCatalogue!)
         rec = self.catalogue.get_best_recipe(self.item, bb.inventory_counts)
