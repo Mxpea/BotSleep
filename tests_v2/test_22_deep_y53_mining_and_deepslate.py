@@ -46,6 +46,39 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_miner_follows_ore_through_its_existing_passage(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-5, 13, -5, 5, 19, 12, "stone")
+        for z in range(-2, 4):
+            sim.set_block(0, 16, z, "air")
+            sim.set_block(0, 17, z, "air")
+        sim.set_block(0, 16, 9, "iron_ore")
+        sim.set_block(0, 16, 10, "air")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "PassageBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "PassageBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                task = MineResourceTask(PrimitiveContext(gw, journal), TaskCatalogue(), "raw_iron", 1)
+                for z in range(-2, 4):
+                    task._record_step_and_protect(0, 16, z)
+                rt.mount_goal(task)
+                for _ in range(40):
+                    rt.tick_once()
+                    if sim.inventory_counts.get("raw_iron"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("raw_iron"), 1)
+                moves = [p for ep, p in sim.write_calls if ep == "move_to"]
+                self.assertGreater(moves[0]["z"], 0.5)
+                self.assertFalse(any(p["z"] < 0 for p in moves))
+            finally:
+                client.close()
+                db.close()
+
     def test_iron_tunnel_descends_safely_to_observed_lower_vein(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.fill(-4, 3, -4, 4, 19, 17, "stone")

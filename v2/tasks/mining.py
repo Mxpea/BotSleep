@@ -185,7 +185,7 @@ class MineResourceTask(Task):
         self._place = PlaceBuildPrimitive(ctx)
         self._craft = CraftPrimitive(ctx)
         self._last_ore_survey: Optional[Tuple[str, Coord3]] = None
-        self._survey_depth = self.target_y
+        self._survey_ore: Optional[Coord3] = None
         self._next_food_check = 0.0
         self._dir_idx: int = 0
         self._dirs = ((1, 0), (0, 1), (-1, 0), (0, -1))
@@ -212,7 +212,7 @@ class MineResourceTask(Task):
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
         self._last_ore_survey = None
-        self._survey_depth = self.target_y
+        self._survey_ore = None
         self._tried_mine_shaft = False
         self._entry_reached = False
         self._mine_shaft_stalls = 0
@@ -540,19 +540,11 @@ class MineResourceTask(Task):
                 return "UNKNOWN"
         return None
 
-    def _orient_tunnel_to_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> None:
-        """Prefer ore at tunnel height, then a reachable iron vein just below the usual level."""
-        if self._last_ore_survey:
-            dim, previous = self._last_ore_survey
-            if dim == bb.dimension and dist3(origin, previous) < 6:
-                return
-        self._last_ore_survey = (bb.dimension, origin)
-        rows = self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=24, limit=32)
-        x, y, z = origin
-        self._survey_depth = self.target_y
-        same_level: List[Coord3] = []
-        lower_iron: List[Coord3] = []
-        for row in rows:  # Keep server distance order within each group.
+    def _survey_nearby_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> Optional[Coord3]:
+        """Prefer an ore at tunnel height, retaining the nearest accessible lower iron vein as fallback."""
+        lower_iron = None
+        y = origin[1]
+        for row in self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=24, limit=32):
             raw = row.get("pos")
             if not isinstance(raw, list) or len(raw) != 3:
                 continue
@@ -560,19 +552,22 @@ class MineResourceTask(Task):
             if self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
                 continue
             if -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY:
-                same_level.append(ore)
-            elif self.item == "raw_iron" and max(1, self.target_y - 10) <= ore[1] < y - 1:
-                lower_iron.append(ore)
-        for ore in same_level + lower_iron:
-            dx, dz = ore[0] - x, ore[2] - z
-            for heading in sorted(self._dirs, key=lambda d: d[0] * dx + d[1] * dz, reverse=True):
-                hx, hz = heading
-                if hx * dx + hz * dz <= 0:
-                    break
-                if (x + hx, y, z + hz) not in self._visited_air:
-                    self._dir_idx = self._dirs.index(heading)
-                    self._survey_depth = min(self.target_y, ore[1] + 1)
-                    return
+                return ore
+            if lower_iron is None and self.item == "raw_iron" and max(1, self.target_y - 10) <= ore[1] < y - 1:
+                lower_iron = ore
+        return lower_iron
+
+    def _orient_tunnel_to_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> None:
+        last = self._last_ore_survey
+        if last is None or last[0] != bb.dimension or dist3(origin, last[1]) >= 6:
+            self._last_ore_survey = (bb.dimension, origin)
+            self._survey_ore = self._survey_nearby_ore(bb, origin, block_types)
+        if self._survey_ore is None:
+            return
+        x, _, z = origin
+        dx, dz = self._survey_ore[0] - x, self._survey_ore[2] - z
+        if dx or dz:
+            self._dir_idx = max(range(len(self._dirs)), key=lambda i: self._dirs[i][0] * dx + self._dirs[i][1] * dz)
 
     def _advance_tunnel_step(
         self,
@@ -589,6 +584,12 @@ class MineResourceTask(Task):
         """Try all 4 cardinal directions in 1 tick for staircase descent or 1x2 horizontal tunneling."""
         for _ in range(len(self._dirs)):
             dx, dz = self._dirs[self._dir_idx % len(self._dirs)]
+            next_cell = (fx + dx, fy - int(descending), fz + dz)
+            if next_cell in self._visited_air and (
+                self._survey_ore is None or dist3(next_cell, self._survey_ore) >= dist3((fx, fy, fz), self._survey_ore)
+            ):
+                self._dir_idx += 1
+                continue
             if avoid_caves and self._direction_opens_into_cave(bb, fx, fy, fz, dx, dz, descending=descending):
                 self._dir_idx += 1
                 continue
@@ -906,7 +907,8 @@ class MineResourceTask(Task):
         # Probe from the normal mining band, using the same guarded staircase for a lower vein.
         if fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal"):
             self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
-        if fy > self._survey_depth:
+        depth = min(self.target_y, self._survey_ore[1] + 1) if self._survey_ore is not None else self.target_y
+        if fy > depth:
             for avoid_caves in cave_passes:
                 step_res = self._advance_tunnel_step(
                     bb,
