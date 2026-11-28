@@ -21,6 +21,7 @@ from v2.domain import (
     SCAFFOLD_BLOCKS,
     WATER_BLOCKS,
     block_coord,
+    dist2_xz,
     dist3,
     pick_best_item,
 )
@@ -1002,7 +1003,10 @@ class MineResourceTask(Task):
             reuse_target: Optional[Coord3] = None
             entering_mouth = False
             if entry is not None and shaft is not None and not self._entry_reached and dist3(bb.pos, entry) <= 64.0:
-                if dist3(bb.pos, entry) <= 3.0:
+                below_mouth = (shaft[1] < fy <= entry[1] - 4
+                               and dist2_xz(bb.pos, entry) <= entry[1] - fy + 8
+                               and is_underground(bb, self.ctx.gateway, min_surface_y=entry[1]))
+                if dist3(bb.pos, entry) <= 3.0 or below_mouth:
                     self._entry_reached = True
                     self._mine_shaft_stalls = 0
                     self._mine_shaft_last_pos = None
