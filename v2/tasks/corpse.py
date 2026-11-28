@@ -186,7 +186,7 @@ class RecoverDeathDropTask(Task):
             anchor: Optional[Coord3] = load_anchor_landmark(
                 self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer="corpse"
             )
-            if anchor is not None:
+            if anchor is not None and dist2_xz(anchor, drop_pos) <= 32:
                 anchor_pt = (anchor[0] + 0.5, float(anchor[1]), anchor[2] + 0.5)
                 if dist3(bb.pos, anchor_pt) <= 2.5:
                     self._via_anchor_done = True
@@ -203,7 +203,12 @@ class RecoverDeathDropTask(Task):
                 nav_target = (tread[0] + 0.5, float(tread[1]), tread[2] + 0.5)
         prev_pos = self._last_pos
         self._last_pos = bb.pos
-        out = self._nav.step_to(bb, nav_target, tolerance=1.0 if tread else 2.0)
+        horizontal = dist2_xz(bb.pos, nav_target)
+        surface_hop = bb.pos[1] >= 58 and nav_target[1] < 55 and horizontal > 32
+        if surface_hop:
+            x, y, z = bb.pos
+            nav_target = (x + (nav_target[0] - x) * 12 / horizontal, y, z + (nav_target[2] - z) * 12 / horizontal)
+        out = self._nav.step_to(bb, nav_target, tolerance=1.0 if tread else 2.0, xz_only=surface_hop)
         if out.status == "UNKNOWN":
             return "UNKNOWN"
         if out.status == "FAILED_LOCAL":

@@ -54,6 +54,29 @@ class TestCorpseRecoveryAndCombat(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_distant_underground_drop_uses_short_surface_hops_before_descending(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
+        sim.fill(-2, 75, -2, 28, 75, 24, "grass_block")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "RemoteCorpse", "w1")
+            client = MinecraftAgentClient(srv.base_url, "RemoteCorpse", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(RecoverDeathDropTask(ctx, TaskCatalogue()))
+                save_anchor_landmark(db, rt.bb, "last_surface_anchor", "surface_entry", (3, 76, 12))
+                rt.bb.set("active_corpse_drop", {"id": "far", "dim": "overworld",
+                          "pos": [90.5, 46, 55.5], "loaded_elapsed": 10}, writer="test")
+                rt.tick_once()
+                move = next(body for ep, body in sim.write_calls if ep == "move_to")
+                self.assertGreater(move["x"], 9)
+                self.assertLess(move["x"], 13)
+                self.assertIsNone(move.get("y"))
+            finally:
+                client.close()
+                db.close()
+
     def test_fresh_iron_batch_is_recovered_before_resuming_the_scoring_goal(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
         sim.fill(-3, 63, -4, 20, 63, 4, "stone")
