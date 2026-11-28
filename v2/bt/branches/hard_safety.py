@@ -452,6 +452,41 @@ class HardSafetyBranch(Node):
                 return cand
         return None
 
+    def _mine_stair_escape(self, bb: Blackboard) -> Optional[Tuple[float, float, float]]:
+        """Verify a short escape along connected treads previously walked by the miner."""
+        fx, fy, fz = block_coord(bb.pos)
+        trail = bb.get("mine_trail_state") or {}
+        floors = {tuple(c) for c in trail.get(bb.dimension, {}).get("protected_treads", [])
+                  if isinstance(c, (list, tuple)) and len(c) == 3}
+        current = (fx, fy - 1, fz)
+        if current not in floors:
+            return None
+        dangers = [mob["pos"] for _, mob in self._last_all_near]
+        def clearance(tread):
+            x, y, z = tread
+            return min(dist3((x + 0.5, y + 1, z + 0.5), pos) for pos in dangers)
+
+        path = [current]
+        for _ in range(4):
+            x, y, z = path[-1]
+            options = [(x+dx, y+dy, z+dz) for dx, dz in ((0, 1), (0, -1), (1, 0), (-1, 0))
+                       for dy in (0, 1) if (x+dx, y+dy, z+dz) in floors]
+            nxt = max(options, key=clearance, default=None)
+            if nxt is None or clearance(nxt) <= clearance(path[-1]):
+                break
+            path.append(nxt)
+        if len(path) < 3 or clearance(path[-1]) - clearance(current) < 1.5:
+            return None
+        free = {(x, y+h, z) for x, y, z in path for h in (1, 2)}
+        free.update((x, y+3, z) for (x, y, z), nxt in zip(path, path[1:]) if nxt[1] > y)
+        blocks = self.gateway.prefetch_blocks(bb.dimension, list(free.union(path)), max_age=1.0)
+        if any(not blocks.get(c) or blocks[c].name not in PASS_THROUGH_BLOCKS or blocks[c].name in HAZARD_BLOCKS for c in free):
+            return None
+        if any(not blocks.get(c) or blocks[c].name in NON_SOLID_BLOCKS | HAZARD_BLOCKS for c in path):
+            return None
+        x, y, z = path[-1]
+        return x + 0.5, float(y + 1), z + 0.5
+
     def _select_terrain_retreat_target(
         self,
         bb: Blackboard,
@@ -903,6 +938,13 @@ class HardSafetyBranch(Node):
         # 4) Actionable nearby hostile threat (hysteresis + night burrow + safe eating + shield + combat/retreat)
         threat = self._find_actionable_threat(bb, recently_hurt=recently_hurt)
 
+        if (threat is not None and bb.dimension == "overworld" and bb.pos[1] < 54
+                and self._burrow_origin is None and not st.get("in_water") and not st.get("submerged")
+                and (threat.get("name") == "creeper" or bb.health <= 6)):
+            escape = self._mine_stair_escape(bb)
+            if escape is not None:
+                return self._retreat_on_land(bb, threat, escape)
+
         # A confirmed contact hit can land again before the first floor block is dug.
         if threat is not None and bb.health <= 10 and dist3(bb.pos, threat["pos"]) <= 2.5:
             hit_by_threat = any(
@@ -1087,6 +1129,13 @@ class HardSafetyBranch(Node):
                 return Status.RUNNING
             return Status.FAILURE
 
+        return self._retreat_on_land(bb, threat, (rx, ry, rz))
+
+    def _retreat_on_land(self, bb: Blackboard, threat: Dict[str, Any], target: Tuple[float, Optional[float], float]) -> Status:
+        rx, ry, rz = target
+        tname = str(threat.get("name") or "")
+        eid = int(threat.get("id", -1))
+        d = dist3(bb.pos, threat["pos"])
         move_payload: Dict[str, Any] = {"x": rx, "z": rz, "range": 1.5, "timeout_ms": 2200, "stop_on": ["death"]}
         if ry is not None:
             move_payload["y"] = ry
@@ -1097,13 +1146,13 @@ class HardSafetyBranch(Node):
             move_payload,
             lambda: self.gateway.client.move_to(x=rx, y=ry, z=rz, range=1.5, timeout_ms=2200, stop_on=["death"]),
         )
-        self._last_retreat_failed = (not ok) or (not found_path)
+        self._last_retreat_failed = not ok
         if not ok:
             self._pending_retreat_check = None
-            if eid >= 0 and (self._last_write_error_code in {"path_not_found", "timeout", "stalled"} or not found_path):
+            if eid >= 0 and self._last_write_error_code in {"path_not_found", "timeout", "stalled"}:
                 self._retreat_path_fails[eid] = self._retreat_path_fails.get(eid, 0) + 1
                 self._retreat_blocked_eid = eid
-                self._try_exempt_walled_threat(bb, threat, d, recently_hurt, occluded)
+                self._try_exempt_walled_threat(bb, threat, d, self._is_recently_hurt(bb), self._is_los_occluded(bb, threat["pos"]))
         else:
             self._retreat_blocked_eid = None
             if eid >= 0:

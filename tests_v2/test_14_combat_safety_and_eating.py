@@ -29,6 +29,33 @@ class _CountingGoal:
 
 
 class TestCombatSafetyAndEating(unittest.TestCase):
+    def test_miner_escapes_creeper_up_the_walked_stairs(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 49, 0.5))
+        sim.time_of_day = 14600
+        sim.health = 16.3
+        sim.give("cobblestone", 8)
+        sim.fill(-3, 43, -5, 12, 55, 5, "stone")
+        treads = [[-i, 48+i, 0] for i in range(4)]
+        for x,y,z in treads:
+            sim.fill(x, y+1, z, x, y+3, z, "air")
+        sim.fill(1, 49, 0, 11, 51, 0, "air")
+        sim.add_entity(505, "creeper", (10.5, 49, 0.5), kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "StairEscape", "w1")
+            client = MinecraftAgentClient(srv.base_url, "StairEscape", "pass")
+            try:
+                client.login()
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                rt.bb.set("mine_trail_state", {"overworld": {"protected_treads": treads}}, writer="test")
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "safety_retreat:creeper")
+                self.assertEqual(sim.write_calls[-1][0], "move_to")
+                self.assertGreater(sim.write_calls[-1][1]["y"], 49)
+                self.assertLess(sim.write_calls[-1][1]["x"], -1)
+            finally:
+                client.close()
+                db.close()
+
     def test_attack_defaults_stop_on_death_and_allows_override(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-4, 63, -4, 4, 63, 4, "stone")
