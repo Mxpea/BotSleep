@@ -370,6 +370,36 @@ class TestCombatSafetyAndEating(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_wounded_miner_takes_cover_before_a_visible_night_group_closes(self) -> None:
+        for walled in (False, True):
+            with self.subTest(walled=walled):
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 77.0, 0.5))
+                sim.fill(-12, 72, -12, 12, 76, 12, "dirt")
+                sim.time_of_day = 17846
+                sim.health, sim.food = 12.6, 10
+                sim.give("cobblestone", 4)
+                sim.add_entity(71, "creeper", (9.5, 77.0, 0.5), kind="hostile")
+                sim.add_entity(72, "zombie", (10.5, 77.0, 2.5), kind="hostile")
+                if walled:
+                    sim.fill(4, 77, -3, 4, 80, 3, "stone")
+                with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+                    db = UnifiedWorldDB.for_scope(td, srv.base_url, "ShaftMiner", "w1")
+                    client = MinecraftAgentClient(srv.base_url, "ShaftMiner", "pass")
+                    try:
+                        client.login()
+                        rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                        for _ in range(5):
+                            rt.tick_once()
+                            self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                            if rt.bb.get("in_sealed_burrow"):
+                                break
+                        self.assertEqual(bool(rt.bb.get("in_sealed_burrow")), not walled)
+                        if walled:
+                            self.assertFalse(any(ep == "dig" for ep, _ in sim.write_calls))
+                    finally:
+                        client.close()
+                        db.close()
+
     def test_horizon_selector_stone_sword_milestone_and_portal_pinning(self) -> None:
         cat = TaskCatalogue()
         hs = HorizonSelector(cat, objective="daily")

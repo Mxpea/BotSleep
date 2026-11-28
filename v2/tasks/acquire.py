@@ -10,6 +10,7 @@ from v2.bt.blackboard import Blackboard
 from v2.domain import (
     AIR_BLOCKS,
     Coord3,
+    FOOD_ITEMS,
     FUEL_ITEMS,
     HAZARD_BLOCKS,
     LEAF_BLOCKS,
@@ -31,6 +32,7 @@ from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.base import Task
 from v2.tasks.catalogue import OVERWORLD_LOG_TYPES, TaskCatalogue
 from v2.tasks.explore import ExploreUntilTask
+from v2.tasks.food import HuntFoodTask, nearby_food_animals
 from v2.tasks.surface import (
     ReturnToSurfaceTask,
     is_underground,
@@ -1108,6 +1110,28 @@ class AcquireItemTask(Task):
                     return self._pickup_table_at(bb, p, return_on_ok="COMPLETED")
             return "COMPLETED"
         missing = self.count - have
+
+        pickup = self._dig.approach_requested_drop(bb, self.item)
+        if pickup is not None:
+            if pickup.status == "UNKNOWN":
+                return "UNKNOWN"
+            if pickup.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                return "RUNNING"
+
+        if (
+            self.item in PICKAXE_TIERS and bb.health <= 8 and bb.food < 18
+            and bb.dimension == "overworld" and int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
+            and not any(have > 0 and name in FOOD_ITEMS for name, have in bb.inventory_counts.items())
+            and time.monotonic() >= bb.get("tool_rebuild_hunt_after", 0.0)
+            and (isinstance(self._active_child, HuntFoodTask) or nearby_food_animals(bb))
+        ):
+            hunt = self.run_child(bb, HuntFoodTask(self.ctx, min_food_items=1, max_steps=8))
+            if hunt in {"RUNNING", "UNKNOWN"}:
+                return hunt
+            self._clear_child(bb)
+            bb.set("tool_rebuild_hunt_after", time.monotonic() + 60, writer="acquire")
+            if bb.writes_this_tick:
+                return "RUNNING"
 
         if (
             not self._reentry_checked

@@ -17,6 +17,56 @@ from v2.tasks.mining import _pickaxe_effective_durability
 
 
 class TestMiningDurabilityAndTrail(unittest.TestCase):
+    def test_requested_pickaxe_on_ground_preempts_its_rebuild(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 72, 0.5))
+        sim.fill(-4, 71, -4, 21, 71, 4, "grass_block")
+        sim.add_entity(301, "item", [2.5, 72, 0.5], kind="object")
+        sim.entities[-1]["item"] = "wooden_pickaxex1"
+        sim.add_entity(302, "item", [17.5, 72, 0.5], kind="object")
+        sim.entities[-1]["item"] = "iron_pickaxex1"
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DroppedTool", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DroppedTool", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                task = AcquireItemTask(ctx, TaskCatalogue(), "iron_pickaxe", 1)
+                rt.mount_goal(task)
+                rt.tick_once()
+                self.assertTrue(any(ep == "move_to" and p["x"] > 2.5 for ep, p in sim.write_calls))
+                self.assertIsNone(task._active_child)
+                self.assertEqual(rt.bb.goal_status, "RUNNING")
+                sim.entities.clear()
+                sim.give("iron_pickaxe", 1)
+                rt.tick_once()
+                self.assertEqual(rt.bb.goal_status, "COMPLETED")
+            finally:
+                client.close()
+                db.close()
+
+    def test_critically_injured_tool_builder_hunts_before_rebuilding(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 78, 0.5))
+        sim.fill(-6, 77, -6, 6, 77, 6, "grass_block")
+        sim.health, sim.food, sim.time_of_day = 3.33, 17, 106
+        sim.add_entity(303, "pig", [3, 78, 0.5], kind="passive")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "InjuredBuilder", "w1")
+            client = MinecraftAgentClient(srv.base_url, "InjuredBuilder", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "iron_pickaxe", 1))
+                rt.tick_once()
+                self.assertEqual([p["entity_id"] for ep, p in sim.write_calls if ep == "attack"], [303])
+                self.assertEqual(rt.bb.writes_this_tick, 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_wounded_miner_takes_nearby_food_before_descending(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 65, 0.5))
         sim.fill(-5, 64, -3, 5, 64, 3, "grass_block")

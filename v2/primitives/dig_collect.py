@@ -38,6 +38,7 @@ class DigCollectPrimitive:
         self._vein_origin: Optional[Tuple[str, Tuple[float, float, float]]] = None
         self._last_collect_dig: Optional[Tuple[str, Coord3, int]] = None
         self._ignored_drop_keys: Set[str] = set()
+        self._requested_drop_attempts: Dict[str, int] = {}
         self._skip_upstream_collect_until: float = 0.0
 
     def clear_cache(self) -> None:
@@ -48,23 +49,31 @@ class DigCollectPrimitive:
         self._vein_origin = None
         self._last_collect_dig = None
         self._ignored_drop_keys.clear()
+        self._requested_drop_attempts.clear()
         self._skip_upstream_collect_until = 0.0
 
     @staticmethod
     def _is_item_entity(ent: Dict[str, Any]) -> bool:
         return str(ent.get("name") or "") == "item" or str(ent.get("type") or "") == "item"
 
-    def _extract_item_drops(self, bb: Blackboard) -> List[Tuple[float, Tuple[float, float, float], str]]:
+    def _extract_item_drops(self, bb: Blackboard, requested: Optional[str] = None) -> List[Tuple[float, Tuple[float, float, float], str]]:
         drops: List[Tuple[float, Tuple[float, float, float], str]] = []
         for ent in bb.entities:
             if not isinstance(ent, dict) or not self._is_item_entity(ent):
                 continue
+            if requested is not None:
+                stack = str(ent.get("item") or "").removeprefix("minecraft:")
+                name, _, count = stack.rpartition("x")
+                if stack != requested and not (name == requested and count.isdecimal()):
+                    continue
             raw_pos = ent.get("pos")
             if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) != 3:
                 continue
             epos = (float(raw_pos[0]), float(raw_pos[1]), float(raw_pos[2]))
             d = dist3(bb.pos, epos)
-            if not (self.DROP_PICKUP_MIN_DIST < d <= self.DROP_PICKUP_MAX_DIST):
+            if requested is not None and d > 24:
+                continue
+            if requested is None and not (self.DROP_PICKUP_MIN_DIST < d <= self.DROP_PICKUP_MAX_DIST):
                 continue
             eid = ent.get("id")
             dkey = f"{bb.dimension}:{eid if eid is not None else (round(epos[0], 1), round(epos[1], 1), round(epos[2], 1))}"
@@ -73,6 +82,15 @@ class DigCollectPrimitive:
             drops.append((d, epos, dkey))
         drops.sort(key=lambda row: row[0])
         return drops
+
+    def approach_requested_drop(self, bb: Blackboard, name: str) -> Optional[ActionOutcome]:
+        """Approach a visible matching stack before spending resources on its recipe."""
+        for _, pos, key in self._extract_item_drops(bb, name):
+            attempts = self._requested_drop_attempts.get(key, 0)
+            if attempts < 6:
+                self._requested_drop_attempts[key] = attempts + 1
+                return self._nav.step_to(bb, pos, tolerance=0.8)
+        return None
 
     def _record_post_dig_drop_hint(self, bb: Blackboard, target: Coord3) -> None:
         self._last_collect_dig = (bb.dimension, target, bb.tick_index)

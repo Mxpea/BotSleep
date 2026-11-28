@@ -925,16 +925,26 @@ class HardSafetyBranch(Node):
         if (
             not bool(bb.get("in_sealed_burrow", False))
             and is_night
-            and bb.health <= 10.0
             and not st.get("in_water")
             and not st.get("submerged")
             and (self._burrow_origin is not None or pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is not None)
         ):
+            # At a shaft mouth a wounded, hungry miner can still dig while a group is approaching.
+            # Once a pursuer is within striking distance, leave the immediate response to combat.
+            exposed_to_group = (
+                10 < bb.health <= 14 and bb.food < 18 and self._burrow_origin is None
+                and len(self._last_all_near) >= 2 and self._last_all_near[0][0] >= 6
+                and sum(
+                    1 for distance, mob in self._last_all_near[:3]
+                    if distance <= 14 and abs(mob["pos"][1] - bb.pos[1]) <= 3
+                    and not self._is_los_occluded(bb, mob["pos"])
+                ) >= 2
+            )
             has_ranged = any(str(e.get("name") or "") in RANGED_MOBS for _, e in self._last_all_near)
             should_burrow = (
-                self._burrow_origin is not None
+                self._burrow_origin is not None or exposed_to_group
                 or (
-                    bool(self._last_all_near)
+                    bb.health <= 10 and bool(self._last_all_near)
                     and (
                         len(self._last_all_near) >= 2
                         or has_ranged
