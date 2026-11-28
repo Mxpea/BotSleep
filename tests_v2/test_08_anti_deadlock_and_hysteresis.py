@@ -58,6 +58,18 @@ class TestAntiDeadlockAndHysteresis(unittest.TestCase):
                 self.assertTrue(batches and max(batches) <= 24)
                 self.assertFalse(sim.write_calls)
                 self.assertFalse(gw.unreachable.is_blocked("overworld", (7, 64, 0), "navigate"))
+
+                wounded_status = client.get_status()["result"]
+                def respawn_while_reading(dim, cells, **kwargs):
+                    sim.health = 15.0
+                    sim.pos = [20.5, 67, 0.5]
+                    return prefetch(dim, cells, **kwargs)
+
+                with (patch.object(gw, "prefetch_blocks", side_effect=respawn_while_reading),
+                      patch.object(nav, "ROUTE_HEALTH_RECHECK_SECONDS", 0.0)):
+                    out = nav.step_toward((7.5, 64, 0.5), wounded_status, prefer_3d=True, inventory_counts={"stone_pickaxe": 1})
+                self.assertEqual(out.reason, "displaced_during_route_probe")
+                self.assertFalse(sim.write_calls)
             finally:
                 client.close()
                 db.close()

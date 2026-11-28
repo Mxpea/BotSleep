@@ -633,19 +633,22 @@ class MultiHopNavigator:
         # A remote terrain survey can take longer than a fight. Let the next BT tick
         # observe damage before taking a step planned for the previous health/position.
         initial_health = status.get("health")
+        last_health = initial_health
         next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
-        hurt_during_probe = False
+        interruption = ""
 
-        def was_hurt() -> bool:
-            nonlocal next_health_check, hurt_during_probe
-            if not hurt_during_probe and time.monotonic() >= next_health_check:
+        def route_interrupted() -> bool:
+            nonlocal next_health_check, interruption, last_health
+            if not interruption and time.monotonic() >= next_health_check:
                 current = self.client.get_status()["result"]
-                hurt_during_probe = (
-                    not current.get("alive", True) or current.get("health", initial_health) < initial_health
-                    or current.get("dimension", dim) != dim
-                )
+                hp = current.get("health", last_health)
+                if not current.get("alive", True) or hp < last_health:
+                    interruption = "hurt_during_route_probe"
+                elif current.get("dimension", dim) != dim or dist3(cur_p, current.get("pos") or cur_p) >= 2.0:
+                    interruption = "displaced_during_route_probe"
+                last_health = hp
                 next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
-            return hurt_during_probe
+            return bool(interruption)
 
         steps = self.pathfinder.plan(
             dim,
@@ -653,13 +656,13 @@ class MultiHopNavigator:
             sub_goal,
             tolerance=min(tolerance, 2.0),
             allow_floor_opening=allow_floor_opening,
-            should_interrupt=was_hurt if isinstance(initial_health, (int, float)) else None,
+            should_interrupt=route_interrupted if isinstance(initial_health, (int, float)) else None,
             has_scaffold=scaffold is not None,
             avoid_block_breaking=plan_avoid,
             threat_positions=threats,
         )
-        if hurt_during_probe:
-            return NavOutcome("PROGRESSED", action_taken="none", reason="hurt_during_route_probe")
+        if interruption:
+            return NavOutcome("PROGRESSED", action_taken="none", reason=interruption)
         if not steps:
             if in_water:
                 swim_res = self.swimmer.swim_step(tgt, status)
