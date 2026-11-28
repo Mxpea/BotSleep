@@ -17,6 +17,39 @@ from v2.tasks.mining import _pickaxe_effective_durability
 
 
 class TestMiningDurabilityAndTrail(unittest.TestCase):
+    def test_new_iron_pick_and_carried_workbench_allow_lower_mine_departure(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 20, 0.5))
+        sim.fill(-4, 10, -4, 12, 25, 4, "stone")
+        sim.fill(0, 20, 0, 0, 21, 0, "air")
+        for item, count in {"iron_pickaxe": 1, "stone_pickaxe": 1, "crafting_table": 1, "birch_log": 4,
+                            "birch_planks": 2, "stick": 3, "coal": 3, "torch": 1, "cobblestone": 399}.items():
+            sim.give(item, count)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "EquippedIronMiner", "w1")
+            client = MinecraftAgentClient(srv.base_url, "EquippedIronMiner", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                mine = MineResourceTask(ctx, TaskCatalogue(), "diamond", 4)
+                rt.mount_goal(mine)
+                for _ in range(6):
+                    rt.tick_once()
+                    self.assertIsNone(mine._active_child)
+                self.assertLess(sim.pos[1], 20)
+                pick = next(e for e in rt.bb.inventory["items"] if e["name"] == "iron_pickaxe")
+                pick["durability_used"] = 55
+                rt.bb.begin_tick()
+                self.assertEqual(mine.tick(rt.bb), "RUNNING")
+                self.assertIsNone(mine._active_child)
+                pick["durability_used"] = 205
+                rt.bb.begin_tick()
+                self.assertEqual(mine.tick(rt.bb), "RUNNING")
+                self.assertEqual(mine._active_child.item, "iron_pickaxe")
+            finally:
+                client.close()
+                db.close()
+
     def test_hungry_woodcutter_pursues_a_seen_same_level_pig_before_reentering_the_mine(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 80, 0.5))
         sim.fill(-6, 79, -5, 36, 79, 5, "grass_block")

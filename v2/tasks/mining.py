@@ -924,8 +924,10 @@ class MineResourceTask(Task):
         # 1c) Deep deepslate gate (target_y < 0 and fy >= 0)
         if self.target_y < 0 and fy >= 0:
             equipped_at_depth = (
-                fy <= 16 and inv.get("crafting_table", 0) > 0 and inv.get("stone_pickaxe", 0) > 0
+                inv.get("crafting_table", 0) > 0 and inv.get("stone_pickaxe", 0) > 0
                 and (inv.get("coal", 0) + inv.get("charcoal", 0) > 0 or inv.get("torch", 0) >= 4)
+                and (fy <= 16 or (fy < 54 and inv.get("stick", 0) >= 2
+                                  and is_underground(bb, self.ctx.gateway)))
             )
             plank_potential = 4 * sum(inv.get(l, 0) for l in OVERWORLD_LOG_TYPES) + sum(inv.get(p, 0) for p in PLANK_ITEMS)
             required_wood = 16 if equipped_at_depth else 32
@@ -948,7 +950,9 @@ class MineResourceTask(Task):
                 )
             iron_picks = sum(inv.get(p, 0) for p in _qualifying_pickaxes("iron_pickaxe"))
             iron_dur = _pickaxe_effective_durability(bb, "iron_pickaxe")
-            descent_durability = min(220, 3 * (fy - self.target_y) + 12) if equipped_at_depth else 220
+            # A miner carrying a replacement kit can reassess after entering deepslate.
+            first_landing = max(self.target_y, -8)
+            descent_durability = min(220, 3 * (fy - first_landing) + 24) if equipped_at_depth else 220
             iron_ready = (iron_picks >= 2) or (iron_dur >= descent_durability) or (iron_picks >= 1 and inv.get("iron_ingot", 0) >= 3)
             if not iron_ready:
                 return self.run_child(
