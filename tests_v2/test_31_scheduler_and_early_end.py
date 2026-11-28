@@ -137,6 +137,21 @@ class TestSchedulerAndEarlyEnd(unittest.TestCase):
                 self.assertEqual(bb.get("early_end_blocked_count"), 1)
                 self.assertEqual(mgr2.active_task_id, "minecraft:story/mine_stone")
 
+                # A delayed model response must not remount the goal that just timed out.
+                mgr2.force_exit_task("task_timeout_stoploss")
+                stale = "minecraft:story/mine_stone"
+                saved = db.load_checkpoint("competition")
+                saved["active_task_id"] = stale
+                db.save_checkpoint("competition", saved)
+                restored = CompetitionManager(cat, db=db)
+                self.assertIsNone(restored.active_task_id)
+                self.assertEqual(mgr2.select_task(stale)["error"], "task_deferred")
+                resp.tool_calls = [LLMToolCall("stale", "select_task", {"task_id": stale})]
+                task, res, _ = planner.apply_llm_response(resp, bb)
+                self.assertIsNotNone(task)
+                self.assertEqual(res.get("auto_selected_from"), "task_deferred")
+                self.assertNotEqual(mgr2.active_task_id, stale)
+
                 # plan_once with brain=None also releases earliest deferred when all tasks are deferred
                 mgr3 = CompetitionManager(cat)
                 for e in mgr3.selectable_tasks(now=now):

@@ -81,13 +81,14 @@ class CompetitionManager:
         for aid in saved.get("completed_ids") or []:
             if isinstance(aid, str) and aid in self.catalog:
                 self.completed_ids.add(aid)
-        active = saved.get("active_task_id")
-        if isinstance(active, str) and active in self.catalog and active not in self.completed_ids:
-            self.active_task_id = active
         self.progress_note = str(saved.get("progress_note") or "")
         raw_def = saved.get("deferred_until")
         if isinstance(raw_def, dict):
             self.deferred_until = {str(k): float(v) for k, v in raw_def.items() if isinstance(v, (int, float))}
+        active = saved.get("active_task_id")
+        if isinstance(active, str) and active in self.catalog and active not in self.completed_ids:
+            if self.deferred_until.get(active, 0.0) <= time.time():
+                self.active_task_id = active
         raw_fail = saved.get("failure_counts")
         if isinstance(raw_fail, dict):
             self.failure_counts = {str(k): max(0, int(v)) for k, v in raw_fail.items() if isinstance(v, (int, float))}
@@ -168,6 +169,8 @@ class CompetitionManager:
             return {"ok": False, "error": "already_completed"}
         if not self.is_executable(task_id):
             return {"ok": False, "error": "no_executable_route"}
+        if self.deferred_until.get(task_id, 0.0) > time.time():
+            return {"ok": False, "error": "task_deferred", "task_id": task_id}
         self.active_task_id = task_id
         self.progress_note = "selected"
         self._persist()
