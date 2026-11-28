@@ -582,8 +582,7 @@ class MineResourceTask(Task):
                    if dim == bb.dimension and item == self.item and expiry > now]
         if skip_vein is not None:
             avoided.append(skip_vein)
-        best_ore = None
-        best_cost = float("inf")
+        candidates = []
         y = origin[1]
         for row in self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=24, limit=32):
             raw = row.get("pos")
@@ -595,22 +594,26 @@ class MineResourceTask(Task):
             if self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
                 continue
             level = -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY
-            shallow_iron = self.item == "raw_iron" and max(0, y - 10) <= ore[1] < y - 1
+            lower_iron = self.item == "raw_iron" and max(-53, y - 10) <= ore[1] < y - 1
             lower_diamond = self.item == "diamond" and max(self.target_y - 1, y - 12) <= ore[1] < y - 1
-            if not (level or shallow_iron or lower_diamond):
+            if not (level or lower_iron or lower_diamond):
                 continue
             cost = dist3(origin, ore) + 0.5 * max(0, y - ore[1] - 1)
             if ore == self._survey_ore:
                 cost -= 2.0
-            if cost < best_cost:
-                best_cost, best_ore = cost, ore
-        return best_ore
+            candidates.append((cost, ore))
+        for _, ore in sorted(candidates, key=lambda pair: pair[0]):
+            if self._is_safe_to_dig(bb, ore):
+                return ore
+        return None
 
     def _orient_tunnel_to_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> None:
         last = self._last_ore_survey
         cached = self.ctx.gateway.peek_block(bb.dimension, self._survey_ore) if self._survey_ore is not None else None
         depleted = cached is not None and not cached.must_reverify and cached.name not in block_types
-        if depleted or last is None or last[0] != bb.dimension or dist3(origin, last[1]) >= 6:
+        unsafe_nearby = (self._survey_ore is not None and dist3(origin, self._survey_ore) <= 4
+                         and not self._is_safe_to_dig(bb, self._survey_ore))
+        if depleted or unsafe_nearby or last is None or last[0] != bb.dimension or dist3(origin, last[1]) >= 6:
             self._last_ore_survey = (bb.dimension, origin)
             target = self._survey_nearby_ore(bb, origin, block_types)
             if target != self._survey_ore:

@@ -294,6 +294,36 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_tunnel_leaves_water_backed_iron_for_a_dry_vein_below_zero(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 2, 0.5))
+        sim.fill(-15, -8, -6, 12, 8, 6, "deepslate")
+        sim.fill(0, 2, 0, 0, 3, 0, "air")
+        sim.set_block(2, 2, 0, "deepslate_iron_ore")
+        sim.set_block(3, 2, 0, "water")
+        sim.set_block(-8, -2, 1, "deepslate_iron_ore")
+        sim.set_block(-9, -2, 1, "air")
+        sim.give("stone_pickaxe", 1)
+        sim.give("coal", 4)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DryIron", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DryIron", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                mine = MineResourceTask(ctx, TaskCatalogue(), "raw_iron", 1)
+                rt.mount_goal(mine)
+                for _ in range(70):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.inventory_counts.get("raw_iron"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("raw_iron", 0), 1)
+                self.assertEqual(sim.block_name(2, 2, 0), "deepslate_iron_ore")
+            finally:
+                client.close()
+                db.close()
+
     def test_switches_veins_after_three_distinct_blocked_faces(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.set_block(5, 16, 0, "iron_ore")
