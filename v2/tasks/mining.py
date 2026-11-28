@@ -889,15 +889,22 @@ class MineResourceTask(Task):
             and 0 <= int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
             and (bb.health <= 16 or bb.food <= 14) and time.monotonic() >= self._next_food_check
             and sum(inv.get(name, 0) for name in FOOD_ITEMS if name != "rotten_flesh") < 2
-            and (isinstance(self._active_child, HuntFoodTask) or nearby_food_animals(bb))
         ):
-            outcome = self.run_child(bb, HuntFoodTask(self.ctx, min_food_items=2))
-            if outcome in {"UNKNOWN", "RUNNING"}:
-                return outcome
-            self._clear_child(bb)
-            self._next_food_check = time.monotonic() + 60
-            if bb.writes_this_tick:
-                return "RUNNING"
+            recent = bb.get("last_pasture_search")
+            searched_nearby = recent and recent[0] == bb.dimension and dist3(bb.pos, recent[1]) <= 32 and time.monotonic() < recent[2]
+            hunting = isinstance(self._active_child, HuntFoodTask)
+            search = (bb.food <= 12 and not hunting and not searched_nearby
+                      and not is_underground(bb, self.ctx.gateway, min_surface_y=fy + 1))
+            if hunting or search or nearby_food_animals(bb):
+                if search:
+                    bb.set("last_pasture_search", (bb.dimension, bb.pos, time.monotonic() + 180.0), writer="mining")
+                outcome = self.run_child(bb, HuntFoodTask(self.ctx, min_food_items=2, search_pasture=bool(search)))
+                if outcome in {"UNKNOWN", "RUNNING"}:
+                    return outcome
+                self._clear_child(bb)
+                self._next_food_check = time.monotonic() + 60
+                if bb.writes_this_tick:
+                    return "RUNNING"
 
         # 1b) Surface descent prep (fy >= 58, target_y <= 32): >= 24 plank-eq (32 when target_y < 0) using nearest log species
         wood_eq = self._wood_equivalents(inv)

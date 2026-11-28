@@ -39,6 +39,32 @@ class TestMiningDurabilityAndTrail(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_hungry_miner_searches_a_small_daylight_pasture_before_descending(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 74, 0.5))
+        sim.fill(-32, 73, -32, 32, 73, 32, "grass_block")
+        sim.health, sim.food, sim.time_of_day = 13, 11, 10400
+        sim.give("stone_pickaxe", 1)
+        sim.give("birch_log", 8)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "PastureMiner", "w1")
+            client = MinecraftAgentClient(srv.base_url, "PastureMiner", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                task = MineResourceTask(ctx, TaskCatalogue(), "raw_iron", 3)
+                rt.mount_goal(task)
+                rt.tick_once()
+                self.assertIsNotNone(task._active_child)
+                self.assertEqual(task._active_child.name, "hunt_food")
+                self.assertEqual(task._active_child._active_child.name, "find_food_animals")
+                sim.add_entity(302, "pig", [sim.pos[0]+2, 74, sim.pos[2]], kind="passive")
+                rt.tick_once()
+                self.assertTrue(any(ep == "attack" and req["entity_id"] == 302 for ep, req in sim.write_calls))
+            finally:
+                client.close()
+                db.close()
+
     def test_pickaxe_effective_durability_parses_items_held_and_synthetic_defaults(self) -> None:
         bb = Blackboard()
         # 1) Deduplicates held vs items on same slot, ignores lower-tier stone_pickaxe for iron_pickaxe

@@ -1,5 +1,8 @@
 # 配置、客户端、生存、赛事与监控验证
 
+`test_hungry_miner_searches_a_small_daylight_pasture_before_descending` 复现角色白天来到地表，饥饿值 11、无口粮且身旁没有动物时的补给决策。矿工会在日落前尝试至多两个十二格搜索点，看到可达高度内的猎物便转向获取食物。已搜索的附近区域在三分钟内共享这次尝试。
+
+
 `test_wood_gather_uses_actual_shaft_height_under_a_hill` 复现矿井口在 Y=77、角色在 Y=59 且仍处于实心岩层下的场景。补木任务会沿矿道继续上升到附近已记录的矿井口；遇到开阔天空可以提前结束上行。
 
 

@@ -11,19 +11,20 @@ from v2.primitives.base import PrimitiveContext
 from v2.primitives.combat import CombatPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.tasks.base import Task
+from v2.tasks.explore import ExploreUntilTask
 
 
 def _edible_food_count(counts: Dict[str, int]) -> int:
     return sum(int(counts.get(name, 0)) for name in FOOD_ITEMS if name != "rotten_flesh")
 
 
-def nearby_food_animals(bb: Blackboard) -> List[Dict[str, Any]]:
+def nearby_food_animals(bb: Blackboard, *, radius: float = 16.0) -> List[Dict[str, Any]]:
     now = time.time()
     cooldowns = bb.get("failed_combat_entities") or {}
     return [
         ent for ent in bb.entities
         if ent.get("name") in PASSIVE_ANIMALS and isinstance(ent.get("pos"), list) and len(ent["pos"]) == 3
-        and abs(ent["pos"][1] - bb.pos[1]) <= 5 and dist3(bb.pos, ent["pos"]) <= 16.0
+        and abs(ent["pos"][1] - bb.pos[1]) <= 5 and dist3(bb.pos, ent["pos"]) <= radius
         and cooldowns.get(int(ent.get("id", -1)), 0.0) <= now
     ]
 
@@ -66,11 +67,13 @@ class HuntFoodTask(Task):
         *,
         min_food_items: int = 4,
         max_steps: int = 16,
+        search_pasture: bool = False,
     ) -> None:
         super().__init__("hunt_food")
         self.ctx = ctx
         self.min_food_items = max(1, int(min_food_items))
         self.max_steps = max(1, int(max_steps))
+        self.search_pasture = search_pasture
         self._combat = CombatPrimitive(ctx)
         self._nav = NavigatePrimitive(ctx)
         self._steps: int = 0
@@ -108,8 +111,13 @@ class HuntFoodTask(Task):
                 self._ignored_drops.add(eid)
             return "RUNNING"
 
-        animals = nearby_food_animals(bb)
+        animals = nearby_food_animals(bb, radius=32.0 if self.search_pasture else 16.0)
         if not animals:
+            if self.search_pasture:
+                return self.run_child(bb, ExploreUntilTask(
+                    self.ctx, lambda state, _: bool(nearby_food_animals(state, radius=32.0)),
+                    name="find_food_animals", step_distance=12.0, max_steps=2,
+                ))
             bb.last_failure_reason = "hunt_food:no_animals_or_drops"
             return "FAILED_LOCAL"
 
