@@ -158,7 +158,15 @@ class IntentCompiler:
             if name == "force_exit_task":
                 return None, self.competition.force_exit_task(str(args.get("reason", "deferred")))
             if name == "end_competition":
-                return None, self.competition.end_competition(str(args.get("reason", "completed")))
+                res = self.competition.end_competition(
+                    str(args.get("reason", "completed")),
+                    remaining_seconds=bb.get("competition_remaining_seconds"),
+                )
+                if not res.get("ok") and not self.competition.selectable_tasks():
+                    released = self.competition.release_earliest_deferred()
+                    if released is not None:
+                        res = {**res, "released_deferred": released}
+                return None, res
 
         if name == "run_goal":
             goal = str(args.get("goal", ""))

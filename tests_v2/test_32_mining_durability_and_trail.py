@@ -1,0 +1,457 @@
+"""Regression tests for P0-4 mining durability/prep/trail/lava_cave and P1-2 ReturnToSurfaceTask cave avoidance."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from unittest import mock
+
+from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
+from v2.bt import BTRuntime
+from v2.bt.blackboard import Blackboard
+from v2.gateway import VirtualWorldGateway
+from v2.kernel import MinecraftAgentClient, PendingTransactionJournal, UnifiedWorldDB
+from v2.primitives import PrimitiveContext
+from v2.tasks import AcquireItemTask, EnterNetherTask, MineResourceTask, ReturnToSurfaceTask, TaskCatalogue
+from v2.tasks.mining import _pickaxe_effective_durability
+
+
+class TestMiningDurabilityAndTrail(unittest.TestCase):
+    def test_pickaxe_effective_durability_parses_items_held_and_synthetic_defaults(self) -> None:
+        bb = Blackboard()
+        # 1) Deduplicates held vs items on same slot, ignores lower-tier stone_pickaxe for iron_pickaxe
+        bb.inventory = {
+            "items": [
+                {"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [18, 250]},
+                {"name": "iron_pickaxe", "count": 1, "slot": 1, "durability": [210, 250]},
+                {"name": "stone_pickaxe", "count": 1, "slot": 2, "durability": [120, 131]},
+            ],
+            "held": {"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [18, 250]},
+        }
+        bb.inventory_counts = {"iron_pickaxe": 2, "stone_pickaxe": 1}
+        self.assertEqual(_pickaxe_effective_durability(bb, "iron_pickaxe"), 228)
+        self.assertEqual(_pickaxe_effective_durability(bb, "stone_pickaxe"), 348)
+
+        # 2) Held-only entry without items list
+        bb2 = Blackboard()
+        bb2.inventory = {"items": [], "held": {"name": "diamond_pickaxe", "count": 1, "durability": [19, 1561]}}
+        bb2.inventory_counts = {"diamond_pickaxe": 1}
+        self.assertEqual(_pickaxe_effective_durability(bb2, "iron_pickaxe"), 19)
+
+        # 3) Zero durability handled explicitly (not treated as falsy/missing)
+        bb2.inventory = {"items": [{"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [0, 250]}]}
+        bb2.inventory_counts = {"iron_pickaxe": 1}
+        self.assertEqual(_pickaxe_effective_durability(bb2, "iron_pickaxe"), 0)
+
+        # 4) Absent durability key returns conservative per-pickaxe default
+        bb3 = Blackboard()
+        bb3.inventory = {"items": [{"name": "iron_pickaxe", "count": 1, "slot": 0}]}
+        bb3.inventory_counts = {"iron_pickaxe": 1}
+        eff = _pickaxe_effective_durability(bb3, "iron_pickaxe")
+        self.assertGreaterEqual(eff, 220)
+        self.assertLessEqual(eff, 250)
+
+    def test_surface_descent_prep_uses_nearest_log_species_and_clears_stale_child(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-6, 63, -6, 12, 63, 6, "grass_block")
+        # Nearest tree is birch_log at x=3, farther oak_log at x=10
+        for y in range(64, 67):
+            sim.set_block(3, y, 0, "birch_log")
+            sim.set_block(10, y, 0, "oak_log")
+        sim.give("stone_pickaxe", 1)
+        sim.give("oak_planks", 12)  # < 24 wood_eq so surface descent prep triggers!
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "BirchPrepBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "BirchPrepBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, journal)
+                cat = TaskCatalogue()
+                task = MineResourceTask(ctx, cat, "raw_iron", 1, target_y=16)
+
+                bb = Blackboard()
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                bb.inventory = client.get_inventory()
+                bb.inventory_counts = dict(sim.inventory_counts)
+
+                res = task.on_tick(bb)
+                self.assertEqual(res, "RUNNING")
+                self.assertIsInstance(task._active_child, AcquireItemTask)
+                self.assertEqual(task._active_child.item, "birch_log")
+
+                # Hotfix-auditor #4: once wood_eq reaches >= 24 via another species, stale AcquireItemTask child is cleared
+                sim.give("spruce_log", 3)  # +12 => wood_eq = 24
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                bb.inventory = client.get_inventory()
+                bb.inventory_counts = dict(sim.inventory_counts)
+                # Ensure stone below so mining proceeds
+                sim.fill(-2, 58, -2, 4, 62, 2, "stone")
+                task.on_tick(bb)
+                self.assertIsNone(task._active_child)
+            finally:
+                client.close()
+                db.close()
+
+    def test_deep_deepslate_gate_enforces_wood_pickaxe_readiness_and_crafting_capacity(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 10.0, 0.5))
+        sim.fill(-3, -2, -3, 3, 12, 3, "stone")
+        sim.set_block(0, 10, 0, "air")
+        sim.set_block(0, 11, 0, "air")
+        sim.give("iron_pickaxe", 1)
+        sim.give("oak_log", 6)  # 24 wood_eq (< 32)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DeepGateBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DeepGateBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, journal)
+                cat = TaskCatalogue()
+                task = MineResourceTask(ctx, cat, "diamond", 1)  # target_y = -53 < 0, fy = 10 >= 0
+
+                def _make_bb(items=None, counts=None):
+                    bb = Blackboard()
+                    bb.begin_tick()
+                    bb.status = client.get_status()["result"]
+                    bb.inventory = items or {"items": []}
+                    bb.inventory_counts = counts or {}
+                    return bb
+
+                # 1) wood_eq < 32 -> requests nearest/oak_log fallback (and does not descend below y=10)
+                bb1 = _make_bb(counts={"iron_pickaxe": 1, "oak_log": 6})
+                self.assertEqual(task.on_tick(bb1), "RUNNING")
+                self.assertIsInstance(task._active_child, AcquireItemTask)
+                self.assertEqual(task._active_child.item, "oak_log")
+                self.assertIsInstance(task._active_child._active_child, ReturnToSurfaceTask)
+                self.assertGreaterEqual(sim.pos[1], 10.0)
+                sim.write_calls.clear()
+
+                # 2) wood_eq >= 32, 1 iron pickaxe with durability < 220 and iron_ingot < 3 -> requests 2nd iron_pickaxe
+                task2 = MineResourceTask(ctx, cat, "diamond", 1)
+                bb2 = _make_bb(
+                    items={"items": [{"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [150, 250]}]},
+                    counts={"iron_pickaxe": 1, "oak_log": 8, "iron_ingot": 2},
+                )
+                self.assertEqual(task2.on_tick(bb2), "RUNNING")
+                self.assertIsInstance(task2._active_child, AcquireItemTask)
+                self.assertEqual(task2._active_child.item, "iron_pickaxe")
+                self.assertEqual(task2._active_child.count, 2)
+
+                # 3) 64 sticks (wood_eq=32) with 0 crafting_table and 0 planks/logs -> requests crafting_table
+                task3 = MineResourceTask(ctx, cat, "diamond", 1)
+                bb3 = _make_bb(
+                    items={"items": [{"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [230, 250]}]},
+                    counts={"iron_pickaxe": 1, "stick": 64},
+                )
+                self.assertEqual(task3.on_tick(bb3), "RUNNING")
+                self.assertIsInstance(task3._active_child, AcquireItemTask)
+                self.assertEqual(task3._active_child.item, "crafting_table")
+
+                # 4) 1 iron_pickaxe (dur 120) + 3 iron_ingot backup + 8 oak_log -> passes deep gate & digs!
+                task4 = MineResourceTask(ctx, cat, "diamond", 1)
+                bb4 = _make_bb(
+                    items={"items": [{"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [120, 250]}]},
+                    counts={"iron_pickaxe": 1, "iron_ingot": 3, "oak_log": 8},
+                )
+                self.assertEqual(task4.on_tick(bb4), "RUNNING")
+                self.assertIsNone(task4._active_child)
+                self.assertTrue([w for w in sim.write_calls if w[0] == "dig"])
+            finally:
+                client.close()
+                db.close()
+
+    def test_underground_tool_break_stoploss_crafts_in_place_or_escalates_to_surface(self) -> None:
+        # 1) Low durability (< 25) with wood + iron_ingot -> crafts replacement pickaxe in place
+        sim1 = VirtualMcApiServer(spawn_pos=(0.5, -20.0, 0.5))
+        sim1.fill(-2, -22, -2, 2, -18, 2, "deepslate")
+        sim1.set_block(0, -20, 0, "air")
+        sim1.set_block(0, -19, 0, "air")
+        sim1.set_block(1, -20, 0, "air")
+        sim1.give("iron_pickaxe", 1)
+        sim1.give("iron_ingot", 3)
+        sim1.give("oak_planks", 8)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim1) as srv1:
+            db1 = UnifiedWorldDB.for_scope(td, srv1.base_url, "InPlacePickBot", "w1")
+            client1 = MinecraftAgentClient(srv1.base_url, "InPlacePickBot", "pass")
+            try:
+                client1.login()
+                journal1 = PendingTransactionJournal(db1)
+                gw1 = VirtualWorldGateway(client1, db=db1)
+                ctx1 = PrimitiveContext(gw1, journal1)
+                cat1 = TaskCatalogue()
+                task1 = MineResourceTask(ctx1, cat1, "diamond", 1)
+                bb1 = Blackboard()
+                bb1.begin_tick()
+                bb1.status = client1.get_status()["result"]
+                bb1.inventory = {
+                    "items": [{"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [12, 250]}],
+                    "held": {"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [12, 250]},
+                }
+                bb1.inventory_counts = dict(sim1.inventory_counts)
+
+                res = task1.on_tick(bb1)
+                self.assertEqual(res, "RUNNING")
+                self.assertIsInstance(task1._active_child, AcquireItemTask)
+                self.assertEqual(task1._active_child.item, "iron_pickaxe")
+                self.assertEqual(task1._active_child.count, 2)
+                self.assertEqual([w for w in sim1.write_calls if w[0] == "dig"], [])
+            finally:
+                client1.close()
+                db1.close()
+
+        # 2) Low durability (< 25) or dig:no_proper_tool without materials -> immediately escalates to ReturnToSurfaceTask
+        sim2 = VirtualMcApiServer(spawn_pos=(0.5, -20.0, 0.5))
+        sim2.fill(-2, -22, -2, 2, -5, 2, "deepslate")
+        sim2.set_block(0, -20, 0, "air")
+        sim2.set_block(0, -19, 0, "air")
+        sim2.give("iron_pickaxe", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim2) as srv2:
+            db2 = UnifiedWorldDB.for_scope(td, srv2.base_url, "EscapePickBot", "w1")
+            client2 = MinecraftAgentClient(srv2.base_url, "EscapePickBot", "pass")
+            try:
+                client2.login()
+                journal2 = PendingTransactionJournal(db2)
+                gw2 = VirtualWorldGateway(client2, db=db2)
+                ctx2 = PrimitiveContext(gw2, journal2)
+                cat2 = TaskCatalogue()
+
+                task2a = MineResourceTask(ctx2, cat2, "diamond", 1)
+                bb2a = Blackboard()
+                bb2a.begin_tick()
+                bb2a.status = client2.get_status()["result"]
+                bb2a.inventory = {"items": [{"name": "iron_pickaxe", "count": 1, "slot": 0, "durability": [10, 250]}]}
+                bb2a.inventory_counts = {"iron_pickaxe": 1}
+                self.assertEqual(task2a.on_tick(bb2a), "RUNNING")
+                self.assertIsInstance(task2a._active_child, ReturnToSurfaceTask)
+
+                # Even with healthy/missing durability key, dig:no_proper_tool triggers stop-loss escalation
+                task2b = MineResourceTask(ctx2, cat2, "diamond", 1)
+                bb2b = Blackboard()
+                bb2b.begin_tick()
+                bb2b.status = client2.get_status()["result"]
+                bb2b.inventory = {"items": []}
+                bb2b.inventory_counts = {"iron_pickaxe": 1}
+                bb2b.last_failure_reason = "dig:no_proper_tool"
+                self.assertEqual(task2b.on_tick(bb2b), "RUNNING")
+                self.assertIsInstance(task2b._active_child, ReturnToSurfaceTask)
+            finally:
+                client2.close()
+                db2.close()
+
+    def test_persistent_trail_checkpoint_stop_purity_and_torch_passthrough(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 20.0, 0.5))
+        sim.fill(-4, 14, -4, 32, 24, 4, "stone")
+        sim.set_block(0, 20, 0, "air")
+        sim.set_block(0, 21, 0, "air")
+        sim.set_block(1, 20, 0, "torch")
+        sim.set_block(1, 21, 0, "air")
+        sim.give("iron_pickaxe", 1)
+        sim.give("cobblestone", 16)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "TrailBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "TrailBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, journal)
+                cat = TaskCatalogue()
+                task = MineResourceTask(ctx, cat, "raw_iron", 1, target_y=20)
+                bb = Blackboard()
+
+                # 1) Hotfix-auditor #3: crossing a torched cell (1, 20, 0) must step forward without digging the torch!
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                bb.inventory = client.get_inventory()
+                bb.inventory_counts = dict(sim.inventory_counts)
+                res = task.on_tick(bb)
+                self.assertEqual(res, "RUNNING")
+                self.assertEqual(sim.block_name(1, 20, 0), "torch")
+                self.assertEqual([w for w in sim.write_calls if w[0] == "dig"], [])
+
+                # 2) Throttled DB save every >= 8 steps + bounded 64 treads / 128 visited_air
+                with mock.patch.object(db, "save_checkpoint", wraps=db.save_checkpoint) as save_spy:
+                    for step in range(1, 75):
+                        sim.pos = [float(step) + 0.5, 20.0, 0.5]
+                        sim.set_block(step, 20, 0, "air")
+                        sim.set_block(step, 21, 0, "air")
+                        bb.begin_tick()
+                        bb.status = client.get_status()["result"]
+                        task.on_tick(bb)
+                    self.assertLessEqual(len(task._protected_treads), 64)
+                    self.assertLessEqual(len(task._visited_air), 128)
+                    self.assertGreaterEqual(save_spy.call_count, 8)
+                    self.assertLessEqual(save_spy.call_count, 11)
+
+                    # 3) stop() is strictly pure-memory (zero HTTP calls, zero DB writes) and preserves trail!
+                    reads_before = len(sim.read_calls)
+                    writes_before = len(sim.write_calls)
+                    saves_before = save_spy.call_count
+                    treads_before = set(task._protected_treads)
+                    visited_before = set(task._visited_air)
+                    task.stop(bb)
+                    self.assertEqual(len(sim.read_calls), reads_before)
+                    self.assertEqual(len(sim.write_calls), writes_before)
+                    self.assertEqual(save_spy.call_count, saves_before)
+                    self.assertEqual(task._protected_treads, treads_before)
+                    self.assertEqual(task._visited_air, visited_before)
+                    self.assertIsNotNone(bb.get("mine_trail_state"))
+
+                # 4) Switching tasks on same Blackboard preserves trail protection
+                task_switch = MineResourceTask(ctx, cat, "diamond", 1, target_y=-53)
+                task_switch._ensure_trail_loaded(bb)
+                sample_tread = next(iter(treads_before))
+                self.assertIn(sample_tread, task_switch._protected_treads)
+                self.assertFalse(task_switch._is_safe_to_dig(bb, sample_tread))
+
+                # 5) Fresh Blackboard after restart loads persisted checkpoint from UnifiedWorldDB
+                task_restart = MineResourceTask(ctx, cat, "raw_iron", 1, target_y=16)
+                bb_fresh = Blackboard()
+                bb_fresh.begin_tick()
+                bb_fresh.status = client.get_status()["result"]
+                task_restart._ensure_trail_loaded(bb_fresh)
+                self.assertTrue(task_restart._protected_treads)
+                self.assertTrue(task_restart._visited_air)
+            finally:
+                client.close()
+                db.close()
+
+    def test_opportunistic_lava_cave_landmark_saved_and_used_by_enter_nether(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16.0, 0.5))
+        sim.fill(-4, 12, -4, 24, 20, 4, "stone")
+        # Carve tunnel and exposed lava cave pocket at x=16, y=14, z=2
+        sim.fill(0, 16, 0, 18, 17, 0, "air")
+        sim.fill(16, 14, 1, 18, 16, 3, "air")
+        sim.set_block(17, 14, 2, "lava", {"level": "0"})
+        sim.give("iron_pickaxe", 1)
+        sim.give("cobblestone", 16)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "LavaCaveBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "LavaCaveBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, journal)
+                cat = TaskCatalogue()
+                task = MineResourceTask(ctx, cat, "raw_iron", 1, target_y=16)
+                bb = Blackboard()
+
+                for x in range(17):
+                    sim.pos = [float(x) + 0.5, 16.0, 0.5]
+                    bb.begin_tick()
+                    bb.status = client.get_status()["result"]
+                    bb.inventory_counts = dict(sim.inventory_counts)
+                    task.on_tick(bb)
+
+                lms = db.list_landmarks("overworld", kind="lava_cave")
+                self.assertTrue(lms)
+                self.assertEqual(lms[0]["pos"], (17, 14, 2))
+                self.assertEqual(bb.get("last_lava_cave_anchor"), (17, 14, 2))
+
+                # EnterNetherTask far from lava (>64m) considers saved lava_cave landmark instead of random sectors
+                sim.pos = [90.5, 16.0, 0.5]
+                sim.fill(25, 15, -1, 92, 18, 1, "stone")
+                sim.fill(19, 16, 0, 91, 17, 0, "air")
+                sim.give("flint_and_steel", 1)
+                sim.give("water_bucket", 1)
+                ent_task = EnterNetherTask(ctx, cat)
+                bb_ent = Blackboard()
+                bb_ent.begin_tick()
+                bb_ent.status = client.get_status()["result"]
+                bb_ent.inventory_counts = dict(sim.inventory_counts)
+                writes_before = len(sim.write_calls)
+                res = ent_task.on_tick(bb_ent)
+                self.assertEqual(res, "RUNNING")
+                move_calls = [p for ep, p in sim.write_calls[writes_before:] if ep == "move_to"]
+                self.assertTrue(move_calls)
+                self.assertLess(float(move_calls[0]["x"]), 90.0)
+                self.assertFalse(ent_task._lava_cave_exhausted)
+
+                # EnterNetherTask.stop() is pure-memory
+                reads_b = len(sim.read_calls)
+                writes_b = len(sim.write_calls)
+                ent_task.stop(bb_ent)
+                self.assertEqual(len(sim.read_calls), reads_b)
+                self.assertEqual(len(sim.write_calls), writes_b)
+            finally:
+                client.close()
+                db.close()
+
+    def test_return_to_surface_prefers_enclosed_rock_over_cave_and_falls_back_when_all_open(self) -> None:
+        # 1) +X opens into a monster cavern, +Z is solid enclosed rock -> prefers +Z!
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 30.0, 0.5))
+        sim.fill(-4, 28, -4, 6, 36, 6, "stone")
+        sim.set_block(0, 30, 0, "air")
+        sim.set_block(0, 31, 0, "air")
+        # Open cavern in +X direction
+        sim.fill(1, 30, -2, 5, 34, 2, "air")
+        sim.give("iron_pickaxe", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "SafeClimbBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "SafeClimbBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, journal)
+                task = ReturnToSurfaceTask(ctx, target_y=62)
+                bb = Blackboard()
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                bb.inventory_counts = dict(sim.inventory_counts)
+
+                res = task.on_tick(bb)
+                self.assertEqual(res, "RUNNING")
+                digs = [p for ep, p in sim.write_calls if ep == "dig"]
+                self.assertTrue(digs)
+                # Must NOT break into +X cave; rotates to enclosed +Z (0, 32, 1) or overhead (0, 32, 0)
+                self.assertNotEqual(task._dir_idx % 4, 0)
+            finally:
+                client.close()
+                db.close()
+
+        # 2) All 4 directions open into caves with solid floor -> falls back cleanly instead of NEEDS_AI
+        sim2 = VirtualMcApiServer(spawn_pos=(0.5, 30.0, 0.5))
+        sim2.fill(-4, 29, -4, 4, 30, 4, "stone")
+        sim2.fill(-4, 31, -4, 4, 34, 4, "air")
+        sim2.fill(-4, 35, -4, 4, 36, 4, "stone")
+        sim2.set_block(0, 30, 0, "air")
+        sim2.give("iron_pickaxe", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim2) as srv2:
+            db2 = UnifiedWorldDB.for_scope(td, srv2.base_url, "FallbackCaveBot", "w1")
+            client2 = MinecraftAgentClient(srv2.base_url, "FallbackCaveBot", "pass")
+            try:
+                client2.login()
+                journal2 = PendingTransactionJournal(db2)
+                gw2 = VirtualWorldGateway(client2, db=db2)
+                ctx2 = PrimitiveContext(gw2, journal2)
+                task2 = ReturnToSurfaceTask(ctx2, target_y=62)
+                bb2 = Blackboard()
+                bb2.begin_tick()
+                bb2.status = client2.get_status()["result"]
+                bb2.inventory_counts = dict(sim2.inventory_counts)
+
+                res2 = task2.on_tick(bb2)
+                self.assertEqual(res2, "RUNNING")
+                self.assertGreater(sim2.pos[1], 30.0)
+            finally:
+                client2.close()
+                db2.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
