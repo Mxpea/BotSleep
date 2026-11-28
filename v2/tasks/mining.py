@@ -558,13 +558,14 @@ class MineResourceTask(Task):
     def _survey_nearby_ore(
         self, bb: Blackboard, origin: Coord3, block_types: Sequence[str], *, skip_vein: Optional[Coord3] = None
     ) -> Optional[Coord3]:
-        """Prefer an ore at tunnel height, retaining the nearest accessible lower iron vein as fallback."""
+        """Rank surveyed ore by travel distance and the extra work of a guarded descent."""
         now = time.monotonic()
         avoided = [pos for (dim, item, pos), expiry in (bb.get("blocked_mine_veins") or {}).items()
                    if dim == bb.dimension and item == self.item and expiry > now]
         if skip_vein is not None:
             avoided.append(skip_vein)
-        lower_iron = None
+        best_ore = None
+        best_cost = float("inf")
         y = origin[1]
         for row in self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=24, limit=32):
             raw = row.get("pos")
@@ -575,11 +576,16 @@ class MineResourceTask(Task):
                 continue
             if self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
                 continue
-            if -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY:
-                return ore
-            if lower_iron is None and self.item == "raw_iron" and max(1, y - 10) <= ore[1] < y - 1:
-                lower_iron = ore
-        return lower_iron
+            level = -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY
+            shallow_iron = self.item == "raw_iron" and max(0, y - 10) <= ore[1] < y - 1
+            if not (level or shallow_iron):
+                continue
+            cost = dist3(origin, ore) + 0.5 * max(0, y - ore[1] - 1)
+            if ore == self._survey_ore:
+                cost -= 2.0
+            if cost < best_cost:
+                best_cost, best_ore = cost, ore
+        return best_ore
 
     def _orient_tunnel_to_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> None:
         last = self._last_ore_survey
@@ -697,8 +703,13 @@ class MineResourceTask(Task):
         avoid_caves: bool,
     ) -> Optional[str]:
         """Try all 4 cardinal directions in 1 tick for staircase descent or 1x2 horizontal tunneling."""
-        for _ in range(len(self._dirs)):
-            dx, dz = self._dirs[self._dir_idx % len(self._dirs)]
+        directions = [(self._dir_idx + n) % len(self._dirs) for n in range(len(self._dirs))]
+        if self._survey_ore is not None:
+            ox, _, oz = self._survey_ore
+            directions.sort(key=lambda i: self._dirs[i][0] * (ox - fx) + self._dirs[i][1] * (oz - fz), reverse=True)
+        for index in directions:
+            self._dir_idx = index
+            dx, dz = self._dirs[index]
             next_cell = (fx + dx, fy - int(descending), fz + dz)
             if next_cell in self._blocked_approaches:
                 self._dir_idx += 1

@@ -112,6 +112,31 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_blocked_primary_heading_uses_second_forward_axis(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 12, 0.5))
+        sim.fill(-4, 10, -4, 12, 14, 12, "stone")
+        sim.set_block(0, 12, 0, "air")
+        sim.set_block(0, 13, 0, "air")
+        sim.set_block(0, 13, 1, "obsidian")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "TwoAxesBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "TwoAxesBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                bb = Blackboard()
+                bb.status = client.get_status()["result"]
+                task = MineResourceTask(PrimitiveContext(gw, PendingTransactionJournal(db)), TaskCatalogue(), "raw_iron", 2)
+                task._survey_ore = (6, 12, 11)
+                task._dir_idx = 1
+                task._advance_tunnel_step(bb, 0, 12, 0, {"iron_ore"}, False, descending=False, avoid_caves=True)
+                self.assertEqual(sim.block_name(1, 13, 0), "air")
+                self.assertEqual(sim.block_name(-1, 13, 0), "stone")
+            finally:
+                client.close()
+                db.close()
+
     def test_level_miner_fills_dry_gap_before_stepping(self) -> None:
         for below in ("stone", "lava"):
             with self.subTest(below=below):
@@ -164,6 +189,12 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 gw.write_through_dig(bb.dimension, (1, 6, 0))
                 task._orient_tunnel_to_ore(bb, origin, ["iron_ore"])
                 self.assertEqual(task._survey_ore, (8, 1, 3))
+                sim.set_block(8, 1, 3, "air")
+                gw.write_through_dig(bb.dimension, (8, 1, 3))
+                sim.set_block(3, 0, 0, "iron_ore")
+                sim.set_block(22, 7, 0, "iron_ore")
+                task._orient_tunnel_to_ore(bb, origin, ["iron_ore"])
+                self.assertEqual(task._survey_ore, (3, 0, 0))
             finally:
                 client.close()
                 db.close()

@@ -1,12 +1,15 @@
 # 配置、客户端、生存、赛事与监控验证
 
+`test_blocked_primary_heading_uses_second_forward_axis` 在首选方向放置黑曜石，验证矿工会从另一条接近矿脉的轴线开掘。矿脉刷新用例还覆盖从 Y=7 选择附近的 Y=0 铁矿，比较远处同层矿石与附近低层矿石的行进成本。
+
+
 地下库存只有一个铁锭时，`test_golem_waits_for_a_pumpkin_or_iron_stock_underground` 检查规划器是否保留铁料。持有雕刻南瓜或凑齐四块铁块后，召唤铁傀儡重新进入候选。
 
 
 `test_level_miner_fills_dry_gap_before_stepping` 复现矿道横向路面缺一格的现场，检查填实路面前角色留在支撑点，并覆盖下方有熔岩时跳过填补。照明回归另检查折返回旧矿道时可以利用直通走廊内的火把，节省工具手柄和熔炉用煤。
 
 
-铁矿回归 `test_depleted_vein_refreshes_from_current_depth` 模拟在 Y=7 开采最后一块已探明铁矿。网关确认方块已变为空气时，原地重新探测，沿受保护的阶梯转向 Y=1 的候选矿脉。此浅层找铁策略只选择当前高度往下十格内且 Y≥1 的矿脉。
+铁矿回归 `test_depleted_vein_refreshes_from_current_depth` 模拟在 Y=7 开采最后一块已探明铁矿。网关确认方块已变为空气时，原地重新探测，沿受保护的阶梯转向 Y=1 的候选矿脉。此浅层找铁策略只选择当前高度往下十格内且 Y≥0 的矿脉。
 
 
 > 新机 8 小时单 Bot + 仅主 API 部署指引与阶段成果总览见 [COMPETITION_DEPLOY.md](COMPETITION_DEPLOY.md)。历史基准、过夜报告与 Token 账单见 [OVERNIGHT_TEST_REPORT_20261126.md](OVERNIGHT_TEST_REPORT_20261126.md)、[API_AND_TOKEN_REPORT_20261126.md](API_AND_TOKEN_REPORT_20261126.md) 与 [LIVE9_90M_REPORT_20261126.md](LIVE9_90M_REPORT_20261126.md)。
