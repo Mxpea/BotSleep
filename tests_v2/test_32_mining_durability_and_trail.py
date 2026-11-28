@@ -192,6 +192,16 @@ class TestMiningDurabilityAndTrail(unittest.TestCase):
                 self.assertEqual(task2._active_child.item, "iron_pickaxe")
                 self.assertEqual(task2._active_child.count, 2)
 
+                # While the replacement is being funded the older pick can cross the wear threshold.
+                bb2.begin_tick()
+                bb2.inventory["items"][0]["durability"] = [23, 250]
+                bb2.inventory_counts.update({"stone_pickaxe": 2, "cobblestone": 80, "crafting_table": 1})
+                resumed = MineResourceTask(ctx, cat, "diamond", 1)
+                resumed.on_tick(bb2)
+                self.assertIsInstance(resumed._active_child, AcquireItemTask)
+                self.assertEqual(resumed._active_child.item, "iron_pickaxe")
+                self.assertEqual(resumed._active_child.count, 2)
+
                 # 3) 64 sticks (wood_eq=32) with 0 crafting_table and 0 planks/logs -> requests crafting_table
                 task3 = MineResourceTask(ctx, cat, "diamond", 1)
                 bb3 = _make_bb(

@@ -804,7 +804,7 @@ class MineResourceTask(Task):
         need_planks = (0 if has_table else 4) + (0 if inv.get("stick", 0) >= 2 else 2)
         if plank_avail < need_planks:
             return None
-        if inv.get("iron_ingot", 0) >= 3:
+        if inv.get("iron_ingot", 0) >= 3 or (min_tier == "iron_pickaxe" and inv.get("stone_pickaxe", 0) > 0):
             return "iron_pickaxe"
         has_stone = inv.get("cobblestone", 0) >= 3 or inv.get("cobbled_deepslate", 0) >= 3
         if has_stone:
