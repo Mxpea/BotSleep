@@ -76,6 +76,33 @@ class TestAntiPacingShaftAndNoPick(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_unshielded_miner_starts_a_local_shaft_after_a_death_at_the_old_mouth(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 72, 0.5))
+        sim.fill(-8, 64, -8, 40, 71, 8, "stone")
+        sim.give("stone_pickaxe", 1)
+        sim.give("birch_log", 7)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HazardousMouth", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HazardousMouth", "pass")
+            try:
+                client.login()
+                db.save_landmark("overworld", "surface_entry", "latest", (30, 72, 0))
+                db.save_landmark("overworld", "mine_shaft", "latest", (35, 55, 0))
+                db.save_landmark("overworld", "death_drop", "recent", (28, 72, 3))
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(MineResourceTask(ctx, TaskCatalogue(), "raw_iron", 1))
+                for _ in range(5):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.pos[1] < 72:
+                        break
+                self.assertLess(sim.pos[1], 72)
+                self.assertLess(abs(sim.pos[0]), 4)
+            finally:
+                client.close()
+                db.close()
+
     def test_miner_already_under_a_hill_uses_the_lower_shaft_without_revisiting_its_mouth(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(6.5, 69, 0.5))
         sim.fill(-4, 45, -4, 31, 79, 4, "stone")

@@ -1016,6 +1016,13 @@ class MineResourceTask(Task):
             db = self.ctx.gateway.db
             entry = load_anchor_landmark(db, bb, "last_surface_anchor", "surface_entry", writer="mining")
             shaft = load_anchor_landmark(db, bb, "last_mine_anchor", "mine_shaft", writer="mining")
+            if (entry is not None and db is not None and not bb.shield_equipped and not inv.get("shield")
+                    and dist2_xz(bb.pos, entry) <= 64 and fy >= entry[1] - 8):
+                cutoff = time.time() - 600
+                if any(row["updated_at"] >= cutoff and dist3(row["pos"], entry) <= 16
+                       for row in db.list_landmarks(bb.dimension, "death_drop")):
+                    bb.log_event(self.name, "avoided_recent_death_at_shaft", str(entry))
+                    entry = shaft = None
             reuse_target: Optional[Coord3] = None
             entering_mouth = False
             if entry is not None and shaft is not None and not self._entry_reached and dist3(bb.pos, entry) <= 64.0:
