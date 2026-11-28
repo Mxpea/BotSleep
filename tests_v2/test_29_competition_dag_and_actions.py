@@ -397,6 +397,22 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_confirmed_prerequisite_grants_time_for_the_next_part_of_the_goal(self) -> None:
+        from v2.app import CompetitionSupervisor
+
+        mgr = CompetitionManager(TaskCatalogue())
+        mgr.select_task("minecraft:story/mine_diamond")
+        sup = CompetitionSupervisor(mgr, start_mono=100.0)
+        mgr.completed_ids.add("minecraft:husbandry/plant_seed")
+        sup.flush_score_delta(now_mono=420.0)
+        self.assertEqual(sup.started_mono, 100.0)
+        mgr.completed_ids.add("minecraft:story/iron_tools")
+        sup.flush_score_delta(now_mono=610.0)
+        self.assertEqual(sup.started_mono, 610.0)
+        self.assertIsNone(sup.flush_score_delta(now_mono=700.0))
+        self.assertEqual(sup.started_mono, 610.0)
+        self.assertEqual(sup.start_mono, 100.0)
+
     def test_multi_bot_runner_and_workbench_competition_summary(self) -> None:
         from scripts.multi_bot_runner import build_bot_config
         from scripts.debug_workbench import summarize_competition_scores

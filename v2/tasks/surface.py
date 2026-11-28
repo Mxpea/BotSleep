@@ -109,6 +109,8 @@ class ReturnToSurfaceTask(Task):
         self._dir_idx: int = 0
         self._steps: int = 0
         self._dirs = ((1, 0), (0, 1), (-1, 0), (0, -1))
+        self._surface_relay_failed = False
+        self._last_ascent_origin: Optional[Coord3] = None
         self._surface_route_exhausted: bool = False
         self._surface_route_stalls: int = 0
         self._surface_route_last_pos: Optional[Tuple[float, float, float]] = None
@@ -118,6 +120,8 @@ class ReturnToSurfaceTask(Task):
 
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
+        self._surface_relay_failed = False
+        self._last_ascent_origin = None
         self._surface_route_exhausted = False
         self._surface_route_stalls = 0
         self._surface_route_last_pos = None
@@ -218,6 +222,32 @@ class ReturnToSurfaceTask(Task):
             return True
         return False
 
+    def _follow_open_tread(self, bb: Blackboard, anchor: Coord3) -> Optional[str]:
+        origin = block_coord(bb.pos)
+        x, y, z = origin
+        if self._last_ascent_origin == origin or anchor[1] < y + 2 or bb.status.get("on_ground") is False:
+            return None
+        above = (x, y + 2, z)
+        treads = [(x + dx, y, z + dz) for dx, dz in self._dirs]
+        cells = [above] + [(tx, ty + dy, tz) for tx, ty, tz in treads for dy in (0, 1, 2)]
+        terrain = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+        walkable = PASS_THROUGH_BLOCKS - HAZARD_BLOCKS - LIQUID_BLOCKS
+        if terrain.get(above) is None or terrain[above].name not in walkable:
+            return None
+        for tx, ty, tz in sorted(treads, key=lambda c: dist3(c, anchor)):
+            floor = terrain.get((tx, ty, tz))
+            if floor is None or floor.name in NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
+                continue
+            if not all((entry := terrain.get((tx, ty + dy, tz))) is not None and entry.name in walkable for dy in (1, 2)):
+                continue
+            self._last_ascent_origin = origin
+            out = self._nav.step_to(bb, (tx + 0.5, float(ty + 1), tz + 0.5), tolerance=0.6,
+                                    avoid_block_breaking=lambda _: True)
+            if out.status == "UNKNOWN":
+                return "UNKNOWN"
+            return "RUNNING" if bb.writes_this_tick else None
+        return None
+
     def on_tick(self, bb: Blackboard) -> str:
         height = min(block_coord(bb.pos)[1], self.target_y)
         if self._credit_ascent and (self._highest_y is None or height > self._highest_y):
@@ -246,12 +276,18 @@ class ReturnToSurfaceTask(Task):
                     if self._surface_route_stalls >= 8:
                         self._surface_route_exhausted = True
                     else:
+                        if self._surface_relay_failed:
+                            ascent = self._follow_open_tread(bb, anchor)
+                            if ascent is not None:
+                                return ascent
                         n_out = self._nav.step_to(
                             bb,
                             anchor_center,
                             tolerance=1.5,
                             avoid_hard_rock_without_pick=True,
                         )
+                        if bb.last_action_outcome.endswith(":move_to_fallback_3d"):
+                            self._surface_relay_failed = True
                         if n_out.status == "UNKNOWN":
                             return "UNKNOWN"
                         if n_out.status == "OK":

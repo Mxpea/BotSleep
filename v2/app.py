@@ -27,6 +27,7 @@ from v2.planner import (
 from v2.primitives import PrimitiveContext
 from v2.tasks import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
+from v2.tasks.competition.graph import get_advancement_spec
 from v2.tasks.corpse import NearbyDeathDropBranch
 
 
@@ -145,6 +146,11 @@ class CompetitionSupervisor:
             return None
         self.last_completed = set(self.comp_mgr.completed_ids)
         self.last_progress_mono = now
+        if self.active_id is not None and self.active_id == self.comp_mgr.active_task_id:
+            active = get_advancement_spec(self.active_id)
+            if active and any((spec := get_advancement_spec(aid)) and spec.capabilities_grant & active.capabilities_req
+                              for aid in newly):
+                self.started_mono = now
         if self.recorder:
             self.recorder.record("INFO", "v2.competition", "COMPETITION_SCORE", {
                 **self.comp_mgr.snapshot(),

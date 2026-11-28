@@ -290,6 +290,42 @@ class TestMiningMemoryPlugAndDrops(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_failed_surface_relay_uses_existing_uphill_treads(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-2, 14, -2, 12, 28, 2, "stone")
+        for x in range(5):
+            for height in (0, 1, 2):
+                sim.set_block(x, 16 + x + height, 0, "air")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "StairBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "StairBot", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                ret = ReturnToSurfaceTask(ctx)
+                db.save_landmark("overworld", "surface_entry", "latest", (40, 65, 0))
+                bb = Blackboard()
+                native = ret._nav.step_to
+                far_calls = []
+                def walk(board, target, **kwargs):
+                    if target[1] == 65:
+                        far_calls.append(tuple(target))
+                        board.last_action_outcome = "nav:progressed:move_to_fallback_3d"
+                        board.writes_this_tick += 1
+                        return ActionOutcome("PROGRESSED", "navigate", reason="path_not_found")
+                    return native(board, target, **kwargs)
+                with patch.object(ret._nav, "step_to", side_effect=walk):
+                    for _ in range(5):
+                        _sync_bb(bb, sim)
+                        ret.on_tick(bb)
+                        self.assertLessEqual(bb.writes_this_tick, 1)
+                self.assertEqual(len(far_calls), 1)
+                self.assertEqual(int(sim.pos[1]), 20)
+                self.assertFalse(any(ep == "dig" for ep, _ in sim.write_calls))
+            finally:
+                client.close()
+                db.close()
+
     def test_mine_shaft_and_surface_entry_memory_fast_return_and_staircase_fallback(self) -> None:
         # 1) MineResourceTask saves surface_entry above y=58, mine_shaft below y=58, and reuses mine_shaft when above y>=58
         sim = VirtualMcApiServer(spawn_pos=(0.5, 62.0, 0.5))
