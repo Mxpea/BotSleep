@@ -302,7 +302,14 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 mgr.select_task("minecraft:husbandry/fishy_business")
                 sup = CompetitionSupervisor(mgr, start_mono=100.0)
                 sup.step(rt, client, now_mono=100.0)
-                out_t = sup.step(rt, client, now_mono=400.0)
+                rt.bb.set("in_sealed_burrow", True, writer="test")
+                rt.bb.last_action_outcome = "waiting_in_shelter"
+                sup.step(rt, client, now_mono=110.0)
+                self.assertIsNone(sup.step(rt, client, now_mono=450.0))
+                rt.bb.set("in_sealed_burrow", False, writer="test")
+                rt.bb.last_action_outcome = "navigate"
+                self.assertIsNone(sup.step(rt, client, now_mono=460.0))
+                out_t = sup.step(rt, client, now_mono=740.0)
                 self.assertEqual(out_t, "timeout:minecraft:husbandry/fishy_business")
                 self.assertIsNone(mgr.active_task_id)
 

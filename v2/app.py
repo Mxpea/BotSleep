@@ -84,6 +84,7 @@ class CompetitionSupervisor:
         self.active_id: Optional[str] = comp_mgr.active_task_id
         self.started_mono: float = float(start_mono)
         self.last_progress_mono: float = float(start_mono)
+        self.last_shelter_mono: Optional[float] = None
         self.last_inv_sig: Tuple[Tuple[str, int], ...] = ()
         self.last_completed: set[str] = set(comp_mgr.completed_ids)
 
@@ -95,12 +96,21 @@ class CompetitionSupervisor:
             self.active_id = cur_id
             self.started_mono = now
             self.last_progress_mono = now
+            self.last_shelter_mono = None
             if cur_id is not None and self.recorder:
                 self.recorder.record("INFO", "v2.competition", "COMPETITION_SELECT", {
                     "task_id": cur_id,
                     "elapsed_s": round(now - self.start_mono, 1),
                     "score": self.comp_mgr.total_score,
                 })
+
+        # Charge the match clock normally while excluding verified shelter time from the task.
+        sheltered = cur_id is not None and bb.get("in_sealed_burrow") and bb.last_action_outcome == "waiting_in_shelter"
+        if sheltered and self.last_shelter_mono is not None:
+            waited = max(0.0, now - self.last_shelter_mono)
+            self.started_mono += waited
+            self.last_progress_mono = min(now, self.last_progress_mono + waited)
+        self.last_shelter_mono = now if sheltered else None
 
         inv_sig = tuple(sorted((k, int(v)) for k, v in bb.inventory_counts.items() if v > 0))
         prev_map = dict(self.last_inv_sig)
