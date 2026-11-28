@@ -34,6 +34,33 @@ def _sync_bb(bb: Blackboard, sim: VirtualMcApiServer) -> None:
 
 
 class TestMiningMemoryPlugAndDrops(unittest.TestCase):
+    def test_supports_exposed_iron_above_an_open_drop_before_mining(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+        sim.fill(-2, 12, -2, 0, 12, 2, "stone")
+        sim.set_block(1, 12, 0, "iron_ore")
+        sim.give("cobblestone", 5)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "OreShelf", "w1")
+            client = MinecraftAgentClient(srv.base_url, "OreShelf", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                primitive = DigCollectPrimitive(ctx)
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                ctx.gateway.get_block("overworld", (1, 12, 0))
+                primitive.dig_block(bb, (1, 12, 0), collect=True)
+                self.assertEqual(sim.block_name(1, 11, 0), "cobblestone")
+                self.assertEqual(sim.block_name(1, 12, 0), "iron_ore")
+                self.assertEqual(bb.writes_this_tick, 1)
+                _sync_bb(bb, sim)
+                primitive.dig_block(bb, (1, 12, 0), collect=True)
+                self.assertEqual(sim.inventory_counts.get("raw_iron"), 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_two_tier_close_approach_and_through_wall_fallback(self) -> None:
         # 1) Open path within 2.6 < eye_dist <= 4.2 -> close-approaches first, then digs!
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))

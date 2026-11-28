@@ -6,10 +6,11 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import Coord3, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3
+from v2.domain import AIR_BLOCKS, Coord3, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3, pick_best_item
 from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
+from v2.primitives.place_build import PlaceBuildPrimitive
 
 _PROTECTED_DROP_WALL_BLOCKS = frozenset({
     "bedrock", "obsidian", "crafting_table", "furnace", "chest",
@@ -39,6 +40,7 @@ class DigCollectPrimitive:
         self._last_collect_dig: Optional[Tuple[str, Coord3, int]] = None
         self._ignored_drop_keys: Set[str] = set()
         self._requested_drop_attempts: Dict[str, int] = {}
+        self._ore_support_attempted: Set[Tuple[str, Coord3]] = set()
         self._skip_upstream_collect_until: float = 0.0
 
     def clear_cache(self) -> None:
@@ -50,6 +52,7 @@ class DigCollectPrimitive:
         self._last_collect_dig = None
         self._ignored_drop_keys.clear()
         self._requested_drop_attempts.clear()
+        self._ore_support_attempted.clear()
         self._skip_upstream_collect_until = 0.0
 
     @staticmethod
@@ -89,7 +92,7 @@ class DigCollectPrimitive:
             attempts = self._requested_drop_attempts.get(key, 0)
             if attempts < 6:
                 self._requested_drop_attempts[key] = attempts + 1
-                return self._nav.step_to(bb, pos, tolerance=0.8)
+                return self._nav.step_to(bb, pos, tolerance=0.8, allow_floor_opening=True)
         return None
 
     def _record_post_dig_drop_hint(self, bb: Blackboard, target: Coord3) -> None:
@@ -220,6 +223,25 @@ class DigCollectPrimitive:
         eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
         eye_dist = dist3(eye, center)
         key = (bb.dimension, target)
+
+        ore = self.ctx.gateway.peek_block(bb.dimension, target)
+        if (
+            collect and eye_dist <= 4.4 and key not in self._ore_support_attempted
+            and ore is not None and ore.name.endswith(("iron_ore", "diamond_ore"))
+        ):
+            x, y, z = target
+            under, below = (x, y - 1, z), (x, y - 2, z)
+            px, py, pz = block_coord(bb.pos)
+            material = pick_best_item(bb.inventory_counts, ("cobblestone", "cobbled_deepslate", "dirt", "andesite", "diorite", "granite"))
+            if material and under not in {(px, py, pz), (px, py + 1, pz)}:
+                floor = self.ctx.gateway.prefetch_blocks(bb.dimension, (under, below), max_age=3.0)
+                if all((block := floor.get(cell)) is not None and block.name in AIR_BLOCKS for cell in (under, below)):
+                    self._ore_support_attempted.add(key)
+                    support = PlaceBuildPrimitive(self.ctx).place_at(bb, material, under)
+                    if support.status == "UNKNOWN":
+                        return support
+                    if support.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                        return ActionOutcome("PROGRESSED", support.action, reason="ore_drop_support_attempt", details=support.details)
 
         if eye_dist > 4.4:
             nav_out = self._nav.step_to(bb, center, tolerance=2.0)

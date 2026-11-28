@@ -362,6 +362,7 @@ class MultiHopNavigator:
         threat_positions: Optional[Sequence[Tuple[float, float, float]]] = None,
         nearby_entities: Optional[Sequence[Dict[str, Any]]] = None,
         avoid_hard_rock_without_pick: Optional[bool] = None,
+        allow_floor_opening: bool = False,
     ) -> NavOutcome:
         """Perform AT MOST ONE bounded navigation/clearing/bridging/pillaring write step toward target_pos."""
         pos = status.get("pos") or [0.0, 64.0, 0.0]
@@ -631,6 +632,7 @@ class MultiHopNavigator:
             start_cell,
             sub_goal,
             tolerance=min(tolerance, 2.0),
+            allow_floor_opening=allow_floor_opening,
             has_scaffold=scaffold is not None,
             avoid_block_breaking=plan_avoid,
             threat_positions=threats,

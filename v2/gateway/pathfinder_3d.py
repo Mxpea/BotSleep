@@ -53,6 +53,7 @@ class Pathfinder3D:
         allow_dig: bool = True,
         allow_pillar: bool = True,
         allow_bridge: bool = True,
+        allow_floor_opening: bool = False,
         avoid_block_breaking: Optional[Callable[[Coord3], bool]] = None,
         threat_positions: Optional[Sequence[Tuple[float, float, float]]] = None,
         threat_avoid_radius: float = 10.0,
@@ -269,6 +270,28 @@ class Pathfinder3D:
                                     nxt = (nx, cy, nz)
                                     if not gw.unreachable.is_edge_blocked(dimension, cur, nxt):
                                         neighbors.append((nxt, NavStep("bridge", (nx, cy - 1, nz), nxt), 3.5))
+
+                # A nearby item can land beneath the mine floor. Open an adjacent shelf only
+                # when the entire drop and its landing are known, dry and at most three blocks deep.
+                shelf = (nx, cy - 1, nz)
+                if (
+                    allow_floor_opening and not cur_in_water and 1 <= cy - goal[1] <= 3
+                    and abs(nx - goal[0]) + abs(nz - goal[2]) <= 6
+                    and shelf != (start[0], start[1] - 1, start[2])
+                    and is_safe_air((nx, cy, nz)) and is_safe_air((nx, cy + 1, nz))
+                    and can_dig_cell(shelf)
+                ):
+                    sides = [(nx + dx, cy - 1, nz + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+                    if all((name := block_name(side)) is not None and name not in LIQUID_BLOCKS | HAZARD_BLOCKS for side in sides):
+                        for drop in (1, 2, 3):
+                            floor = (nx, cy - drop - 1, nz)
+                            if is_safe_solid(floor):
+                                nxt = (nx, cy - drop, nz)
+                                if not gw.unreachable.is_edge_blocked(dimension, cur, nxt):
+                                    neighbors.append((nxt, NavStep("dig", shelf, nxt), 3.4 + 0.4 * drop))
+                                break
+                            if not is_safe_air(floor):
+                                break
 
                 # Micro-dig through 1x2 barrier (leaves/dirt/wall)
                 if allow_dig and is_safe_solid((nx, cy - 1, nz)):

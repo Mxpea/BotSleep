@@ -23,6 +23,7 @@ class NavigatePrimitive:
         prefer_3d: bool = False,
         xz_only: bool = False,
         avoid_hard_rock_without_pick: Optional[bool] = None,
+        allow_floor_opening: bool = False,
     ) -> ActionOutcome:
         protected = bb.get("protected_cells")
         if protected:
@@ -46,6 +47,7 @@ class NavigatePrimitive:
             threat_positions=bb.get("active_threat_positions"),
             nearby_entities=bb.entities,
             avoid_hard_rock_without_pick=avoid_hard_rock_without_pick,
+            allow_floor_opening=allow_floor_opening,
         )
         if out.action_taken != "none":
             bb.writes_this_tick += 1

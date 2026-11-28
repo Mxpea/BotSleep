@@ -13,6 +13,34 @@ from v2.primitives import CombatPrimitive, ContainerPrimitive, DigCollectPrimiti
 
 
 class TestAntiDeadlockAndHysteresis(unittest.TestCase):
+    def test_lower_drop_behind_mine_floor_uses_adjacent_dry_landing(self) -> None:
+        start, goal = (0, 13, 0), (2, 10, 0)
+        for leak in (False, True):
+            with self.subTest(leak=leak):
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+                sim.fill(-4, 8, -4, 5, 16, 4, "bedrock")
+                sim.fill(0, 13, 0, 2, 14, 0, "air")
+                sim.fill(1, 10, 0, 2, 11, 0, "air")
+                sim.set_block(1, 12, 0, "stone")
+                if leak:
+                    sim.set_block(1, 12, 1, "lava")
+                with VirtualMcHttpServer(sim) as srv:
+                    client = MinecraftAgentClient(srv.base_url, "ShelfMiner", "pass")
+                    try:
+                        client.login()
+                        pf = Pathfinder3D(VirtualWorldGateway(client))
+                        self.assertIsNone(pf.plan("overworld", start, goal, tolerance=0.5))
+                        route = pf.plan("overworld", start, goal, tolerance=0.5, allow_floor_opening=True)
+                        if leak:
+                            self.assertIsNone(route)
+                        else:
+                            self.assertIsNotNone(route)
+                            self.assertEqual(route[0].action, "dig")
+                            self.assertEqual(route[0].target, (1, 12, 0))
+                            self.assertEqual(route[0].stand_after, (1, 10, 0))
+                    finally:
+                        client.close()
+
     def test_hysteresis_enter_exit_radii_and_shield_raise_lower(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-20, 63, -20, 20, 63, 20, "stone")
