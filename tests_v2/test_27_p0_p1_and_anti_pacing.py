@@ -301,6 +301,12 @@ class TestP0P1AndAntiPacing(unittest.TestCase):
                     client.observe_tick_bundle.return_value["events"] = [{"type": "hurt", "damage": 2}]
                     self.assertEqual(obs.update(bb), Status.SUCCESS)
 
+                    # Only damage after the last death in the fetched page belongs to this life.
+                    events = [{"type": "hurt", "damage": 7}, {"type": "death"}]
+                    client.observe_tick_bundle.return_value["events"] = events
+                    self.assertEqual(obs.update(bb), Status.RUNNING)
+                    events.append({"type": "hurt", "damage": 7, "source": "mob_attack"})
+                    self.assertEqual(obs.update(bb), Status.SUCCESS)
 
                 # Tick 3: 2nd death within 24m of previous death -> fuse clears active_corpse_drop!
                 with patch.object(

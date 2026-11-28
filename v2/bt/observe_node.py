@@ -130,13 +130,16 @@ class SyncBlackboardNode(Node):
 
         now = time.time()
         died_this_tick = False
+        hurt_after_respawn = False
         for evt in bb.recent_events:
             etype = evt.get("type")
             if etype == "hurt":
+                hurt_after_respawn = True
                 bb.last_hurt_at = now
                 bb.last_hurt_source = str(evt.get("source") or evt.get("source_entity") or "unknown")
             elif etype == "death":
                 died_this_tick = True
+                hurt_after_respawn = False
                 dpos = evt.get("dropped_items_at") or evt.get("pos")
                 cause = str(evt.get("cause") or "")
                 if isinstance(dpos, list) and len(dpos) == 3:
@@ -222,7 +225,6 @@ class SyncBlackboardNode(Node):
         self._last_observed_dim = bb.dimension
 
         self.gateway.ingest_status_stance(bb.status)
-        hurt_after_respawn = not died_this_tick and any(e.get("type") == "hurt" for e in bb.recent_events)
         if now_mono < self._respawn_settle_until and not bb.status.get("on_ground", True) and not hurt_after_respawn:
             bb.last_action_outcome = "respawn_world_loading"
             return Status.RUNNING

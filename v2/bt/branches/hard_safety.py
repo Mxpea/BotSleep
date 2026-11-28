@@ -476,6 +476,8 @@ class HardSafetyBranch(Node):
         bb: Blackboard,
         threat: Dict[str, Any],
         d: float,
+        *,
+        urgent_melee: bool = False,
     ) -> Tuple[float, Optional[float], float, bool]:
         """Compute multi-threat repulsion points and select dry retreat using bounded single-batch probes."""
         px, py, pz = bb.pos
@@ -584,11 +586,11 @@ class HardSafetyBranch(Node):
 
         # Under immediate attack a single verified escape lane is enough to start moving.
         creeper = threat.get("name") == "creeper"
-        if creeper or (fy >= 58 and self._is_recently_hurt(bb) and not self._has_melee_weapon(bb.inventory_counts)):
+        if creeper or urgent_melee or (fy >= 58 and self._is_recently_hurt(bb) and not self._has_melee_weapon(bb.inventory_counts)):
             direct = _probe_pass(retreat_step, (-2, -1, 0, 1, 2), (0, 1, -1), (0.0,))
             if direct is not None:
                 return direct[0], direct[1], direct[2], True
-            if creeper:
+            if creeper or urgent_melee:
                 short = _probe_pass(3.0, (-2, -1, 0, 1, 2), (0, 1, -1), (0.0, 45.0, -45.0))
                 if short is not None:
                     return short[0], short[1], short[2], True
@@ -997,7 +999,8 @@ class HardSafetyBranch(Node):
                 return burrow_res
 
         # Close-range (< 3.0m) or healthy (<= 3.5m) melee knockback strike against non-creepers with clear LOS
-        if not occluded and tname != "creeper" and has_weapon and (d < 3.0 or (d <= 3.5 and bb.health >= 12.0)):
+        urgent_melee = recent_burst_damage and bb.health <= 12.0 and bb.last_hurt_source.rsplit(":", 1)[-1] == "mob_attack"
+        if not urgent_melee and not occluded and tname != "creeper" and has_weapon and (d < 3.0 or (d <= 3.5 and bb.health >= 12.0)):
             return self._strike_with_best_weapon(bb, threat, tname)
 
         # Raise shield via posture(shield=True) against ranged mobs, creepers, or low-HP melee threats
@@ -1013,7 +1016,7 @@ class HardSafetyBranch(Node):
             return status_ret
 
         # Terrain-aware retreat via Pathfinder3D
-        rx, ry, rz, found_path = self._select_terrain_retreat_target(bb, threat, d)
+        rx, ry, rz, found_path = self._select_terrain_retreat_target(bb, threat, d, urgent_melee=urgent_melee)
         if not found_path and (not occluded or recently_hurt):
             if tname != "creeper" and ((d <= 3.5 and has_weapon) or d <= 2.5):
                 return self._strike_with_best_weapon(bb, threat, tname, max_hits=2 if has_weapon else 1)

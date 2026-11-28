@@ -572,16 +572,16 @@ class CombatAndRangedAdvTask(_AdvPluginBase):
             hostiles = [
                 e for e in bb.entities
                 if str(e.get("type") or "") == "hostile" and isinstance(e.get("pos"), list) and len(e["pos"]) == 3
-                and abs(e["pos"][1] - bb.pos[1]) <= 8.0
+                and abs(e["pos"][1] - bb.pos[1]) <= 3.0 and dist3(bb.pos, e["pos"]) <= 16.0
                 and cooldowns.get(e.get("id"), 0.0) <= now
-                and str(e.get("name") or "") not in {"creeper", "warden"}
+                and str(e.get("name") or "") not in {"creeper", "warden", "enderman"}
             ]
             if not hostiles:
                 bb.last_failure_reason = "kill_a_mob:no_hostile"
                 return "NEEDS_AI"
             hostiles.sort(key=lambda e: dist3(bb.pos, e["pos"]))
             target_ent = hostiles[0]
-            out = self._combat.melee_step(bb, int(target_ent["id"]), target_ent["pos"], max_hits=4)
+            out = self._combat.melee_step(bb, int(target_ent["id"]), target_ent["pos"], max_hits=4, pursue=True)
             if out.status == "UNKNOWN":
                 return "UNKNOWN"
             if out.status == "OK" and bool((out.details or {}).get("killed")):

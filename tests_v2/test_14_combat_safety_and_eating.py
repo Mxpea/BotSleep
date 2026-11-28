@@ -302,6 +302,27 @@ class TestCombatSafetyAndEating(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_heavy_melee_hit_with_weapon_retreats_before_trading_another_hit(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-12, 63, -12, 12, 63, 12, "stone")
+        sim.health = 11
+        sim.give("stone_sword", 1)
+        sim.add_entity(80, "zombie", (2.0, 64.0, 0.5), kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "MeleeRetreatBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "MeleeRetreatBot", "pass")
+            try:
+                client.login()
+                sim.push_event("hurt", source="mob_attack", damage=7.0)
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "safety_retreat:zombie")
+                self.assertLess(sim.pos[0], -2.0)
+                self.assertFalse(any(ep in ("equip", "attack") for ep, _ in sim.write_calls))
+            finally:
+                client.close()
+                db.close()
+
     def test_night_burrow_relaxed_to_hp_10_and_requires_scaffold(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-10, 60, -10, 10, 63, 10, "stone")

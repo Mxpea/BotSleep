@@ -67,7 +67,10 @@ class TestCompetitionDagAndActions(unittest.TestCase):
         sim = VirtualMcApiServer(spawn_pos=(0.5, 68, 0.5))
         sim.give("stone_sword", 1)
         sim.add_entity(201, "zombie", [1.5, 47.0, 0.5], kind="hostile")
-        sim.add_entity(202, "zombie", [2.5, 68.0, 0.5], kind="hostile")
+        sim.add_entity(202, "zombie", [4.5, 68.0, 0.5], kind="hostile")
+        sim.add_entity(203, "zombie", [12.5, 62.0, 0.5], kind="hostile")
+        sim.add_entity(204, "enderman", [2.5, 68.0, 0.5], kind="hostile")
+        sim.add_entity(205, "zombie", [28.5, 68.0, 0.5], kind="hostile")
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
             db, journal, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
             try:
@@ -79,7 +82,9 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 self.assertFalse(any(ep in {"move_to", "attack"} for ep, _ in sim.write_calls))
                 bb.set("failed_combat_entities", {}, writer="test")
                 task.tick(bb)
-                self.assertEqual([args["entity_id"] for ep, args in sim.write_calls if ep == "attack"], [202])
+                calls = [args for ep, args in sim.write_calls if ep == "attack"]
+                self.assertEqual([(args["entity_id"], args["timeout"]) for args in calls], [(202, 2000)])
+                self.assertFalse(any(ep == "move_to" for ep, _ in sim.write_calls))
             finally:
                 client.close()
                 db.close()
