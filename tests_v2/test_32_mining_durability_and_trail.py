@@ -17,6 +17,36 @@ from v2.tasks.mining import _pickaxe_effective_durability
 
 
 class TestMiningDurabilityAndTrail(unittest.TestCase):
+    def test_hungry_woodcutter_pursues_a_seen_same_level_pig_before_reentering_the_mine(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 80, 0.5))
+        sim.fill(-6, 79, -5, 36, 79, 5, "grass_block")
+        sim.fill(-3, 80, 0, -3, 84, 0, "birch_log")
+        sim.give("stone_pickaxe", 1)
+        sim.give("birch_log", 7)
+        sim.health, sim.food, sim.time_of_day = 15.33, 17, 2018
+        sim.add_entity(510, "pig", [7.5, 91, 0.5], kind="passive")
+        sim.add_entity(511, "pig", [31.5, 80, 0.5], kind="passive")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "FoodOnWoodTrip", "w1")
+            client = MinecraftAgentClient(srv.base_url, "FoodOnWoodTrip", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                task = AcquireItemTask(ctx, TaskCatalogue(), "birch_log", 10)
+                rt.mount_goal(task)
+                rt.tick_once()
+                self.assertIsNotNone(task._active_child)
+                self.assertEqual(task._active_child.name, "hunt_food")
+                for _ in range(8):
+                    rt.tick_once()
+                    if any(ep == "attack" for ep, _ in sim.write_calls):
+                        break
+                self.assertEqual([req["entity_id"] for ep, req in sim.write_calls if ep == "attack"], [511])
+            finally:
+                client.close()
+                db.close()
+
     def test_unarmed_miner_makes_an_axe_for_a_threatened_surface_wood_trip(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
         sim.fill(-6, 75, -4, 18, 75, 4, "grass_block")

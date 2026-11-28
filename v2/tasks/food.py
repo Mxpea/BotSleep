@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import FOOD_ITEMS, PASSIVE_ANIMALS, dist3
+from v2.domain import FOOD_ITEMS, PASSIVE_ANIMALS, dist3, needs_food_to_regenerate
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.combat import CombatPrimitive
 from v2.primitives.navigate import NavigatePrimitive
@@ -18,7 +18,11 @@ def _edible_food_count(counts: Dict[str, int]) -> int:
     return sum(int(counts.get(name, 0)) for name in FOOD_ITEMS if name != "rotten_flesh")
 
 
-def nearby_food_animals(bb: Blackboard, *, radius: float = 16.0) -> List[Dict[str, Any]]:
+def nearby_food_animals(bb: Blackboard, *, radius: Optional[float] = None) -> List[Dict[str, Any]]:
+    if radius is None:
+        daylight = int(bb.status.get("time_of_day", 1000)) % 24000 < 10000
+        longer_trip = daylight and bb.dimension == "overworld" and bb.pos[1] >= 58 and bb.health >= 10
+        radius = 32.0 if longer_trip and needs_food_to_regenerate(bb.health, bb.food) else 16.0
     now = time.time()
     cooldowns = bb.get("failed_combat_entities") or {}
     return [
@@ -111,7 +115,7 @@ class HuntFoodTask(Task):
                 self._ignored_drops.add(eid)
             return "RUNNING"
 
-        animals = nearby_food_animals(bb, radius=32.0 if self.search_pasture else 16.0)
+        animals = nearby_food_animals(bb, radius=32.0 if self.search_pasture else None)
         if not animals:
             if self.search_pasture:
                 return self.run_child(bb, ExploreUntilTask(

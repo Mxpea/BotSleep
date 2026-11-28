@@ -1184,7 +1184,8 @@ class AcquireItemTask(Task):
                 return "RUNNING"
 
         if (
-            self.item in PICKAXE_TIERS and needs_food_to_regenerate(bb.health, bb.food)
+            (self.item in PICKAXE_TIERS or (self.item in OVERWORLD_LOG_TYPES and self.count >= 4))
+            and needs_food_to_regenerate(bb.health, bb.food)
             and (bb.health <= 8 or bb.pos[1] >= 58)
             and bb.dimension == "overworld" and int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
             and not any(have > 0 and name in FOOD_ITEMS for name, have in bb.inventory_counts.items())
