@@ -191,6 +191,49 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_new_smelt_order_keeps_mining_after_checking_empty_owned_furnace(self) -> None:
+        furnace = (0, 13, 1)
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+        sim.set_block(*furnace, "furnace")
+        sim.fill(-2, 12, -2, 14, 12, 3, "stone")
+        sim.give("coal", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "EmptyFurnaceBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "EmptyFurnaceBot", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                cat = TaskCatalogue()
+                bb = Blackboard()
+                bb.status = client.get_status()["result"]
+                bb.inventory_counts = dict(sim.inventory_counts)
+                bb.set("owned_portable_stations", {"furnace": {"dim": bb.dimension, "pos": list(furnace)}}, writer="test")
+                first = SmeltItemTask(ctx, cat, "iron_ingot", 3)
+                self.assertEqual(first.tick(bb), "RUNNING")
+                self.assertEqual(sim.write_calls[-1][0], "window/view")
+                first.stop(bb)
+                sim.pos = [12.5, 13.0, 0.5]
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                second = SmeltItemTask(ctx, cat, "iron_ingot", 2)
+                with patch.object(second, "run_child", return_value="RUNNING") as mine:
+                    self.assertEqual(second.tick(bb), "RUNNING")
+                    mine.assert_called_once()
+                    self.assertEqual(mine.call_args.args[1].item, "raw_iron")
+                    self.assertEqual(bb.writes_this_tick, 0)
+                # Loading a new batch must invalidate that earlier empty-window observation.
+                sim.pos = [0.5, 13.0, 0.5]
+                sim.give("raw_iron", 1)
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                bb.inventory_counts = dict(sim.inventory_counts)
+                placed = first._container.load_furnace(bb, furnace, input_item="raw_iron", input_count=1)
+                self.assertEqual(placed.status, "OK")
+                self.assertIsNone(bb.get("last_empty_furnace"))
+            finally:
+                client.close()
+                db.close()
+
     def test_smelt_returns_to_furnace_after_mining_shortfall(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-4, 63, -4, 14, 63, 4, "stone")

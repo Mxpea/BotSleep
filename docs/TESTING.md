@@ -1,5 +1,8 @@
 # 配置、客户端、生存、赛事与监控验证
 
+`test_new_smelt_order_keeps_mining_after_checking_empty_owned_furnace` 模拟在矿道内换目标：此前刚看过的自有空炉在十二格外，缺少原料时继续采矿。再次向炉中投入原料后，立即清除空炉记录。
+
+
 `test_blocked_primary_heading_uses_second_forward_axis` 在首选方向放置黑曜石，验证矿工会从另一条接近矿脉的轴线开掘。矿脉刷新用例还覆盖从 Y=7 选择附近的 Y=0 铁矿，比较远处同层矿石与附近低层矿石的行进成本。
 
 

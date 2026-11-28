@@ -327,7 +327,9 @@ class SmeltItemTask(Task):
         # Inspect nearby furnaces and our own recently placed one for outstanding input.
         if not self._initial_near_check_done and not self._furnace_has_active_batch and (raw_have < missing or fuel_avail is None):
             owned = self._placed_furnace_pos
-            scan_radius = 16 if owned is not None and dist3(bb.pos, owned) <= 16 else 5
+            empty = bb.get("last_empty_furnace")
+            known_empty = empty is not None and empty[:2] == (bb.dimension, owned) and time.monotonic() < empty[2]
+            scan_radius = 16 if owned is not None and not known_empty and dist3(bb.pos, owned) <= 16 else 5
             near_f = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=scan_radius, limit=6)
             near_f.sort(key=lambda row: tuple(row.get("pos") or ()) != owned)
             near_coord: Optional[Coord3] = None
@@ -351,6 +353,12 @@ class SmeltItemTask(Task):
                     if snap is not None:
                         s_out = _section_count(snap, "output")
                         s_in = _section_count(snap, "input", smelt.input_item)
+                        if owned == near_coord:
+                            sections = snap.get("sections") or {}
+                            empty_slots = all(isinstance(sections.get(slot), list) and _section_count(snap, slot) == 0
+                                              for slot in ("input", "output"))
+                            empty = (bb.dimension, owned, self._last_window_at + 600.0) if empty_slots else None
+                            bb.set("last_empty_furnace", empty, writer="smelt")
                         self._furnace_has_active_batch = s_out > 0 or s_in > 0
                         if self._is_actively_smelting(snap, smelt.input_item):
                             self._next_inspect_at = self._last_window_at + self.poll_interval_seconds

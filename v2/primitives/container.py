@@ -132,6 +132,9 @@ class ContainerPrimitive:
         if not ops:
             return ActionOutcome("FAILED_LOCAL", "window/act", reason="nothing_to_load")
 
+        empty = bb.get("last_empty_furnace")
+        if empty is not None and empty[:2] == (bb.dimension, furnace_pos):
+            bb.set("last_empty_furnace", None, writer="smelt")
         return self.ctx.execute_write(
             bb,
             "window/act",
