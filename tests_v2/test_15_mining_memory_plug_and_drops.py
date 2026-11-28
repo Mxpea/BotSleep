@@ -322,6 +322,14 @@ class TestMiningMemoryPlugAndDrops(unittest.TestCase):
                 self.assertEqual(len(far_calls), 1)
                 self.assertEqual(int(sim.pos[1]), 20)
                 self.assertFalse(any(ep == "dig" for ep, _ in sim.write_calls))
+                # The open stairs end in rock. Use local safe excavation from the last tread.
+                sim.give("stone_pickaxe", 1)
+                with patch.object(ret._nav, "step_to", side_effect=walk):
+                    _sync_bb(bb, sim)
+                    ret.on_tick(bb)
+                self.assertEqual(len(far_calls), 1)
+                self.assertEqual(sim.write_calls[-1][0], "dig")
+                self.assertEqual(int(sim.pos[1]), 20)
             finally:
                 client.close()
                 db.close()

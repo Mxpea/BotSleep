@@ -265,9 +265,18 @@ class ReturnToSurfaceTask(Task):
             anchor = load_anchor_landmark(self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer="surface")
             if anchor is not None and dist3(bb.pos, anchor) <= 160.0:
                 anchor_center = (anchor[0] + 0.5, float(anchor[1]), anchor[2] + 0.5)
+                if self._surface_relay_failed:
+                    ascent = self._follow_open_tread(bb, anchor)
+                    if ascent is not None:
+                        return ascent
+                    if anchor[1] >= bb.pos[1] + 3 and any(bb.inventory_counts.get(p) for p in PICKAXE_TIERS):
+                        # A failed horizontal relay cannot clear this rising tunnel. Cut toward the exit locally.
+                        self._surface_route_exhausted = True
+                        ox, oz = anchor[0] - bb.pos[0], anchor[2] - bb.pos[2]
+                        self._dir_idx = max(range(len(self._dirs)), key=lambda i: self._dirs[i][0] * ox + self._dirs[i][1] * oz)
                 if dist3(bb.pos, anchor_center) <= 1.8 and anchor[1] < self.target_y:
                     self._surface_route_exhausted = True
-                else:
+                if not self._surface_route_exhausted:
                     if self._surface_route_last_pos is not None and dist3(self._surface_route_last_pos, bb.pos) < 0.35:
                         self._surface_route_stalls += 1
                     elif self._surface_route_last_pos is not None:
@@ -276,10 +285,6 @@ class ReturnToSurfaceTask(Task):
                     if self._surface_route_stalls >= 8:
                         self._surface_route_exhausted = True
                     else:
-                        if self._surface_relay_failed:
-                            ascent = self._follow_open_tread(bb, anchor)
-                            if ascent is not None:
-                                return ascent
                         n_out = self._nav.step_to(
                             bb,
                             anchor_center,

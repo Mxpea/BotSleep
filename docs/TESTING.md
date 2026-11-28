@@ -1,6 +1,6 @@
 # 配置、客户端、生存、赛事与监控验证
 
-`test_failed_surface_relay_uses_existing_uphill_treads` 模拟长距离寻路找不到出口，但身边有四级干燥、连通的上行台阶。机器人只尝试一次远距离寻路，随后沿现成楼梯连续上升四格，每拍至多一个写操作。
+`test_failed_surface_relay_uses_existing_uphill_treads` 模拟长距离寻路找不到出口，但身边有四级干燥、连通的上行台阶。机器人只尝试一次远距离寻路，随后沿现成楼梯连续上升四格，每拍至多一个写操作。楼梯尽头是实体岩壁时，有镐的角色会朝出口方向安全开凿下一级台阶。
 
 
 `test_confirmed_prerequisite_grants_time_for_the_next_part_of_the_goal` 验证采钻途中首次取得服务器确认的铁镐成就后，采钻任务有完整的后续执行时间。无关成就、重复轮询均不会重置这段时间，比赛总时长继续照常累计。
