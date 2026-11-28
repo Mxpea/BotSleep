@@ -53,12 +53,18 @@ class LoopWatchdogNode(Node):
         cur_pos = (px, py, pz)
         inv_sig = tuple(sorted((k, int(v)) for k, v in bb.inventory_counts.items() if v > 0))
         sig = (math.floor(px), math.floor(py), math.floor(pz), bb.active_goal_name, bb.last_action_outcome, inv_sig)
+        level = bb.get("active_mining_level")
+        fresh_dig = (
+            level is not None and level[0] == bb.tick_index - 1
+            and bb.last_action_outcome.startswith("dig:ok@")
+            and not any(previous[4] == bb.last_action_outcome for previous in self._signatures)
+        )
         self._signatures.append(sig)
 
         # Reset physical stall state whenever inventory changes or player escapes >= 3.5m from unstuck origin
         unstuck_level = int(bb.get("unstuck_level", 0) or 0)
         unstuck_origin = bb.get("unstuck_origin")
-        if self._last_inv_sig is not None and inv_sig != self._last_inv_sig:
+        if fresh_dig or (self._last_inv_sig is not None and inv_sig != self._last_inv_sig):
             self._sphere_positions.clear()
             self._pace_positions.clear()
             self._ticks_since_unstuck = 0

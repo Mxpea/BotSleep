@@ -511,7 +511,7 @@ class PhysicalUnstuckBranch(Node):
             if bb.active_goal_name:
                 bb.goal_status = "NEEDS_AI"
             bb.last_failure_reason = "unstuck_l4_exhausted"
-            return Status.FAILURE
+            return Status.RUNNING if bb.writes_this_tick else Status.FAILURE
         return Status.RUNNING
 
     def update(self, bb: Blackboard) -> Status:

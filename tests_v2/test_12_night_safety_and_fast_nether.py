@@ -274,6 +274,37 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_lava_bucket_miner_descends_from_above_a_surveyed_pool(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 21.0, 0.5))
+        sim.fill(-16, -33, -16, 16, 24, 16, "stone")
+        sim.fill(0, 21, 0, 0, 22, 0, "air")
+        sim.fill(-5, -25, -10, 4, -23, -4, "air")
+        sim.set_block(-1, -26, -7, "lava", {"level": "0"})
+        sim.give("bucket", 1)
+        sim.give("stone_pickaxe", 2)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "LavaDescentBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "LavaDescentBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "lava_bucket", 1))
+                rt.tick_once()
+                self.assertEqual(sim.write_calls[-1][0], "dig")
+                for _ in range(405):
+                    old_y = sim.pos[1]
+                    rt.tick_once()
+                    self.assertLessEqual(abs(sim.pos[1] - old_y), 1.0)
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.inventory_counts.get("lava_bucket"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("lava_bucket"), 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_acquire_water_bucket_underground_returns_to_surface_and_flint_uses_carried_gravel(self) -> None:
         # 1) Underground with bucket and distant cave water pocket -> must trigger ReturnToSurfaceTask first!
         sim = VirtualMcApiServer(spawn_pos=(0.5, 42.0, 0.5))

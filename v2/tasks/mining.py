@@ -1098,3 +1098,39 @@ class MineResourceTask(Task):
             return detour_step
         bb.last_failure_reason = "mine:all_directions_blocked"
         return "NEEDS_AI"
+
+
+class ApproachLavaSourceTask(MineResourceTask):
+    """Cut a protected staircase to bucket reach of a surveyed underground source."""
+
+    def __init__(self, ctx: PrimitiveContext, catalogue: TaskCatalogue, source: Coord3) -> None:
+        super().__init__(ctx, catalogue, "lava_bucket", 1, target_y=source[1] + 1)
+        self.name = "approach_lava_source"
+        self.source = source
+
+    def is_finished(self, bb: Blackboard) -> bool:
+        x, y, z = self.source
+        return dist3(bb.pos, (x + 0.5, y + 0.85, z + 0.5)) <= 3.5
+
+    def on_tick(self, bb: Blackboard) -> str:
+        if not _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe"):
+            return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_pickaxe", 1))
+        fx, fy, fz = block_coord(bb.pos)
+        self._record_step_and_protect(fx, fy, fz)
+        self._sync_trail_to_bb_and_db(bb)
+        self._survey_ore = self.source
+        if fy >= self.target_y + 3:
+            # Reach the edge of the pool before aiming at the source beneath its roof.
+            sx, sy, sz = self.source
+            if abs(fx - sx) > abs(fz - sz):
+                sx += 6 if fx >= sx else -6
+            else:
+                sz += 6 if fz >= sz else -6
+            self._survey_ore = (sx, sy, sz)
+        bb.set("active_mining_level", (bb.tick_index, bb.dimension, self.item, fy, self.target_y), writer=self.name)
+        for descending in ((True, False) if fy > self.target_y else (False,)):
+            step = self._advance_tunnel_step(bb, fx, fy, fz, set(), False, descending=descending, avoid_caves=False)
+            if step is not None:
+                return step
+        bb.last_failure_reason = "lava_bucket:no_safe_approach"
+        return "NEEDS_AI"

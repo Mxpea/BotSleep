@@ -746,8 +746,12 @@ class AcquireItemTask(Task):
         super().stop(bb)
 
     def _acquire_liquid_bucket(self, bb: Blackboard, liquid_name: str) -> str:
+        from v2.tasks.mining import ApproachLavaSourceTask
+
         if bb.inventory_counts.get("bucket", 0) < 1:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "bucket", 1, _depth=self._depth + 1))
+        if isinstance(self._active_child, ApproachLavaSourceTask):
+            return self.run_child(bb, self._active_child)
         underground_water = liquid_name == "water" and is_underground(bb, self.ctx.gateway)
         rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
@@ -772,6 +776,12 @@ class AcquireItemTask(Task):
                 if out.status == "OK" or bb.writes_this_tick:
                     return "RUNNING"
             return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+        if not sources and liquid_name == "lava" and bb.dimension == "overworld" and bb.pos[1] < 54:
+            known = load_anchor_landmark(self.ctx.gateway.db, bb, "last_lava_cave_anchor", "lava_cave", writer=self.name)
+            if known and dist3(bb.pos, known) <= 64 and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, known, "fluid_pickup"):
+                block = self.ctx.gateway.get_block(bb.dimension, known, allow_fetch=True)
+                if block and block.name == "lava" and str(block.properties.get("level", "0")) == "0":
+                    sources.append(known)
         if not sources:
             return self.run_child(
                 bb,
@@ -784,6 +794,11 @@ class AcquireItemTask(Task):
                 ),
             )
         sources.sort(key=lambda c: dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)))
+        if (liquid_name == "lava" and bb.dimension == "overworld" and bb.pos[1] < 54
+                and sources[0][1] <= bb.pos[1] - 3 and dist3(bb.pos, sources[0]) > 4.5
+                and _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe")):
+            save_anchor_landmark(self.ctx.gateway.db, bb, "last_lava_cave_anchor", "lava_cave", sources[0], writer=self.name)
+            return self.run_child(bb, ApproachLavaSourceTask(self.ctx, self.catalogue, sources[0]))
         out = self._fluid.pickup_liquid(bb, sources[0])
         if out.status in {"OK", "PROGRESSED"}:
             return "RUNNING"
