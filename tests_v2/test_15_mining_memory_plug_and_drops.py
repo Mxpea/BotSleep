@@ -290,6 +290,32 @@ class TestMiningMemoryPlugAndDrops(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_wood_gather_uses_actual_shaft_height_under_a_hill(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 59, 0.5))
+        sim.fill(-3, 58, -3, 8, 76, 3, "stone")
+        sim.set_block(0, 59, 0, "air")
+        sim.set_block(0, 60, 0, "air")
+        sim.set_block(5, 77, 0, "birch_log")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HillBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HillBot", "pass")
+            try:
+                client.login()
+                db.save_landmark("overworld", "surface_entry", "latest", (4, 77, 0))
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                wood = AcquireItemTask(ctx, TaskCatalogue(), "birch_log", 4)
+                with patch.object(wood, "run_child", return_value="RUNNING") as child:
+                    wood.tick(bb)
+                    child.assert_called_once()
+                    route = child.call_args.args[1]
+                    self.assertIsInstance(route, ReturnToSurfaceTask)
+                    self.assertEqual(route.target_y, 77)
+            finally:
+                client.close()
+                db.close()
+
     def test_failed_surface_relay_uses_existing_uphill_treads(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.fill(-2, 14, -2, 12, 28, 2, "stone")

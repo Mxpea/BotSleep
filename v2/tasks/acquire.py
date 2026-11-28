@@ -1157,14 +1157,20 @@ class AcquireItemTask(Task):
             if gather.min_pickaxe and not _has_pickaxe_tier(bb.inventory_counts, gather.min_pickaxe):
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, gather.min_pickaxe, 1, _depth=self._depth + 1))
             # Pure surface gathers (logs, sand, dirt) check local mineshaft wood first, else return via shaft mouth!
-            if gather.preferred_y is None and self.item not in {"flint", "gravel"} and is_underground(bb, self.ctx.gateway):
+            if gather.preferred_y is None and self.item not in {"flint", "gravel"}:
+                surface_y = 58
                 if self.item in OVERWORLD_LOG_TYPES:
-                    near_log = self._dig.dig_nearest_of_types(bb, OVERWORLD_LOG_TYPES, radius=12, collect=True, max_dy=3.0)
-                    if near_log.status in {"OK", "PROGRESSED"}:
-                        return "RUNNING"
-                    if near_log.status == "UNKNOWN":
-                        return "UNKNOWN"
-                return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+                    entry = load_anchor_landmark(self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer="surface")
+                    if entry is not None and dist2_xz(bb.pos, entry) <= 32:
+                        surface_y = max(surface_y, entry[1])
+                if is_underground(bb, self.ctx.gateway, min_surface_y=surface_y):
+                    if self.item in OVERWORLD_LOG_TYPES:
+                        near_log = self._dig.dig_nearest_of_types(bb, OVERWORLD_LOG_TYPES, radius=12, collect=True, max_dy=3.0)
+                        if near_log.status in {"OK", "PROGRESSED"}:
+                            return "RUNNING"
+                        if near_log.status == "UNKNOWN":
+                            return "UNKNOWN"
+                    return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=max(62, surface_y)))
             if self.item in OVERWORLD_LOG_TYPES:
                 trunk_status = self._harvest_surface_logs(bb, gather)
                 if trunk_status is not None:
