@@ -13,6 +13,22 @@ from v2.primitives import CombatPrimitive, ContainerPrimitive, DigCollectPrimiti
 
 
 class TestAntiDeadlockAndHysteresis(unittest.TestCase):
+    def test_target_below_nearby_column_keeps_height_in_server_navigation_goal(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
+        sim.fill(-3, 75, -3, 8, 75, 3, "stone")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DeepGoal", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DeepGoal", "pass")
+            try:
+                client.login()
+                nav = MultiHopNavigator(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                nav.step_toward((3.5, 21, 0.5), client.get_status()["result"])
+                move = [body for ep, body in sim.write_calls if ep == "move_to"][-1]
+                self.assertEqual(move.get("y"), 21)
+            finally:
+                client.close()
+                db.close()
+
     def test_hurt_during_slow_terrain_reads_yields_to_safety_before_moving(self) -> None:
         from unittest.mock import patch
 

@@ -550,8 +550,9 @@ class MultiHopNavigator:
 
         # 2) Direct or relay move_to (no 32m hard cap!), with threat-repulsion lateral deflection
         if not use_3d:
-            if distance > self.RELAY_THRESHOLD:
-                ratio = relay_step / max(1e-6, dist2_xz(cur_p, tgt))
+            horizontal = dist2_xz(cur_p, tgt)
+            if horizontal > self.RELAY_THRESHOLD:
+                ratio = relay_step / horizontal
                 rx = cur_p[0] + (tgt[0] - cur_p[0]) * min(1.0, ratio)
                 rz = cur_p[2] + (tgt[2] - cur_p[2]) * min(1.0, ratio)
                 rx, rz, deflected = self._deflect_waypoint_from_threats(cur_p, rx, rz, threats)

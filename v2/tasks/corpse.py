@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.bt.kernel import Node, Status
-from v2.domain import Coord3, dist2_xz, dist3
+from v2.domain import Coord3, block_coord, dist2_xz, dist3
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
 from v2.tasks.acquire import AcquireItemTask
@@ -61,6 +61,7 @@ class RecoverDeathDropTask(Task):
         self._prep_done: bool = False
         self._via_anchor_done: bool = False
         self._nav_stalls: int = 0
+        self._blocked_treads: set[Coord3] = set()
         self._pickup_stalls: int = 0
         self._last_pos: Optional[Tuple[float, float, float]] = None
 
@@ -69,6 +70,7 @@ class RecoverDeathDropTask(Task):
         self._via_anchor_done = False
         self._nav_stalls = 0
         self._pickup_stalls = 0
+        self._blocked_treads.clear()
         self._last_pos = None
         super().stop(bb)
 
@@ -80,6 +82,34 @@ class RecoverDeathDropTask(Task):
         bb.last_action_outcome = outcome
         self._clear_child(bb)
         return "COMPLETED"
+
+    def _lower_tread(self, bb: Blackboard, drop_pos: List[float]) -> Optional[Coord3]:
+        """Follow a short connected stretch of the staircase the miner already walked."""
+        trail = bb.get("mine_trail_state")
+        if not isinstance(trail, dict) and self.ctx.gateway.db is not None:
+            trail = self.ctx.gateway.db.load_checkpoint("mine_trail")
+        if not isinstance(trail, dict) or not isinstance(trail.get(bb.dimension), dict):
+            return None
+        raw = trail[bb.dimension].get("protected_treads", [])
+        floors = {tuple(c) for c in raw if isinstance(c, (list, tuple)) and len(c) == 3}
+        fx, fy, fz = block_coord(bb.pos)
+        frontier = {(fx, fy - 1, fz)}
+        seen = set(frontier)
+        for _ in range(8):
+            neighbors = set()
+            for x, y, z in frontier:
+                for dx, dz in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                    for dy in (-1, 0, 1):
+                        cell = (x + dx, y + dy, z + dz)
+                        if cell in floors and cell not in seen:
+                            neighbors.add(cell)
+            if not neighbors:
+                break
+            seen.update(neighbors)
+            frontier = neighbors
+        choices = [(x, y + 1, z) for x, y, z in seen if drop_pos[1] <= y + 1 <= fy - 2
+                   and (x, y + 1, z) not in self._blocked_treads]
+        return min(choices, key=lambda c: (c[1], dist3(c, drop_pos)), default=None)
 
     def on_tick(self, bb: Blackboard) -> str:
         drop = bb.get("active_corpse_drop")
@@ -160,12 +190,20 @@ class RecoverDeathDropTask(Task):
                 anchor_pt = (anchor[0] + 0.5, float(anchor[1]), anchor[2] + 0.5)
                 if dist3(bb.pos, anchor_pt) <= 2.5:
                     self._via_anchor_done = True
-                elif dist3(bb.pos, anchor_pt) <= 48.0 and dist3(anchor_pt, drop_pos) < dist3(bb.pos, drop_pos):
+                elif dist3(bb.pos, anchor_pt) <= 48.0 and (
+                    dist3(anchor_pt, drop_pos) < dist3(bb.pos, drop_pos)
+                    or (bb.pos[1] - drop_pos[1] >= 16 and dist2_xz(anchor_pt, drop_pos) <= 32)
+                ):
                     nav_target = anchor_pt
 
+        tread = None
+        if self._via_anchor_done and bb.pos[1] - drop_pos[1] >= 6:
+            tread = self._lower_tread(bb, drop_pos)
+            if tread is not None:
+                nav_target = (tread[0] + 0.5, float(tread[1]), tread[2] + 0.5)
         prev_pos = self._last_pos
         self._last_pos = bb.pos
-        out = self._nav.step_to(bb, nav_target, tolerance=2.0)
+        out = self._nav.step_to(bb, nav_target, tolerance=1.0 if tread else 2.0)
         if out.status == "UNKNOWN":
             return "UNKNOWN"
         if out.status == "FAILED_LOCAL":
@@ -175,6 +213,8 @@ class RecoverDeathDropTask(Task):
         else:
             self._nav_stalls = 0
 
+        if tread is not None and self._nav_stalls >= 2:
+            self._blocked_treads.add(tread)
         if self._nav_stalls >= 6:
             bb.last_failure_reason = f"corpse_nav_stalled:{out.reason}"
             return "NEEDS_AI"

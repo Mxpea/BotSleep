@@ -19,6 +19,41 @@ from v2.tasks.surface import save_anchor_landmark
 
 
 class TestCorpseRecoveryAndCombat(unittest.TestCase):
+    def test_deep_corpse_uses_offset_shaft_and_then_previously_walked_lower_stairs(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(1.5, 76, 0.5))
+        sim.fill(-2, 75, -2, 20, 75, 2, "stone")
+        for step in range(1, 4):
+            sim.set_block(18, 75, step, "air")
+            sim.set_block(18, 75 - step, step, "stone")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ShaftRecovery", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ShaftRecovery", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                task = RecoverDeathDropTask(PrimitiveContext(gw, journal), TaskCatalogue())
+                rt.mount_goal(task)
+                save_anchor_landmark(db, rt.bb, "last_surface_anchor", "surface_entry", (18, 76, 0))
+                db.save_checkpoint("mine_trail", {"overworld": {
+                    "protected_treads": [[18, 75, 0], [18, 74, 1], [18, 73, 2], [18, 72, 3]],
+                }})
+                rt.bb.set("active_corpse_drop", {"id": "deep", "dim": "overworld",
+                          "pos": [0.5, 21, 0.5], "loaded_elapsed": 10}, writer="test")
+                rt.tick_once()
+                move = [body for ep, body in sim.write_calls if ep == "move_to"][-1]
+                self.assertEqual((move["x"], move.get("y"), move["z"]), (18.5, 76, 0.5))
+                sim.pos = [18.5, 76, 0.5]
+                rt.tick_once()
+                move = [body for ep, body in sim.write_calls if ep == "move_to"][-1]
+                self.assertEqual((move["x"], move.get("y"), move["z"]), (18.5, 73, 3.5))
+                self.assertLess(sim.pos[1], 76)
+                self.assertIsNotNone(rt.bb.get("active_corpse_drop"))
+            finally:
+                client.close()
+                db.close()
+
     def test_fresh_iron_batch_is_recovered_before_resuming_the_scoring_goal(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
         sim.fill(-3, 63, -4, 20, 63, 4, "stone")
