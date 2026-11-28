@@ -112,6 +112,35 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_switches_veins_after_three_distinct_blocked_faces(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.set_block(5, 16, 0, "iron_ore")
+        sim.set_block(6, 16, 0, "iron_ore")
+        sim.set_block(-8, 10, -2, "iron_ore")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "AlternateVeinBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "AlternateVeinBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, PendingTransactionJournal(db))
+                bb = Blackboard()
+                bb.status = client.get_status()["result"]
+                task = MineResourceTask(ctx, TaskCatalogue(), "raw_iron", 3)
+                origin = (0, 16, 0)
+                task._orient_tunnel_to_ore(bb, origin, ["iron_ore"])
+                self.assertEqual(task._survey_ore, (5, 16, 0))
+                self.assertFalse(task._try_alternate_vein(bb, origin, ["iron_ore"]))
+                task._blocked_approaches.update({(0, 16, 2), (0, 16, 1)})
+                self.assertTrue(task._try_alternate_vein(bb, origin, ["iron_ore"]))
+                self.assertEqual(task._survey_ore, (-8, 10, -2))
+                another = MineResourceTask(ctx, TaskCatalogue(), "raw_iron", 1)
+                another._orient_tunnel_to_ore(bb, origin, ["iron_ore"])
+                self.assertEqual(another._survey_ore, (-8, 10, -2))
+            finally:
+                client.close()
+                db.close()
+
     def test_iron_tunnel_descends_safely_to_observed_lower_vein(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
         sim.fill(-4, 3, -4, 4, 19, 17, "stone")

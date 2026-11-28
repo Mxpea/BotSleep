@@ -544,8 +544,15 @@ class MineResourceTask(Task):
                 return "UNKNOWN"
         return None
 
-    def _survey_nearby_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> Optional[Coord3]:
+    def _survey_nearby_ore(
+        self, bb: Blackboard, origin: Coord3, block_types: Sequence[str], *, skip_vein: Optional[Coord3] = None
+    ) -> Optional[Coord3]:
         """Prefer an ore at tunnel height, retaining the nearest accessible lower iron vein as fallback."""
+        now = time.monotonic()
+        avoided = [pos for (dim, item, pos), expiry in (bb.get("blocked_mine_veins") or {}).items()
+                   if dim == bb.dimension and item == self.item and expiry > now]
+        if skip_vein is not None:
+            avoided.append(skip_vein)
         lower_iron = None
         y = origin[1]
         for row in self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=24, limit=32):
@@ -553,6 +560,8 @@ class MineResourceTask(Task):
             if not isinstance(raw, list) or len(raw) != 3:
                 continue
             ore = tuple(int(v) for v in raw)
+            if any(dist3(ore, other) <= 4 for other in avoided):
+                continue
             if self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
                 continue
             if -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY:
@@ -575,6 +584,22 @@ class MineResourceTask(Task):
         dx, dz = self._survey_ore[0] - x, self._survey_ore[2] - z
         if dx or dz:
             self._dir_idx = max(range(len(self._dirs)), key=lambda i: self._dirs[i][0] * dx + self._dirs[i][1] * dz)
+
+    def _try_alternate_vein(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> bool:
+        previous = self._survey_ore
+        if previous is None or origin in self._blocked_approaches or len(self._blocked_approaches) not in (2, 6):
+            return False
+        target = self._survey_nearby_ore(bb, origin, block_types, skip_vein=previous)
+        if target is None:
+            return False
+        now = time.monotonic()
+        recent = {key: expiry for key, expiry in (bb.get("blocked_mine_veins") or {}).items() if expiry > now}
+        recent[(bb.dimension, self.item, previous)] = now + 180.0
+        bb.set("blocked_mine_veins", recent, writer=self.name)
+        self._last_ore_survey = (bb.dimension, origin)
+        self._survey_ore = target
+        self._blocked_approaches.clear()
+        return True
 
     def _find_detour(self, origin: Coord3) -> None:
         """Backtrack over confirmed treads to another face from which the vein can be approached."""
@@ -995,6 +1020,8 @@ class MineResourceTask(Task):
             if step_res is not None:
                 return step_res
 
+        if self._try_alternate_vein(bb, (fx, fy, fz), gather.block_types):
+            return "RUNNING"
         self._find_detour((fx, fy, fz))
         detour_step = self._follow_detour(bb, (fx, fy, fz))
         if detour_step is not None:
