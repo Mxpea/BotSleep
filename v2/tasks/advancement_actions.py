@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
@@ -559,14 +560,20 @@ class CombatAndRangedAdvTask(_AdvPluginBase):
             return "NEEDS_AI"
 
         if self.target == "kill_a_mob":
+            if isinstance(self._active_child, AcquireItemTask) and bb.inventory_counts.get("stone_sword", 0):
+                return self.run_child(bb, self._active_child)
             if not any(k.endswith(("_sword", "_axe")) and v > 0 for k, v in bb.inventory_counts.items()):
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_sword", 1))
             if bb.health < 8.0:
                 bb.last_failure_reason = "kill_a_mob:low_hp"
                 return "NEEDS_AI"
+            cooldowns = bb.get("failed_combat_entities") or {}
+            now = time.time()
             hostiles = [
                 e for e in bb.entities
-                if str(e.get("type") or "") == "hostile" and isinstance(e.get("pos"), list)
+                if str(e.get("type") or "") == "hostile" and isinstance(e.get("pos"), list) and len(e["pos"]) == 3
+                and abs(e["pos"][1] - bb.pos[1]) <= 8.0
+                and cooldowns.get(e.get("id"), 0.0) <= now
                 and str(e.get("name") or "") not in {"creeper", "warden"}
             ]
             if not hostiles:

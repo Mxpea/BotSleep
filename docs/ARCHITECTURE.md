@@ -47,6 +47,8 @@ flowchart TD
 | `v2/planner/` & `skills_kb/`（L4） | `DEPS` 失败诊断、`HorizonSelector`、`CompetitionScheduler`（PPM + 连携 + 残局窗口 + 指数退避）、16 张 `skills_kb/*.md` 零依赖 BM25 召回、`SemanticCompactor`（`ProgressCard` + 最近 2 组工具事务 `<= 6.6KB`）及 `IntentCompiler` |
 | `v2/app.py`、`v2/observability/`、`scripts/`、`integrations/` | `IslandReconIndex` 被动侦察与 `CompetitionSupervisor` 止损计分遥测、`FlightRecorder` 脱敏日志、`MonitorServer` 只读面板、`ChatDebugger`、`scripts/botctl.py` 运维检查、`scripts/debug_workbench.py` 复盘工作台、`scripts/multi_bot_runner.py` 多实例编排、与旧版解耦的 `integrations/ninjabrain/` |
 
+赛事运行中，安全分支记录封盖的方块和维度，按角色位置、顶盖与伤害事件复核。仍需隐蔽时，恢复分支先处理进食和装备，再等待；停滞检测会识别这段等候。附近有可找回的高价值死亡掉落物时，运行时先尝试回收，随后返回已挂载的成就任务。长局规划会保留一个满足条件的主线候选；当地反复找不到线时，暂缓需要线的配方，看到蜘蛛或取得材料后恢复选择。
+
 ## 4. 协作开发与分支规范
 
 - **主分支 (`main`)**：当前运行 **BotSleep v2**（L0–L4 架构）的稳定基准分支；拉取更新时 Git 自动清理旧版根目录并切至 `v2/`。

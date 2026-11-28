@@ -36,6 +36,25 @@ def _make_ctx(sim: VirtualMcApiServer, td: str, url: str, name: str = "SchedBot"
 
 
 class TestSchedulerAndEarlyEnd(unittest.TestCase):
+    def test_rebuilding_after_death_keeps_iron_pick_visible_and_ignores_buried_skeletons(self) -> None:
+        cat = TaskCatalogue()
+        mgr = CompetitionManager(cat)
+        mgr.completed_ids.update({"minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron",
+                                  "minecraft:story/obtain_armor", "minecraft:husbandry/plant_seed"})
+        iron = "minecraft:story/iron_tools"
+        mgr.failure_counts[iron] = 3
+        bb = Blackboard()
+        bb.status = {"dimension": "overworld", "pos": [0.5, 68, 0.5]}
+        bb.inventory_counts = {"wooden_pickaxe": 1, "stick": 1, "stone_sword": 1}
+        bb.entities = [{"id": 1, "name": "skeleton", "type": "hostile", "pos": [2, 47, 3]}]
+        bb.set("island_recon", {"skeleton": [{"dim": "overworld", "pos": [2, 47, 3]}]}, writer="test")
+        sched = CompetitionScheduler(cat, mgr)
+        ids = [c.item for c in sched.select_top(bb, limit=5)]
+        self.assertIn(iron, ids)
+        self.assertNotIn("minecraft:adventure/sniper_duel", [c.item for c in sched.select_top(bb, limit=50)])
+        mgr.deferred_until[iron] = time.time() + 90
+        self.assertNotIn(iron, [c.item for c in sched.select_top(bb, limit=5)])
+
     def test_early_end_guard_and_release_earliest_deferred(self) -> None:
         cat = TaskCatalogue()
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))

@@ -38,6 +38,52 @@ def _make_runtime_ctx(sim: VirtualMcApiServer, td: str, url: str, name: str = "C
 
 
 class TestCompetitionDagAndActions(unittest.TestCase):
+    def test_unsuccessful_string_search_applies_to_both_bow_and_rod(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, _, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                bb = Blackboard()
+                SyncBlackboardNode(gw).tick(bb)
+                gather = GatherMobDropTask(ctx, "string", 3, ("spider", "cave_spider"))
+                gather._explore_steps = 4
+                self.assertEqual(gather.tick(bb), "NEEDS_AI")
+                cat = TaskCatalogue()
+                sched = CompetitionScheduler(cat, CompetitionManager(cat))
+                def offered():
+                    return {c.item for c in sched.select_top(bb, limit=50)}
+                fish, shoot = "minecraft:husbandry/fishy_business", "minecraft:adventure/shoot_arrow"
+                self.assertTrue({fish, shoot}.isdisjoint(offered()))
+                bb.inventory_counts["string"] = 2
+                self.assertIn(fish, offered())
+                self.assertNotIn(shoot, offered())
+                bb.entities = [{"name": "spider", "type": "hostile", "pos": [5.5, 64, 0.5]}]
+                self.assertIn(shoot, offered())
+            finally:
+                client.close()
+                db.close()
+
+    def test_surface_combat_skips_buried_and_recently_unreachable_mobs(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 68, 0.5))
+        sim.give("stone_sword", 1)
+        sim.add_entity(201, "zombie", [1.5, 47.0, 0.5], kind="hostile")
+        sim.add_entity(202, "zombie", [2.5, 68.0, 0.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, journal, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                task = CompetitionManager(TaskCatalogue()).build_task(ctx, "minecraft:adventure/kill_a_mob")
+                bb = Blackboard()
+                SyncBlackboardNode(gw).tick(bb)
+                bb.set("failed_combat_entities", {202: time.time() + 20}, writer="test")
+                self.assertEqual(task.tick(bb), "NEEDS_AI")
+                self.assertFalse(any(ep in {"move_to", "attack"} for ep, _ in sim.write_calls))
+                bb.set("failed_combat_entities", {}, writer="test")
+                task.tick(bb)
+                self.assertEqual([args["entity_id"] for ep, args in sim.write_calls if ep == "attack"], [202])
+            finally:
+                client.close()
+                db.close()
+
     def test_graph_validation_and_catalogue_sync(self) -> None:
         validate_graph()
         cat = TaskCatalogue()

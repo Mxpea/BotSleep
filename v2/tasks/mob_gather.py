@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Optional, Sequence, Tuple
 
 from v2.bt.blackboard import Blackboard
@@ -113,6 +114,8 @@ class GatherMobDropTask(Task):
             self._explore_steps += 1
             if self._explore_steps > 4:
                 bb.last_failure_reason = f"mob_not_found:{self.item}"
+                if self.item == "string":
+                    bb.set("string_search_miss", (bb.dimension, bb.pos, time.monotonic()), writer=self.name)
                 return "NEEDS_AI"
             dirs = ((18.0, 0.0), (0.0, 18.0), (-18.0, 0.0), (0.0, -18.0))
             dx, dz = dirs[self._wander_heading % 4]

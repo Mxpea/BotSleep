@@ -225,13 +225,17 @@ class HardSafetyBranch(Node):
             return None
 
         closest_dist, closest_ent = all_near[0]
-        if projectile_hit and closest_dist > self.threat_radius:
-            ranged = next((ent for _, ent in all_near if ent.get("name") in RANGED_MOBS), None)
-            if ranged is not None:
+        if closest_dist > self.threat_radius:
+            urgent = next((
+                ent for distance, ent in all_near
+                if (projectile_hit and ent.get("name") in RANGED_MOBS)
+                or (ent.get("name") == "creeper" and distance <= self.threat_exit_radius)
+            ), None)
+            if urgent is not None:
                 self._evasion_active = True
                 self._evasion_dwell_until = now + self.threat_dwell_seconds
                 bb.set("threat_hysteresis_active", True, writer=self.name)
-                return ranged
+                return urgent
         if not self._evasion_active:
             if closest_dist <= self.threat_radius:
                 self._evasion_active = True
@@ -579,10 +583,15 @@ class HardSafetyBranch(Node):
             return dest[0] + 0.5, ry, dest[2] + 0.5
 
         # Under immediate attack a single verified escape lane is enough to start moving.
-        if fy >= 58 and self._is_recently_hurt(bb) and not self._has_melee_weapon(bb.inventory_counts):
+        creeper = threat.get("name") == "creeper"
+        if creeper or (fy >= 58 and self._is_recently_hurt(bb) and not self._has_melee_weapon(bb.inventory_counts)):
             direct = _probe_pass(retreat_step, (-2, -1, 0, 1, 2), (0, 1, -1), (0.0,))
             if direct is not None:
                 return direct[0], direct[1], direct[2], True
+            if creeper:
+                short = _probe_pass(3.0, (-2, -1, 0, 1, 2), (0, 1, -1), (0.0, 45.0, -45.0))
+                if short is not None:
+                    return short[0], short[1], short[2], True
         best = _probe_pass(retreat_step, (-1, 0, 1), (0,))
         if best is None:
             best = _probe_pass(4.5, (-2, -1, 0, 1, 2), (0, 1, -1))
@@ -592,22 +601,20 @@ class HardSafetyBranch(Node):
         return round(px + ux * retreat_step, 1), None, round(pz + uz * retreat_step, 1), False
 
     def _can_safe_burrow(self, bb: Blackboard) -> bool:
+        if pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is None:
+            return False
         fx, fy, fz = block_coord(bb.pos)
-        d1 = self.gateway.get_block(bb.dimension, (fx, fy - 1, fz), allow_fetch=True)
-        d2 = self.gateway.get_block(bb.dimension, (fx, fy - 2, fz), allow_fetch=True)
-        floor = self.gateway.get_block(bb.dimension, (fx, fy - 3, fz), allow_fetch=True)
+        column = [(fx, fy - dy, fz) for dy in (1, 2, 3)]
+        sides = [(fx + dx, fy - dy, fz + dz) for dy in (1, 2) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+        blocks = self.gateway.prefetch_blocks(bb.dimension, column + sides)
+        d1, d2, floor = (blocks.get(cell) for cell in column)
         if d1 is None or d1.name in (AIR_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | self._BURROW_PROTECTED) or d1.name.endswith("_bed"):
             return False
         if d2 is None or d2.name in (LIQUID_BLOCKS | HAZARD_BLOCKS | self._BURROW_PROTECTED) or d2.name.endswith("_bed"):
             return False
         if floor is None or floor.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS):
             return False
-        for dy in (-1, -2):
-            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                nb = self.gateway.get_block(bb.dimension, (fx + dx, fy + dy, fz + dz), allow_fetch=True)
-                if nb is not None and nb.name in (LIQUID_BLOCKS | HAZARD_BLOCKS):
-                    return False
-        return pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is not None
+        return all((nb := blocks.get(cell)) is not None and nb.name not in (LIQUID_BLOCKS | HAZARD_BLOCKS) for cell in sides)
 
     def _step_emergency_burrow(self, bb: Blackboard) -> Optional[Status]:
         if self._burrow_origin is None:
@@ -680,6 +687,7 @@ class HardSafetyBranch(Node):
         cap_ent = self.gateway.get_block(bb.dimension, cap_cell, max_age=2.0, allow_fetch=True)
         if cap_ent is not None and cap_ent.name not in NON_SOLID_BLOCKS:
             bb.set("in_sealed_burrow", True, writer=self.name)
+            bb.set("sealed_burrow_cap", (bb.dimension, cap_cell), writer=self.name)
             bb.last_action_outcome = "safety_burrow_sealed"
             self._burrow_origin = None
             self._burrow_deep = False
@@ -702,6 +710,7 @@ class HardSafetyBranch(Node):
         if ok:
             self.gateway.write_through_place(bb.dimension, cap_cell, scaffold)
             bb.set("in_sealed_burrow", True, writer=self.name)
+            bb.set("sealed_burrow_cap", (bb.dimension, cap_cell), writer=self.name)
             bb.last_action_outcome = "safety_burrow_sealed"
             self._burrow_origin = None
             self._burrow_deep = False
@@ -882,14 +891,25 @@ class HardSafetyBranch(Node):
         tod = int(st.get("time_of_day", 1000)) % 24000
         is_night = bb.dimension == "overworld" and (12541 <= tod <= 23458)
         if bool(bb.get("in_sealed_burrow", False)):
+            cap = bb.get("sealed_burrow_cap")
+            exposed = hp_dropped or any(e.get("type") in {"death", "hurt"} for e in bb.recent_events)
+            if cap is not None:
+                dim, cell = cap
+                x, y, z = block_coord(bb.pos)
+                if dim != bb.dimension or (x, y + 2, z) != cell:
+                    exposed = True
+                else:
+                    roof = self.gateway.get_block(dim, cell, max_age=2.0)
+                    exposed |= roof is None or roof.name in NON_SOLID_BLOCKS
             close_hostiles = [
                 ent for ent in bb.entities
                 if (str(ent.get("name") or "") in HOSTILE_MOBS or str(ent.get("type") or "") == "hostile")
                 and isinstance(ent.get("pos"), list) and len(ent["pos"]) == 3
                 and dist3(bb.pos, ent["pos"]) <= self.threat_radius
             ]
-            if (not is_night and not close_hostiles) or (bb.health >= 14.0 and not recently_hurt and not close_hostiles):
+            if exposed or (not is_night and not close_hostiles) or (bb.health >= 14.0 and not recently_hurt and not close_hostiles):
                 bb.set("in_sealed_burrow", False, writer=self.name)
+                bb.set("sealed_burrow_cap", None, writer=self.name)
                 self._burrow_origin = None
                 self._burrow_deep = False
 

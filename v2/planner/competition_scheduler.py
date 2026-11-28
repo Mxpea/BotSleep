@@ -7,7 +7,7 @@ import time
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import FOOD_ITEMS, PASSIVE_ANIMALS, dist3
+from v2.domain import FOOD_ITEMS, HOSTILE_MOBS, PASSIVE_ANIMALS, dist3
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition.graph import ADVANCEMENT_GRAPH, unlocked_capability_fanout
 from v2.tasks.competition.manager import CompetitionManager
@@ -132,6 +132,8 @@ class CompetitionScheduler:
             if isinstance(epos, (list, tuple)) and len(epos) == 3:
                 if dist3(bb.pos, epos) > 24.0:
                     continue
+                if (name in HOSTILE_MOBS or ent.get("type") == "hostile") and abs(epos[1] - bb.pos[1]) > 8.0:
+                    continue
             elif ent.get("dist") is not None and float(ent["dist"]) > 24.0:
                 continue
             signals.add(name)
@@ -147,7 +149,11 @@ class CompetitionScheduler:
                     continue
                 for row in rows:
                     rpos = row.get("pos") if isinstance(row, dict) else None
-                    if isinstance(rpos, (list, tuple)) and len(rpos) == 3 and dist3(bb.pos, rpos) <= 32.0:
+                    if not isinstance(rpos, (list, tuple)) or len(rpos) != 3 or row.get("dim", bb.dimension) != bb.dimension:
+                        continue
+                    if key in HOSTILE_MOBS and abs(rpos[1] - bb.pos[1]) > 8.0:
+                        continue
+                    if dist3(bb.pos, rpos) <= 32.0:
                         signals.add(str(key))
                         break
         return signals, counts
@@ -177,6 +183,13 @@ class CompetitionScheduler:
         fail_counts = getattr(self.competition, "failure_counts", {})
         tod = int(bb.status.get("time_of_day", 1000)) % 24000
         is_night_or_rain = (12541 <= tod <= 23458) or bool(bb.status.get("is_raining"))
+        string_miss = bb.get("string_search_miss")
+        string_unavailable = bool(
+            string_miss and string_miss[0] == bb.dimension and dist3(bb.pos, string_miss[1]) <= 32.0
+            and time.monotonic() - string_miss[2] < 120.0
+            and not any(e.get("name") in {"spider", "cave_spider"} and isinstance(e.get("pos"), list) and len(e["pos"]) == 3
+                        and abs(e["pos"][1] - bb.pos[1]) <= 8 for e in bb.entities)
+        )
         selectable = self.competition.selectable_tasks()
         selectable_ids = {e.id for e in selectable}
         has_unfinished_ug_core = any(aid in selectable_ids for aid in _UNDERGROUND_CORE_REMAINING)
@@ -236,6 +249,12 @@ class CompetitionScheduler:
                 est_minutes = spec.base_minutes if spec else 1.0
             else:
                 req_items = spec.required_items if (spec and spec.required_items) else ((target, 1),)
+                if string_unavailable and any(
+                    inv.get(it, 0) < cnt and (recipe := self.catalogue.get_best_recipe(it, inv)) is not None
+                    and recipe.ingredients.get("string", 0) > inv.get("string", 0)
+                    for it, cnt in req_items
+                ):
+                    continue
                 miss_steps = sum(max(0, self.catalogue.estimate_steps(it, cnt, inv)) for it, cnt in req_items)
                 step_est = max(1, miss_steps + max(0, entry.difficulty - 1) * 18)
                 base_min = spec.base_minutes if spec else (1.5 + entry.difficulty * 1.5)
@@ -359,4 +378,12 @@ class CompetitionScheduler:
 
         if corpse_cand is not None:
             out = [corpse_cand] + out
-        return out[:limit]
+        choices = out[:limit]
+        # On a long run the planner should still see a core progression option after a setback.
+        if 3 <= limit < len(out) and (rem_sec is None or rem_sec >= 600):
+            stage = (_SPINE_STAGE_0, _SPINE_STAGE_1, _SPINE_STAGE_2, _SPINE_STAGE_3)[active_spine_stage]
+            if not any(c.item in stage for c in choices):
+                core = next((c for c in out[limit:] if c.item in stage), None)
+                if core is not None:
+                    choices[-1] = core
+        return choices

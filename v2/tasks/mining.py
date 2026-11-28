@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import time
 from typing import Sequence, Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
@@ -30,6 +31,7 @@ from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier
 from v2.tasks.base import Task
 from v2.tasks.catalogue import OVERWORLD_LOG_TYPES, TaskCatalogue
+from v2.tasks.food import HuntFoodTask, nearby_food_animals
 from v2.tasks.surface import ReturnToSurfaceTask, is_underground, load_anchor_landmark, save_anchor_landmark
 
 
@@ -183,6 +185,7 @@ class MineResourceTask(Task):
         self._place = PlaceBuildPrimitive(ctx)
         self._craft = CraftPrimitive(ctx)
         self._last_ore_survey: Optional[Tuple[str, Coord3]] = None
+        self._next_food_check = 0.0
         self._dir_idx: int = 0
         self._dirs = ((1, 0), (0, 1), (-1, 0), (0, -1))
         self._tried_mine_shaft: bool = False
@@ -410,11 +413,12 @@ class MineResourceTask(Task):
         return False
 
     def _try_place_torch(self, bb: Blackboard, fx: int, fy: int, fz: int) -> Optional[str]:
-        """Place a torch on the behind-player step cell every TORCH_INTERVAL_STEPS underground when available."""
+        """Light the previous tread, keeping fuel for the furnace and handles for tools."""
+        inv = bb.inventory_counts
         if (
             fy >= 58
             or bb.writes_this_tick >= 1
-            or bb.inventory_counts.get("torch", 0) < 1
+            or (not inv.get("torch") and inv.get("coal", 0) + inv.get("charcoal", 0) < 2)
             or self._steps_since_torch < self.TORCH_INTERVAL_STEPS
             or self._last_step_cell is None
         ):
@@ -440,6 +444,24 @@ class MineResourceTask(Task):
         ):
             self._steps_since_torch = 0
             return None
+        if not inv.get("torch"):
+            sticks = inv.get("stick", 0)
+            item = "torch"
+            if sticks <= 2:
+                if any(inv.get(plank, 0) >= 2 for plank in PLANK_ITEMS):
+                    item = "stick"
+                else:
+                    log = next((name for name in OVERWORLD_LOG_TYPES if inv.get(name, 0)), None)
+                    if log is None:
+                        self._steps_since_torch = 0
+                        return None
+                    item = log.removesuffix("_log") + "_planks"
+            out = self._craft.craft(bb, item, 1)
+            if out.status == "FAILED_LOCAL":
+                self._steps_since_torch = 0
+            if out.status == "UNKNOWN":
+                return "UNKNOWN"
+            return "RUNNING" if bb.writes_this_tick else None
         p_out = self._place.place_at(bb, "torch", target)
         if p_out.status in {"OK", "PROGRESSED"}:
             self._steps_since_torch = 0
@@ -715,6 +737,22 @@ class MineResourceTask(Task):
         # 1) Ensure pickaxe tier (>= min_pickaxe, never downgrade iron_pickaxe -> stone_pickaxe!)
         if gather.min_pickaxe and not _has_pickaxe_tier(inv, gather.min_pickaxe):
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, gather.min_pickaxe, 1))
+
+        # Obtain food beside the mine entrance if a wounded player would otherwise descend empty-handed.
+        if (
+            self.item in _DEEP_OPPORTUNISTIC_ITEMS and fy >= 58 and bb.dimension == "overworld"
+            and 0 <= int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
+            and (bb.health <= 16 or bb.food <= 14) and time.monotonic() >= self._next_food_check
+            and sum(inv.get(name, 0) for name in FOOD_ITEMS if name != "rotten_flesh") < 2
+            and (isinstance(self._active_child, HuntFoodTask) or nearby_food_animals(bb))
+        ):
+            outcome = self.run_child(bb, HuntFoodTask(self.ctx, min_food_items=2))
+            if outcome in {"UNKNOWN", "RUNNING"}:
+                return outcome
+            self._clear_child(bb)
+            self._next_food_check = time.monotonic() + 60
+            if bb.writes_this_tick:
+                return "RUNNING"
 
         # 1b) Surface descent prep (fy >= 58, target_y <= 32): >= 24 plank-eq (32 when target_y < 0) using nearest log species
         wood_eq = self._wood_equivalents(inv)

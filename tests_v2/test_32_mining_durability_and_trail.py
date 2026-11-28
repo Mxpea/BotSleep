@@ -17,6 +17,28 @@ from v2.tasks.mining import _pickaxe_effective_durability
 
 
 class TestMiningDurabilityAndTrail(unittest.TestCase):
+    def test_wounded_miner_takes_nearby_food_before_descending(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 65, 0.5))
+        sim.fill(-5, 64, -3, 5, 64, 3, "grass_block")
+        sim.health, sim.food, sim.time_of_day = 9, 16, 3000
+        sim.add_entity(301, "sheep", [2.5, 65, 0.5], kind="passive")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "FedMiner", "w1")
+            client = MinecraftAgentClient(srv.base_url, "FedMiner", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(MineResourceTask(ctx, TaskCatalogue(), "raw_iron", 3))
+                rt.tick_once()
+                self.assertEqual([a["entity_id"] for ep, a in sim.write_calls if ep == "attack"], [301])
+                self.assertLessEqual(rt.bb.writes_this_tick, 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_pickaxe_effective_durability_parses_items_held_and_synthetic_defaults(self) -> None:
         bb = Blackboard()
         # 1) Deduplicates held vs items on same slot, ignores lower-tier stone_pickaxe for iron_pickaxe

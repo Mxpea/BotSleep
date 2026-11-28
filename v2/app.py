@@ -27,6 +27,7 @@ from v2.planner import (
 from v2.primitives import PrimitiveContext
 from v2.tasks import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
+from v2.tasks.corpse import NearbyDeathDropBranch
 
 
 _RECON_ENTITIES = frozenset({
@@ -315,6 +316,7 @@ def run_v2_session(
                 gateway,
                 journal,
                 mode=mode,
+                death_drop_branch=NearbyDeathDropBranch(ctx, catalogue) if comp_mgr is not None else None,
                 threat_radius=surv_cfg["threat_radius"],
                 food_threshold=surv_cfg["food_threshold"],
                 enable_auto_sleep=not surv_cfg.get("disable_sleep", False),

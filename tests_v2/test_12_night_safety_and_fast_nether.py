@@ -106,6 +106,14 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 sim.health = 16.0
                 rt.tick_once()
                 self.assertTrue(rt.bb.get("in_sealed_burrow"))
+                sim.food = 20
+                rt.mount_goal(AcquireItemTask(PrimitiveContext(gw, journal), TaskCatalogue(), "iron_pickaxe", 1))
+                for _ in range(12):
+                    rt.tick_once()
+                    self.assertEqual(rt.bb.last_action_outcome, "waiting_in_shelter")
+                    self.assertEqual(rt.bb.writes_this_tick, 0)
+                self.assertEqual(sim.block_name(0, 64, 0), "cobblestone")
+                rt.mount_goal(None)
 
                 # Once threats move away (safe) and health >= 14.0, clear in_sealed_burrow!
                 sim.entities.clear()
@@ -118,6 +126,19 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 sim.time_of_day = 1000  # day
                 rt.tick_once()
                 self.assertFalse(rt.bb.get("in_sealed_burrow"))
+
+                # A blast or teleport may expose a shelter before daylight.
+                sim.time_of_day = 15000
+                for pos in ([0.5, 62, 0.5], [3.5, 62, 0.5]):
+                    sim.pos = pos
+                    rt.bb.set("in_sealed_burrow", True, writer="test")
+                    rt.bb.set("sealed_burrow_cap", ("overworld", (0, 64, 0)), writer="test")
+                    sim.set_block(0, 64, 0, "air")
+                    gw.write_through_dig("overworld", (0, 64, 0))
+                    rt.tick_once()
+                    self.assertFalse(rt.bb.get("in_sealed_burrow"))
+                    sim.set_block(0, 64, 0, "cobblestone")
+                    gw.write_through_place("overworld", (0, 64, 0), "cobblestone")
             finally:
                 client.close()
                 db.close()

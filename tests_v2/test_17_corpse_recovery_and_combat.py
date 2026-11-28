@@ -11,13 +11,56 @@ from v2.bt import BTRuntime, Blackboard
 from v2.gateway import VirtualWorldGateway
 from v2.kernel import MinecraftAgentClient, PendingTransactionJournal, UnifiedWorldDB
 from v2.primitives.base import PrimitiveContext
+from v2.tasks.acquire import AcquireItemTask
 from v2.tasks.catalogue import TaskCatalogue
-from v2.tasks.corpse import RecoverDeathDropTask
+from v2.tasks.corpse import NearbyDeathDropBranch, RecoverDeathDropTask
 from v2.tasks.food import HuntFoodTask
 from v2.tasks.surface import save_anchor_landmark
 
 
 class TestCorpseRecoveryAndCombat(unittest.TestCase):
+    def test_fresh_iron_batch_is_recovered_before_resuming_the_scoring_goal(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-3, 63, -4, 20, 63, 4, "stone")
+        sim.give("raw_iron", 3)
+        sim.give("coal", 1)
+        sim.give("crafting_table", 1)
+        drop_pos = [16.5, 64.0, 0.5]
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "RecoverIronBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "RecoverIronBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                cat = TaskCatalogue()
+                branch = NearbyDeathDropBranch(ctx, cat)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False, death_drop_branch=branch)
+                rt.tick_once()
+                goal = AcquireItemTask(ctx, cat, "iron_pickaxe", 1)
+                rt.mount_goal(goal)
+                sim.inventory_counts.clear()
+                sim.push_event("death", pos=drop_pos, dropped_items_at=drop_pos, cause="Explosion")
+                rt.tick_once()
+                self.assertEqual(rt.bb.active_branch, branch.name)
+                self.assertIs(rt.goal_mount.goal, goal)
+                self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                drop = dict(rt.bb.get("active_corpse_drop"))
+                self.assertIn("raw_iron", drop["key_items"])
+                sim.pos = list(drop_pos)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "corpse_no_drops_visible")
+                rt.bb.set("active_corpse_drop", drop, writer="test")
+                sim.give("raw_iron", 3)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "corpse_recovered")
+                rt.tick_once()
+                self.assertEqual(rt.bb.active_branch, "ActiveGoalMount")
+                self.assertIs(rt.goal_mount.goal, goal)
+            finally:
+                client.close()
+                db.close()
+
     def test_observe_node_filters_early_and_lava_deaths_and_tracks_loaded_timer(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.give("wooden_pickaxe", 1)

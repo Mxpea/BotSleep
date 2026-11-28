@@ -29,6 +29,26 @@ from v2.tasks.competition import CompetitionManager
 
 
 class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
+    def test_armed_miner_moves_away_from_creeper_before_the_first_hit(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-16, 63, -5, 16, 63, 5, "stone")
+        sim.give("stone_sword", 1)
+        sim.add_entity(108, "creeper", [-9.5, 64, 0.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "FleeBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "FleeBot", "pass")
+            try:
+                client.login()
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                rt.tick_once()
+                moves = [args for ep, args in sim.write_calls if ep == "move_to"]
+                self.assertEqual(rt.bb.active_branch, "HardSafetyBranch")
+                self.assertEqual(len(moves), 1)
+                self.assertGreater(moves[0]["x"], 0.5)
+            finally:
+                client.close()
+                db.close()
+
     def test_recent_arrow_hit_activates_distant_skeleton_only_with_damage_evidence(self) -> None:
         sim = VirtualMcApiServer()
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
@@ -452,7 +472,8 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
         sim_t.set_block(1, 16, 0, "air")
         sim_t.set_block(1, 17, 0, "air")
         sim_t.give("iron_pickaxe", 1)
-        sim_t.give("torch", 4)
+        sim_t.give("coal", 2)
+        sim_t.give("oak_planks", 2)
 
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim_t) as srv_t:
             db_t = UnifiedWorldDB.for_scope(td, srv_t.base_url, "TorchBot", "w1")
@@ -470,8 +491,13 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
                 rt_t = BTRuntime(gw_t, journal_t, enable_auto_sleep=False)
                 rt_t.mount_goal(task_t)
 
-                rt_t.tick_once()
+                for _ in range(3):
+                    rt_t.tick_once()
+                    self.assertLessEqual(rt_t.bb.writes_this_tick, 1)
                 self.assertEqual(sim_t.block_name(0, 16, 0), "torch")
+                self.assertEqual(sim_t.inventory_counts.get("torch"), 3)
+                self.assertEqual(sim_t.inventory_counts.get("coal"), 1)
+                self.assertEqual(sim_t.inventory_counts.get("stick"), 3)
                 self.assertEqual(task_t._steps_since_torch, 0)
             finally:
                 client_t.close()

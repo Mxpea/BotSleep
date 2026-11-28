@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 from v2.bt.blackboard import Blackboard
+from v2.bt.kernel import Node, Status
 from v2.domain import Coord3, dist2_xz, dist3
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
@@ -104,7 +105,8 @@ class RecoverDeathDropTask(Task):
         if same_dim and dist3(bb.pos, drop_pos) <= 6.0:
             items = _nearby_drop_items(bb.entities, drop_pos, radius=8.0)
             if not items:
-                return self._clear_drop(bb, "corpse_recovered")
+                found = any(bb.inventory_counts.get(item, 0) for item in drop.get("key_items", ()))
+                return self._clear_drop(bb, "corpse_recovered" if found else "corpse_no_drops_visible")
             items.sort(key=lambda pair: dist3(bb.pos, pair[1]))
             nearest_item_pos = items[0][1]
             out = self._nav.step_to(bb, nearest_item_pos, tolerance=1.0)
@@ -177,3 +179,36 @@ class RecoverDeathDropTask(Task):
             bb.last_failure_reason = f"corpse_nav_stalled:{out.reason}"
             return "NEEDS_AI"
         return "RUNNING"
+
+
+class NearbyDeathDropBranch(Node):
+    """Recover a fresh loaded drop before spending time rebuilding the competition toolchain."""
+
+    def __init__(self, ctx: PrimitiveContext, catalogue: TaskCatalogue) -> None:
+        super().__init__("NearbyDeathDrop")
+        self.task = RecoverDeathDropTask(ctx, catalogue)
+        self.drop_id: Optional[str] = None
+
+    def update(self, bb: Blackboard) -> Status:
+        drop = bb.get("active_corpse_drop")
+        if bb.paused or not isinstance(drop, dict) or bb.dimension != drop.get("dim"):
+            return Status.FAILURE
+        pos = drop.get("pos")
+        if not isinstance(pos, (list, tuple)) or len(pos) != 3 or dist2_xz(bb.pos, pos) > self.task.loaded_radius:
+            return Status.FAILURE
+        if drop.get("id") != self.drop_id:
+            self.task.stop(bb)
+            self.drop_id = drop.get("id")
+        outcome = self.task.tick(bb)
+        if outcome == "UNKNOWN":
+            bb.set("pending_frozen", True, writer=self.name)
+            return Status.RUNNING
+        if outcome in {"FAILED_LOCAL", "NEEDS_AI"}:
+            bb.log_event(self.name, "drop_abandoned", bb.last_failure_reason or outcome)
+            bb.set("active_corpse_drop", None, writer=self.name)
+            bb.last_action_outcome = "corpse_abandoned"
+        return Status.RUNNING if outcome == "RUNNING" else Status.SUCCESS
+
+    def stop(self, bb: Blackboard) -> None:
+        self.task.stop(bb)
+        super().stop(bb)

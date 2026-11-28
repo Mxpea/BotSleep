@@ -17,6 +17,17 @@ def _edible_food_count(counts: Dict[str, int]) -> int:
     return sum(int(counts.get(name, 0)) for name in FOOD_ITEMS if name != "rotten_flesh")
 
 
+def nearby_food_animals(bb: Blackboard) -> List[Dict[str, Any]]:
+    now = time.time()
+    cooldowns = bb.get("failed_combat_entities") or {}
+    return [
+        ent for ent in bb.entities
+        if ent.get("name") in PASSIVE_ANIMALS and isinstance(ent.get("pos"), list) and len(ent["pos"]) == 3
+        and abs(ent["pos"][1] - bb.pos[1]) <= 5 and dist3(bb.pos, ent["pos"]) <= 16.0
+        and cooldowns.get(int(ent.get("id", -1)), 0.0) <= now
+    ]
+
+
 def _extract_food_drops(bb: Blackboard, ignored: Set[int], radius: float = 8.0) -> List[Tuple[float, int, List[float]]]:
     drops: List[Tuple[float, int, List[float]]] = []
     for ent in bb.entities:
@@ -97,16 +108,7 @@ class HuntFoodTask(Task):
                 self._ignored_drops.add(eid)
             return "RUNNING"
 
-        now = time.time()
-        cd: Dict[int, float] = bb.get("failed_combat_entities") or {}
-        animals = [
-            e for e in bb.entities
-            if str(e.get("name") or "") in PASSIVE_ANIMALS
-            and isinstance(e.get("pos"), list)
-            and len(e["pos"]) == 3
-            and dist3(bb.pos, e["pos"]) <= 16.0
-            and cd.get(int(e.get("id", -1)), 0.0) <= now
-        ]
+        animals = nearby_food_animals(bb)
         if not animals:
             bb.last_failure_reason = "hunt_food:no_animals_or_drops"
             return "FAILED_LOCAL"

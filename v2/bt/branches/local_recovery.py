@@ -428,6 +428,10 @@ class LocalRecoveryBranch(Node):
                     lambda: self.gateway.client.use_item(food),
                 )
 
+        if not in_water and bb.get("in_sealed_burrow") and bb.get("sealed_burrow_cap"):
+            bb.last_action_outcome = "waiting_in_shelter"
+            return Status.RUNNING
+
         # 2) Water shore buoyancy: escape drowning or do a bounded shore-hop without starving AI replan
         if not in_water:
             self._swim_consec = 0

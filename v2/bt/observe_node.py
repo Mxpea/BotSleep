@@ -69,7 +69,9 @@ def _classify_high_value(inv_snapshot: Dict[str, Any]) -> List[str]:
             continue
         if name in _HIGH_VALUE_EXACT:
             key_items.append(name)
-        elif name == "raw_iron" and cnt >= 4:
+        elif name == "raw_iron" and (
+            cnt >= 4 or (cnt == 3 and combined.get("crafting_table") and (combined.get("coal") or combined.get("charcoal")))
+        ):
             key_items.append(name)
         elif name == "iron_ingot" and cnt >= 2:
             key_items.append(name)
