@@ -102,7 +102,7 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 obs = SyncBlackboardNode(gw)
                 obs.tick(bb)
                 self.assertNotIn("shield", bb.inventory_counts)
-                self.assertIn("shield", CompetitionScheduler._owned_capabilities(bb, set()))
+                self.assertIn("shield", CompetitionScheduler.owned_capabilities(bb, set()))
                 self.assertEqual(task.tick(bb), "NEEDS_AI")
                 self.assertEqual(bb.last_failure_reason, "deflect_arrow:no_skeleton")
                 sim.add_entity(221, "skeleton", [6.5, 18, 0.5], kind="hostile")
@@ -412,6 +412,28 @@ class TestCompetitionDagAndActions(unittest.TestCase):
         self.assertIsNone(sup.flush_score_delta(now_mono=700.0))
         self.assertEqual(sup.started_mono, 610.0)
         self.assertEqual(sup.start_mono, 100.0)
+
+    def test_rebuilding_required_pick_after_death_extends_only_one_task_phase(self) -> None:
+        from types import SimpleNamespace
+        from v2.app import CompetitionSupervisor
+
+        mgr = CompetitionManager(TaskCatalogue())
+        mgr.completed_ids.add("minecraft:story/iron_tools")
+        mgr.select_task("minecraft:story/mine_diamond")
+        sup = CompetitionSupervisor(mgr, start_mono=0.0)
+        rt = SimpleNamespace(bb=Blackboard())
+        rt.bb.inventory_counts = {"stone_pickaxe": 2}
+        sup.step(rt, None, now_mono=5.0)
+        rt.bb.inventory_counts["iron_pickaxe"] = 1
+        sup.step(rt, None, now_mono=570.0)
+        self.assertEqual(sup.started_mono, 570.0)
+        self.assertIsNone(sup.step(rt, None, now_mono=611.0))
+        rt.bb.inventory_counts.pop("iron_pickaxe")
+        sup.step(rt, None, now_mono=620.0)
+        rt.bb.inventory_counts["iron_pickaxe"] = 1
+        sup.step(rt, None, now_mono=635.0)
+        self.assertEqual(sup.started_mono, 570.0)
+        self.assertEqual(sup.start_mono, 0.0)
 
     def test_multi_bot_runner_and_workbench_competition_summary(self) -> None:
         from scripts.multi_bot_runner import build_bot_config

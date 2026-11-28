@@ -98,7 +98,8 @@ class CompetitionScheduler:
         self.competition = competition
 
     @staticmethod
-    def _owned_capabilities(bb: Blackboard, completed: Set[str]) -> Set[str]:
+    def owned_capabilities(bb: Blackboard, completed: Set[str]) -> Set[str]:
+        """Return capabilities backed by the supplied inventory and advancement snapshots."""
         inv = bb.inventory_counts
         caps: Set[str] = set()
         if inv.get("cobblestone", 0) > 0 or inv.get("stone_pickaxe", 0) > 0:
@@ -176,7 +177,7 @@ class CompetitionScheduler:
         inv = bb.inventory_counts
         if bb.shield_equipped and not inv.get("shield"):
             inv = {**inv, "shield": 1}
-        caps = self._owned_capabilities(bb, self.competition.completed_ids)
+        caps = self.owned_capabilities(bb, self.competition.completed_ids)
         signals, sig_counts = self._world_signals(bb)
         rem_s = bb.get("competition_remaining_seconds")
         rem_sec = float(rem_s) if isinstance(rem_s, (int, float)) and math.isfinite(float(rem_s)) else None

@@ -25,6 +25,7 @@ from v2.planner import (
     SerialModelWorker,
 )
 from v2.primitives import PrimitiveContext
+from v2.planner.competition_scheduler import CompetitionScheduler
 from v2.tasks import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
 from v2.tasks.competition.graph import get_advancement_spec
@@ -88,6 +89,7 @@ class CompetitionSupervisor:
         self.last_shelter_mono: Optional[float] = None
         self.last_inv_sig: Tuple[Tuple[str, int], ...] = ()
         self.last_completed: set[str] = set(comp_mgr.completed_ids)
+        self.prepared_capabilities: Optional[set[str]] = None
 
     def step(self, rt: BTRuntime, client: MinecraftAgentClient, *, now_mono: Optional[float] = None) -> Optional[str]:
         now = time.monotonic() if now_mono is None else float(now_mono)
@@ -98,6 +100,7 @@ class CompetitionSupervisor:
             self.started_mono = now
             self.last_progress_mono = now
             self.last_shelter_mono = None
+            self.prepared_capabilities = None
             if cur_id is not None and self.recorder:
                 self.recorder.record("INFO", "v2.competition", "COMPETITION_SELECT", {
                     "task_id": cur_id,
@@ -120,6 +123,14 @@ class CompetitionSupervisor:
         self.last_inv_sig = inv_sig
 
         if self.active_id is not None and not bb.get("pending_frozen"):
+            spec = get_advancement_spec(self.active_id)
+            if spec and spec.capabilities_req:
+                ready = CompetitionScheduler.owned_capabilities(bb, set()) & spec.capabilities_req
+                if self.prepared_capabilities is None:
+                    self.prepared_capabilities = set(ready)
+                elif ready - self.prepared_capabilities:
+                    self.started_mono = now
+                    self.prepared_capabilities.update(ready)
             timeout_s = self.comp_mgr.get_timeout_seconds(self.active_id)
             total_elapsed = now - self.started_mono
             idle_elapsed = now - self.last_progress_mono
@@ -148,9 +159,12 @@ class CompetitionSupervisor:
         self.last_progress_mono = now
         if self.active_id is not None and self.active_id == self.comp_mgr.active_task_id:
             active = get_advancement_spec(self.active_id)
-            if active and any((spec := get_advancement_spec(aid)) and spec.capabilities_grant & active.capabilities_req
-                              for aid in newly):
+            granted = {cap for aid in newly if (spec := get_advancement_spec(aid)) for cap in spec.capabilities_grant}
+            gained = (granted & active.capabilities_req) - (self.prepared_capabilities or set()) if active else set()
+            if gained:
                 self.started_mono = now
+                if self.prepared_capabilities is not None:
+                    self.prepared_capabilities.update(gained)
         if self.recorder:
             self.recorder.record("INFO", "v2.competition", "COMPETITION_SCORE", {
                 **self.comp_mgr.snapshot(),
