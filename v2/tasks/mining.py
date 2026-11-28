@@ -517,30 +517,32 @@ class MineResourceTask(Task):
                 save_anchor_landmark(db, bb, "last_mine_anchor", "mine_shaft", (fx, fy, fz), writer="mining")
 
     def _mine_opportunistic_ores(self, bb: Blackboard, fy: int) -> Optional[str]:
-        """When underground, grab adjacent safe dry gold, diamond, or coal veins within close radius."""
+        """Use nearby safe ores for equipment upgrades and fuel while mining underground."""
         if fy > 48 or self.item not in _DEEP_OPPORTUNISTIC_ITEMS:
             return None
         inv = bb.inventory_counts
+        radius = self.OPPORTUNISTIC_ORE_RADIUS
+        extra_types = ()
         if _has_pickaxe_tier(inv, "iron_pickaxe"):
-            rich_types = tuple(
-                t for t in ("diamond_ore", "deepslate_diamond_ore", "gold_ore", "deepslate_gold_ore")
-                if t not in set(self.catalogue.gathering[self.item].block_types)
+            extra_types = ("diamond_ore", "deepslate_diamond_ore", "gold_ore", "deepslate_gold_ore")
+        elif _has_pickaxe_tier(inv, "stone_pickaxe") and inv.get("raw_iron", 0) + inv.get("iron_ingot", 0) < 3:
+            extra_types = ("iron_ore", "deepslate_iron_ore")
+            radius = 2
+        primary_types = self.catalogue.gathering[self.item].block_types
+        rich_types = tuple(t for t in extra_types if t not in primary_types)
+        if rich_types:
+            opp = self._dig.dig_nearest_of_types(
+                bb,
+                rich_types,
+                radius=radius,
+                collect=True,
+                max_dy=self.CLOSE_ORE_MAX_DY,
+                candidate_filter=lambda c: self._is_safe_to_dig(bb, c, allow_shallow_floor_water=False),
             )
-            if rich_types:
-                opp = self._dig.dig_nearest_of_types(
-                    bb,
-                    rich_types,
-                    radius=self.OPPORTUNISTIC_ORE_RADIUS,
-                    collect=True,
-                    max_dy=self.CLOSE_ORE_MAX_DY,
-                    candidate_filter=lambda c: self._is_safe_to_dig(bb, c, allow_shallow_floor_water=False),
-                )
-                if opp.status in {"OK", "PROGRESSED"}:
-                    return "RUNNING"
-                if opp.status == "UNKNOWN":
-                    return "UNKNOWN"
-                if bb.writes_this_tick >= 1:
-                    return "RUNNING"
+            if opp.status == "UNKNOWN":
+                return "UNKNOWN"
+            if opp.status in {"OK", "PROGRESSED"} or bb.writes_this_tick >= 1:
+                return "RUNNING"
         if inv.get("coal", 0) < 4 and self.item != "coal":
             opp_coal = self._dig.dig_nearest_of_types(
                 bb,

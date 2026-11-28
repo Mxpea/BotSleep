@@ -18,6 +18,7 @@ from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition.graph import can_prepare_sniper_duel
 from v2.tasks.mining import MineResourceTask
+from v2.tasks.surface import ReturnToSurfaceTask
 
 
 def _as_coord3(raw: Any) -> Optional[Coord3]:
@@ -41,14 +42,14 @@ class _AdvPluginBase(Task):
         self._combat = CombatPrimitive(ctx)
         self._steps: int = 0
         self._ingredient_highs: Dict[str, int] = {}
-        self._remaining_descent: Dict[Tuple[str, str], int] = {}
+        self._remaining_vertical_travel: Dict[Tuple[str, str], int] = {}
         self._placed_pos: Optional[Coord3] = None
         self._completed: bool = False
 
     def stop(self, bb: Blackboard) -> None:
         self._steps = 0
         self._ingredient_highs.clear()
-        self._remaining_descent.clear()
+        self._remaining_vertical_travel.clear()
         self._placed_pos = None
         self._completed = False
         super().stop(bb)
@@ -64,12 +65,17 @@ class _AdvPluginBase(Task):
                 if count > self._ingredient_highs.get(child.item, 0):
                     self._ingredient_highs[child.item] = count
                     self._steps = 0
-            elif isinstance(child, MineResourceTask):
-                key = (bb.dimension, child.item)
-                remaining = max(0, math.floor(bb.pos[1]) - child.target_y)
-                previous = self._remaining_descent.setdefault(key, remaining)
+            elif isinstance(child, (MineResourceTask, ReturnToSurfaceTask)):
+                height = math.floor(bb.pos[1])
+                if isinstance(child, MineResourceTask):
+                    key = (bb.dimension, child.item)
+                    remaining = max(0, height - child.target_y)
+                else:
+                    key = (bb.dimension, child.name)
+                    remaining = max(0, child.target_y - height)
+                previous = self._remaining_vertical_travel.setdefault(key, remaining)
                 if previous - remaining >= 4:
-                    self._remaining_descent[key] = remaining
+                    self._remaining_vertical_travel[key] = remaining
                     self._steps = 0
             child = child._active_child
         res = self.step(bb)

@@ -245,6 +245,29 @@ class TestCompetitionDagAndActions(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_enchanting_with_lapis_keeps_ascending_for_paper_while_gaining_height(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 12, 0.5))
+        sim.fill(-4, 10, -4, 55, 74, 5, "stone")
+        sim.set_block(0, 12, 0, "air")
+        sim.set_block(0, 13, 0, "air")
+        sim.give("stone_pickaxe", 2)
+        sim.give("lapis_lazuli", 6)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, journal, client, gw, ctx = _make_runtime_ctx(sim, td, srv.base_url)
+            try:
+                task = CompetitionManager(TaskCatalogue()).build_task(ctx, "minecraft:story/enchant_item")
+                bb = Blackboard()
+                observe = SyncBlackboardNode(gw)
+                for _ in range(task.max_steps + 10):
+                    bb.begin_tick()
+                    observe.tick(bb)
+                    self.assertEqual(task.tick(bb), "RUNNING", bb.last_failure_reason)
+                    self.assertLessEqual(bb.writes_this_tick, 1)
+                self.assertGreaterEqual(sim.pos[1], 20.0)
+            finally:
+                client.close()
+                db.close()
+
     def test_graph_validation_and_catalogue_sync(self) -> None:
         validate_graph()
         cat = TaskCatalogue()

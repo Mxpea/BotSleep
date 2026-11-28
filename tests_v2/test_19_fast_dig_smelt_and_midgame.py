@@ -366,6 +366,35 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_lapis_miner_with_stone_pick_takes_just_enough_exposed_iron_for_upgrade(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16.0, 0.5))
+        sim.fill(-3, 15, -3, 3, 15, 3, "stone")
+        sim.set_block(1, 16, 0, "iron_ore")
+        sim.set_block(2, 16, 0, "deepslate_iron_ore")
+        sim.give("stone_pickaxe", 1)
+        sim.give("raw_iron", 2)
+        sim.give("coal", 4)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "MineUpgradeBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "MineUpgradeBot", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                task = MineResourceTask(ctx, TaskCatalogue(), "lapis_lazuli", 1, target_y=0)
+                bb = Blackboard()
+                bb.status = {"dimension": "overworld", "pos": [0.5, 16.0, 0.5]}
+                bb.begin_tick()
+                bb.inventory_counts = dict(sim.inventory_counts)
+                self.assertEqual(task._mine_opportunistic_ores(bb, 16), "RUNNING")
+                self.assertEqual(sim.inventory_counts.get("raw_iron"), 3)
+                bb.begin_tick()
+                bb.inventory_counts = dict(sim.inventory_counts)
+                self.assertIsNone(task._mine_opportunistic_ores(bb, 16))
+                self.assertEqual(bb.writes_this_tick, 0)
+            finally:
+                client.close()
+                db.close()
+
     def test_horizon_selector_mid_late_armor_gold_diamond_and_equipped_skip(self) -> None:
         hs = HorizonSelector(TaskCatalogue(), objective="daily")
         bb = Blackboard()
