@@ -14,6 +14,7 @@ from v2.domain import (
     needs_food_to_regenerate,
     FUEL_ITEMS,
     HAZARD_BLOCKS,
+    HOSTILE_MOBS,
     LEAF_BLOCKS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
@@ -967,6 +968,29 @@ class AcquireItemTask(Task):
         )
         return reachable
 
+    def _prepare_logging_axe(self, bb: Blackboard) -> Optional[str]:
+        inv = bb.inventory_counts
+        child = self._active_child
+        if isinstance(child, AcquireItemTask) and child.item in {"stone_axe", "wooden_axe"}:
+            result = self.run_child(bb, child)
+        else:
+            if (self.count - inv.get(self.item, 0) < 3 or bb.pos[1] < 58 or bb.dimension != "overworld"
+                    or not _has_pickaxe_tier(inv, "stone_pickaxe") or time.monotonic() < bb.get("logging_axe_retry", 0.0)
+                    or any(n.endswith(("_sword", "_axe")) and cnt > 0 for n, cnt in inv.items())):
+                return None
+            nearby_mob = any(e.get("name") in HOSTILE_MOBS and isinstance(e.get("pos"), list) and len(e["pos"]) == 3
+                             and abs(e["pos"][1] - bb.pos[1]) <= 8 and dist3(bb.pos, e["pos"]) <= 24 for e in bb.entities)
+            stone = inv.get("cobblestone", 0) >= 3
+            cost = (0 if inv.get("crafting_table") else 4) + (0 if inv.get("stick", 0) >= 2 else 2) + (0 if stone else 3)
+            if not nearby_mob or convertible_planks(inv) < cost:
+                return None
+            result = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_axe" if stone else "wooden_axe", 1))
+        if result in {"UNKNOWN", "RUNNING"}:
+            return result
+        self._clear_child(bb)
+        bb.set("logging_axe_retry", time.monotonic() + 60.0, writer=self.name)
+        return "RUNNING" if bb.writes_this_tick else None
+
     def _harvest_surface_logs(self, bb: Blackboard, gather: Any) -> Optional[str]:
         """4-step deterministic grounded tree-trunk harvesting; returns None to fall back on non-grounded fixtures."""
         drop_out = self._dig.pickup_pending_drop(bb)
@@ -974,6 +998,10 @@ class AcquireItemTask(Task):
             return "UNKNOWN" if drop_out.status == "UNKNOWN" else "RUNNING"
         if bb.writes_this_tick >= 1 and drop_out is not None:
             return drop_out.status
+
+        axe = self._prepare_logging_axe(bb)
+        if axe is not None:
+            return axe
 
         for _ in range(2):
             if bb.writes_this_tick >= 1:

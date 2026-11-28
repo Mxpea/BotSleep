@@ -124,6 +124,7 @@ class HardSafetyBranch(Node):
         self._burrow_settle_stalls: int = 0
         self._burrow_cooldown_until: float = 0.0
         self._knockback_after: float = 0.0
+        self._arrow_cover_retry_after: float = 0.0
 
         # Burst-damage & hurt tracking
         self._prev_health: Optional[float] = None
@@ -452,6 +453,41 @@ class HardSafetyBranch(Node):
                 return cand
         return None
 
+    def _nearby_uphill_escape(self, bb: Blackboard) -> Optional[Tuple[float, float, float]]:
+        """Find two walkable steps leading up and away from close pursuers."""
+        x, y, z = block_coord(bb.pos)
+        dangers = [ent["pos"] for _, ent in self._last_all_near]
+        clearance = self._last_all_near[0][0]
+        solid_exclusions = NON_SOLID_BLOCKS | HAZARD_BLOCKS
+        routes = []
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            first = (x + dx, y, z + dz)
+            floor = self.gateway.peek_block(bb.dimension, first)
+            if floor is None or floor.name in solid_exclusions:
+                continue
+            second = (x + 2 * dx, y + 1, z + 2 * dz)
+            center = (second[0] + 0.5, y + 2, second[2] + 0.5)
+            gain = min(dist3(center, pos) for pos in dangers) - clearance
+            if gain > 0.75:
+                routes.append((gain, first, second))
+        free_space = PASS_THROUGH_BLOCKS - HAZARD_BLOCKS
+        for _, (ax, _, az), (bx, _, bz) in sorted(routes, reverse=True):
+            cells = [(x, y + 2, z)] + [(ax, y + h, az) for h in range(4)] + [(bx, y + h, bz) for h in range(4)]
+            blocks = self.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+            if any(blocks.get(c) is None for c in cells):
+                continue
+            if (blocks[(ax, y, az)].name in solid_exclusions or blocks[(x, y + 2, z)].name not in free_space
+                    or any(blocks[(ax, y + h, az)].name not in free_space for h in (1, 2))):
+                continue
+            dest_y = y + 1 if blocks[(bx, y + 1, bz)].name in free_space else y + 2
+            if (blocks[(bx, dest_y - 1, bz)].name in solid_exclusions
+                    or any(blocks[(bx, dest_y + h, bz)].name not in free_space for h in (0, 1))
+                    or (dest_y == y + 2 and blocks[(ax, y + 3, az)].name not in free_space)):
+                continue
+            if not self.gateway.unreachable.is_edge_blocked(bb.dimension, (x, y, z), (bx, dest_y, bz)):
+                return bx + 0.5, float(dest_y), bz + 0.5
+        return None
+
     def _mine_stair_escape(self, bb: Blackboard) -> Optional[Tuple[float, float, float]]:
         """Verify a short escape along connected treads previously walked by the miner."""
         fx, fy, fz = block_coord(bb.pos)
@@ -617,6 +653,52 @@ class HardSafetyBranch(Node):
             return best[0], best[1], best[2], True
 
         return round(px + ux * retreat_step, 1), None, round(pz + uz * retreat_step, 1), False
+
+    def _build_arrow_cover(self, bb: Blackboard, shooter: Dict[str, Any]) -> Optional[Status]:
+        """Place one of two adjacent cover blocks per tick after a confirmed arrow hit."""
+        if (time.monotonic() < self._arrow_cover_retry_after or self._has_shield(bb)
+                or not bb.status.get("on_ground", True) or bb.status.get("in_water")
+                or any(d < 5 for d, _ in self._last_all_near)):
+            return None
+        material = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
+        if material is None:
+            return None
+        px, py, pz = bb.pos
+        sx, sy, sz = shooter["pos"]
+        distance = math.hypot(sx - px, sz - pz)
+        if not 6 <= distance <= 24 or abs(sy - py) > 3:
+            return None
+        along = 1.65 / distance
+        x, z = math.floor(px + (sx - px) * along), math.floor(pz + (sz - pz) * along)
+        y = math.floor(py)
+        if math.floor(py + 1.62 + (sy + 1.5 - py - 1.62) * along) != y + 1:
+            return None
+        floor, base, top = (x, y - 1, z), (x, y, z), (x, y + 1, z)
+        column = self.gateway.prefetch_blocks(bb.dimension, (floor, base, top), max_age=1.0)
+        if any(column.get(c) is None for c in (floor, base, top)) or column[top].name not in AIR_BLOCKS:
+            return None
+        invalid_base = NON_SOLID_BLOCKS | HAZARD_BLOCKS | self._BURROW_PROTECTED
+        if column[base].name in AIR_BLOCKS:
+            stock = sum(bb.inventory_counts.get(mat, 0) for mat in SCAFFOLD_BLOCKS)
+            if stock < 2 or column[floor].name in invalid_base:
+                return None
+            cell = base
+        elif column[base].name not in invalid_base:
+            cell = top
+        else:
+            return None
+        if self._is_los_occluded(bb, shooter["pos"]):
+            return None
+        bb.last_action_outcome = "safety_arrow_cover"
+        status, _, ok = self._write_action(
+            bb, "place", {"item": material, "pos": list(cell)},
+            lambda: self.gateway.client.place_block(material, *cell),
+        )
+        if ok:
+            self.gateway.write_through_place(bb.dimension, cell, material)
+        else:
+            self._arrow_cover_retry_after = time.monotonic() + 8.0
+        return status
 
     def _can_safe_burrow(self, bb: Blackboard) -> bool:
         if pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is None:
@@ -938,6 +1020,19 @@ class HardSafetyBranch(Node):
         # 4) Actionable nearby hostile threat (hysteresis + night burrow + safe eating + shield + combat/retreat)
         threat = self._find_actionable_threat(bb, recently_hurt=recently_hurt)
 
+        if (threat is not None and recently_hurt and bb.health <= 12 and self._burrow_origin is None
+                and not st.get("in_water") and st.get("on_ground", True) and self._last_all_near[0][0] <= 6
+                and not self._has_shield(bb) and not self._has_melee_weapon(bb.inventory_counts)):
+            escape = self._nearby_uphill_escape(bb)
+            if escape is not None:
+                return self._retreat_on_land(bb, threat, escape)
+
+        if (threat is not None and threat.get("name") in {"skeleton", "stray", "bogged", "pillager"}
+                and bb.health <= 14 and recently_hurt and bb.last_hurt_source.rsplit(":", 1)[-1] == "arrow"):
+            cover = self._build_arrow_cover(bb, threat)
+            if cover is not None:
+                return cover
+
         if (threat is not None and bb.dimension == "overworld" and bb.pos[1] < 54
                 and self._burrow_origin is None and not st.get("in_water") and not st.get("submerged")
                 and (threat.get("name") == "creeper" or bb.health <= 6)):
@@ -1136,7 +1231,9 @@ class HardSafetyBranch(Node):
         tname = str(threat.get("name") or "")
         eid = int(threat.get("id", -1))
         d = dist3(bb.pos, threat["pos"])
-        move_payload: Dict[str, Any] = {"x": rx, "z": rz, "range": 1.5, "timeout_ms": 2200, "stop_on": ["death"]}
+        short_climb = ry is not None and ry >= bb.pos[1] + 1 and math.hypot(rx - bb.pos[0], rz - bb.pos[2]) < 3.5
+        move_range = 0.7 if short_climb else 1.5
+        move_payload: Dict[str, Any] = {"x": rx, "z": rz, "range": move_range, "timeout_ms": 2200, "stop_on": ["death"]}
         if ry is not None:
             move_payload["y"] = ry
         bb.last_action_outcome = f"safety_retreat:{tname}"
@@ -1144,12 +1241,14 @@ class HardSafetyBranch(Node):
             bb,
             "move_to",
             move_payload,
-            lambda: self.gateway.client.move_to(x=rx, y=ry, z=rz, range=1.5, timeout_ms=2200, stop_on=["death"]),
+            lambda: self.gateway.client.move_to(x=rx, y=ry, z=rz, range=move_range, timeout_ms=2200, stop_on=["death"]),
         )
         self._last_retreat_failed = not ok
         if not ok:
             self._pending_retreat_check = None
             if eid >= 0 and self._last_write_error_code in {"path_not_found", "timeout", "stalled"}:
+                if short_climb:
+                    self.gateway.unreachable.record_blocked_edge(bb.dimension, block_coord(bb.pos), block_coord((rx, ry, rz)))
                 self._retreat_path_fails[eid] = self._retreat_path_fails.get(eid, 0) + 1
                 self._retreat_blocked_eid = eid
                 self._try_exempt_walled_threat(bb, threat, d, self._is_recently_hurt(bb), self._is_los_occluded(bb, threat["pos"]))

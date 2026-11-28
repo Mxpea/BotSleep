@@ -17,6 +17,31 @@ from v2.tasks.mining import _pickaxe_effective_durability
 
 
 class TestMiningDurabilityAndTrail(unittest.TestCase):
+    def test_unarmed_miner_makes_an_axe_for_a_threatened_surface_wood_trip(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
+        sim.fill(-6, 75, -4, 18, 75, 4, "grass_block")
+        sim.fill(3, 76, 0, 3, 80, 0, "birch_log")
+        sim.give("birch_log", 4)
+        sim.give("stone_pickaxe", 1)
+        sim.add_entity(508, "zombie", [17.5, 76, 0.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "WoodTripAxe", "w1")
+            client = MinecraftAgentClient(srv.base_url, "WoodTripAxe", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "birch_log", 10))
+                for _ in range(14):
+                    rt.tick_once()
+                    if sim.inventory_counts.get("wooden_axe"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("wooden_axe"), 1)
+                self.assertEqual(sim.block_name(3, 76, 0), "birch_log")
+            finally:
+                client.close()
+                db.close()
+
     def test_equipped_night_miner_uses_carried_logs_instead_of_climbing_for_two_more(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 52, 0.5))
         sim.fill(-4, 47, -4, 4, 57, 4, "stone")

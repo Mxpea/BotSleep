@@ -29,6 +29,55 @@ class _CountingGoal:
 
 
 class TestCombatSafetyAndEating(unittest.TestCase):
+    def test_unarmed_escape_climbs_adjacent_rock_steps_from_spawn_hollow(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 67, 0.5))
+        sim.fill(-6, 63, -4, 5, 72, 4, "stone")
+        for x, y in ((-2, 67), (-1, 67), (0, 67), (1, 68), (2, 69), (3, 70)):
+            sim.fill(x, y, 0, x, y+3, 0, "air")
+        sim.health = 9
+        sim.add_entity(507, "zombie", [-1.5, 67, 0.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "EscapeHollow", "w1")
+            client = MinecraftAgentClient(srv.base_url, "EscapeHollow", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, PendingTransactionJournal(db), enable_auto_sleep=False)
+                gw.get_block("overworld", (1, 67, 0))
+                sim.push_event("hurt", source="mob_attack", damage=3, source_entity={"id": 507})
+                rt.tick_once()
+                self.assertEqual(sim.write_calls[-1][0], "move_to")
+                dest = sim.write_calls[-1][1]
+                self.assertGreaterEqual(dest["x"], 2.5)
+                self.assertGreaterEqual(dest["y"], 69)
+                self.assertLess(dest["range"], 1.0)
+            finally:
+                client.close()
+                db.close()
+
+    def test_unshielded_miner_blocks_a_confirmed_archer_with_two_carried_planks(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 72, 0.5))
+        sim.fill(-12, 71, -6, 12, 71, 6, "grass_block")
+        sim.add_entity(506, "skeleton", [10.5, 72, 0.5], kind="hostile")
+        sim.give("birch_planks", 3)
+        sim.health, sim.food = 11.5, 17
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ArcherScreen", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ArcherScreen", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, PendingTransactionJournal(db), enable_auto_sleep=False)
+                sim.push_event("hurt", source="arrow", damage=4, source_entity={"id": 506})
+                rt.tick_once()
+                self.assertEqual(sim.write_calls[-1][0], "place")
+                rt.tick_once()
+                self.assertEqual([ep for ep, _ in sim.write_calls], ["place", "place"])
+                self.assertTrue(gw.entity_sight_blocked("overworld", rt.bb.pos, [10.5, 72, 0.5]))
+            finally:
+                client.close()
+                db.close()
+
     def test_miner_escapes_creeper_up_the_walked_stairs(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 49, 0.5))
         sim.time_of_day = 14600
