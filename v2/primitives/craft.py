@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import Coord3, NON_SOLID_BLOCKS, block_coord, dist3
+from v2.domain import Coord3, HOSTILE_MOBS, LOG_BLOCKS, NON_SOLID_BLOCKS, PLANK_ITEMS, block_coord, dist3
 from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
@@ -24,6 +24,15 @@ class CraftPrimitive:
         rows = self.ctx.gateway.scan_blocks(bb.dimension, ["crafting_table"], radius=self.TABLE_REUSE_RADIUS, limit=8)
         if not rows:
             return None
+        inv = bb.inventory_counts
+        can_supply_table = inv.get("crafting_table") or any(inv.get(log) for log in LOG_BLOCKS) or any(
+            inv.get(plank, 0) >= 4 for plank in PLANK_ITEMS
+        )
+        exposed = can_supply_table and bb.health < 20 and any(
+            ent.get("name") in HOSTILE_MOBS and isinstance(pos := ent.get("pos"), (list, tuple))
+            and len(pos) == 3 and abs(pos[1] - bb.pos[1]) <= 6 and dist3(bb.pos, pos) <= 16
+            for ent in bb.entities
+        )
         rows.sort(key=lambda r: float(r.get("dist", 999.0)))
         for row in rows:
             pos = row.get("pos")
@@ -31,10 +40,12 @@ class CraftPrimitive:
                 coord = (int(pos[0]), int(pos[1]), int(pos[2]))
                 if self.ctx.gateway.unreachable.is_blocked(bb.dimension, coord, "craft_table"):
                     continue
+                center = (coord[0] + 0.5, coord[1] + 0.5, coord[2] + 0.5)
+                if exposed and dist3(bb.pos, center) > 8:
+                    continue
                 if (bb.inventory_counts.get("crafting_table") and bb.dimension == "overworld" and bb.pos[1] < 58
                         and abs(bb.pos[1] - coord[1]) >= 5):
                     px, py, pz = bb.pos
-                    center = (coord[0] + 0.5, coord[1] + 0.5, coord[2] + 0.5)
                     cells = [c for c in ray_cells((px, py + 1.62, pz), center)[1:-1] if c != block_coord(bb.pos)]
                     blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells)
                     if any(e is not None and e.name not in NON_SOLID_BLOCKS for e in blocks.values()):
