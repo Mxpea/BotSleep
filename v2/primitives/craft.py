@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Optional
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import Coord3, dist3
+from v2.domain import Coord3, NON_SOLID_BLOCKS, block_coord, dist3
+from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
@@ -28,8 +29,17 @@ class CraftPrimitive:
             pos = row.get("pos")
             if isinstance(pos, list) and len(pos) == 3:
                 coord = (int(pos[0]), int(pos[1]), int(pos[2]))
-                if not self.ctx.gateway.unreachable.is_blocked(bb.dimension, coord, "craft_table"):
-                    return coord
+                if self.ctx.gateway.unreachable.is_blocked(bb.dimension, coord, "craft_table"):
+                    continue
+                if (bb.inventory_counts.get("crafting_table") and bb.dimension == "overworld" and bb.pos[1] < 58
+                        and abs(bb.pos[1] - coord[1]) >= 5):
+                    px, py, pz = bb.pos
+                    center = (coord[0] + 0.5, coord[1] + 0.5, coord[2] + 0.5)
+                    cells = [c for c in ray_cells((px, py + 1.62, pz), center)[1:-1] if c != block_coord(bb.pos)]
+                    blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells)
+                    if any(e is not None and e.name not in NON_SOLID_BLOCKS for e in blocks.values()):
+                        continue
+                return coord
         return None
 
     def craft(self, bb: Blackboard, item: str, count: int = 1, *, needs_table: bool = False) -> ActionOutcome:
@@ -44,6 +54,8 @@ class CraftPrimitive:
                     if nav.status == "FAILED_LOCAL":
                         self.ctx.gateway.unreachable.record_failure(bb.dimension, table_pos, "craft_table", nav.reason)
                         self.ctx.gateway.unreachable.record_failure(bb.dimension, table_pos, "craft_table", nav.reason)
+                        if bb.inventory_counts.get("crafting_table"):
+                            return ActionOutcome("PROGRESSED", "craft", reason="use_carried_table")
                     return nav
             else:
                 if bb.inventory_counts.get("crafting_table", 0) > 0:
