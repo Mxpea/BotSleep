@@ -263,6 +263,36 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_underground_iron_smelt_with_last_log_keeps_handles_for_iron_pick(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-3, 15, -3, 3, 15, 3, "stone")
+        sim.set_block(1, 16, 0, "furnace")
+        sim.give("raw_iron", 3)
+        sim.give("oak_log", 1)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HandleReserveBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HandleReserveBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(SmeltItemTask(ctx, TaskCatalogue(), "iron_ingot", 3, poll_interval_seconds=0))
+                for _ in range(30):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertEqual(sim.inventory_counts.get("iron_ingot"), 3)
+                self.assertGreaterEqual(sim.inventory_counts.get("stick", 0), 2)
+                fuels = [op for name, args in sim.write_calls if name == "window/act"
+                         for op in args["ops"] if op.get("to") == "fuel"]
+                self.assertEqual([(op["item"], op["count"]) for op in fuels], [("oak_planks", 2)])
+            finally:
+                client.close()
+                db.close()
+
     def test_mine_resource_opportunistically_harvests_diamond_gold_and_coal(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16.0, 0.5))
         sim.fill(-3, 14, -3, 3, 19, 3, "stone")

@@ -688,32 +688,22 @@ class MineResourceTask(Task):
                 return self.run_child(bb, self._active_child)
 
         # Clear any finished acquire child (e.g. after crafting table pickup)
-        if (
-            self._active_child is not None
-            and self._active_child.name.startswith("acquire:")
-            and self._active_child.is_finished(bb)
-        ):
-            self._clear_child(bb)
-            if bb.last_failure_reason == "dig:no_proper_tool":
-                bb.last_failure_reason = ""
+        if isinstance(self._active_child, AcquireItemTask):
+            if self._active_child.is_finished(bb):
+                self._clear_child(bb)
+                if bb.last_failure_reason == "dig:no_proper_tool":
+                    bb.last_failure_reason = ""
+            elif self._active_child.item in PICKAXE_TIERS:
+                return self.run_child(bb, self._active_child)
 
         inv = bb.inventory_counts
         min_tier = gather.min_pickaxe or "wooden_pickaxe"
 
         # 0) Underground real-time tool-break stop-loss (fy < 54): craft replacement in place or return to surface
         if fy < 54:
-            qual_tiers = _qualifying_pickaxes(min_tier)
-            qual_count = sum(inv.get(t, 0) for t in qual_tiers)
             qual_dur = _pickaxe_effective_durability(bb, min_tier)
             no_proper_tool = bb.last_failure_reason == "dig:no_proper_tool"
-            if (qual_dur < 25 and qual_count <= 1) or qual_dur < 25 or no_proper_tool:
-                # Let an in-flight pickaxe craft finish picking up its placed crafting_table
-                if (
-                    self._active_child is not None
-                    and self._active_child.name.startswith("acquire:")
-                    and self._active_child.name.split("x", 1)[0].endswith("_pickaxe")
-                ):
-                    return self.run_child(bb, self._active_child)
+            if qual_dur < 25 or no_proper_tool:
                 craft_pick = self._select_in_place_replacement_pickaxe(bb, min_tier)
                 if craft_pick is not None:
                     return self.run_child(

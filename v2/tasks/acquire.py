@@ -317,7 +317,12 @@ class SmeltItemTask(Task):
             return "COMPLETED"
 
         raw_have = bb.inventory_counts.get(smelt.input_item, 0)
-        fuel_avail = self._pick_fuel(bb.inventory_counts)
+        fuel_counts = bb.inventory_counts
+        reserve_handles = self.output_item == "iron_ingot" and bb.dimension == "overworld" and bb.pos[1] < 54
+        if reserve_handles:
+            fuel_counts = dict(fuel_counts)
+            fuel_counts["stick"] = max(0, fuel_counts.get("stick", 0) - 2)
+        fuel_avail = self._pick_fuel(fuel_counts)
 
         # Inspect nearby furnaces and our own recently placed one for outstanding input.
         if not self._initial_near_check_done and not self._furnace_has_active_batch and (raw_have < missing or fuel_avail is None):
@@ -548,9 +553,15 @@ class SmeltItemTask(Task):
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, smelt.input_item, need_raw_more))
 
         need_fuel = not burning and fuel_cnt <= 0
-        fuel = self._pick_fuel(bb.inventory_counts) if need_fuel else None
+        fuel = fuel_avail if need_fuel else None
         if need_fuel and fuel is None:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "coal", max(1, math.ceil(missing / 8))))
+        if reserve_handles and fuel:
+            if fuel.endswith("_log"):
+                planks = fuel.removesuffix("_log") + "_planks"
+                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, planks, bb.inventory_counts.get(planks, 0) + 4))
+            if fuel.endswith("_planks") and fuel_counts[fuel] >= 2 and bb.inventory_counts.get("stick", 0) < 2:
+                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stick", 2))
 
         if smelt.input_item in _BATCH_SMELT_INPUTS and raw_have > need_raw_more:
             if fuel in {"coal", "charcoal"}:
@@ -565,7 +576,7 @@ class SmeltItemTask(Task):
         if fuel is not None:
             # Furnace burn time in ticks. One standard furnace recipe takes 200 ticks.
             burn_ticks = {"coal": 1600, "charcoal": 1600, "coal_block": 16000, "blaze_rod": 2400, "stick": 100}
-            fuel_load_count = math.ceil((in_cnt + load_input_count) * 200 / burn_ticks.get(fuel, 300))
+            fuel_load_count = min(fuel_counts[fuel], math.ceil((in_cnt + load_input_count) * 200 / burn_ticks.get(fuel, 300)))
 
         load_out = self._container.load_furnace(
             bb,

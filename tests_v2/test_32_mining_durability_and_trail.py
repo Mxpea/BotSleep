@@ -203,6 +203,17 @@ class TestMiningDurabilityAndTrail(unittest.TestCase):
                 self.assertEqual(task1._active_child.item, "iron_pickaxe")
                 self.assertEqual(task1._active_child.count, 2)
                 self.assertEqual([w for w in sim1.write_calls if w[0] == "dig"], [])
+                with mock.patch.object(task1, "_select_in_place_replacement_pickaxe", side_effect=AssertionError("replacement already in progress")):
+                    for _ in range(12):
+                        bb1.begin_tick()
+                        bb1.inventory_counts = dict(sim1.inventory_counts)
+                        if bb1.inventory_counts.get("iron_pickaxe") == 2:
+                            bb1.inventory = {"items": [{"name": "iron_pickaxe", "count": 2}]}
+                        task1.on_tick(bb1)
+                        if sim1.inventory_counts.get("iron_pickaxe") == 2 and sim1.inventory_counts.get("crafting_table"):
+                            break
+                self.assertEqual(sim1.inventory_counts.get("iron_pickaxe"), 2)
+                self.assertEqual(sim1.inventory_counts.get("crafting_table"), 1)
             finally:
                 client1.close()
                 db1.close()
