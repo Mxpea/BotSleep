@@ -54,6 +54,7 @@ class Pathfinder3D:
         allow_pillar: bool = True,
         allow_bridge: bool = True,
         allow_floor_opening: bool = False,
+        should_interrupt: Optional[Callable[[], bool]] = None,
         avoid_block_breaking: Optional[Callable[[Coord3], bool]] = None,
         threat_positions: Optional[Sequence[Tuple[float, float, float]]] = None,
         threat_avoid_radius: float = 10.0,
@@ -112,7 +113,14 @@ class Pathfinder3D:
             for oz in range(-local_xz, local_xz + 1):
                 for oy in (-2, -1, 0, 1, 2, 3):
                     probe_coords.append((start[0] + ox, start[1] + oy, start[2] + oz))
-        gw.prefetch_blocks(dimension, probe_coords)
+        if should_interrupt is None:
+            gw.prefetch_blocks(dimension, probe_coords)
+        else:
+            unique = list(dict.fromkeys(probe_coords))
+            for offset in range(0, len(unique), 24):
+                gw.prefetch_blocks(dimension, unique[offset:offset + 24])
+                if should_interrupt():
+                    return None
 
         lazy_fetches = 0
 
@@ -120,6 +128,8 @@ class Pathfinder3D:
             nonlocal lazy_fetches
             e = gw.peek_block(dimension, c)
             if e is None and lazy_fetches < 48:
+                if should_interrupt is not None and should_interrupt():
+                    return None
                 lazy_fetches += 1
                 e = gw.get_block(dimension, c, max_age=30.0)
             return e.name if e is not None else None
@@ -165,6 +175,8 @@ class Pathfinder3D:
         expansions = 0
 
         while open_heap and expansions < max_expansions:
+            if should_interrupt is not None and should_interrupt():
+                return None
             _, cur_g, cur = heapq.heappop(open_heap)
             if cur_g > g_score.get(cur, math.inf) + 1e-6:
                 continue

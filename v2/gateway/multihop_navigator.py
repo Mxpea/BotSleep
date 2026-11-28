@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from v2.domain import (
@@ -63,6 +64,7 @@ class MultiHopNavigator:
     RELAY_THRESHOLD = 22.0
     RELAY_STEP = 20.0
     MIN_PROGRESS_METERS = 0.35
+    ROUTE_HEALTH_RECHECK_SECONDS = 1.0
 
     def __init__(
         self,
@@ -627,16 +629,36 @@ class MultiHopNavigator:
                 return ent is not None and ent.name in _HARD_ROCK_NO_PICK_BLOCKS
             plan_avoid = _avoid_rock_bare_hand
 
+        # A remote terrain survey can take longer than a fight. Let the next BT tick
+        # observe damage before taking a step planned for the previous health/position.
+        initial_health = status.get("health")
+        next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
+        hurt_during_probe = False
+
+        def was_hurt() -> bool:
+            nonlocal next_health_check, hurt_during_probe
+            if not hurt_during_probe and time.monotonic() >= next_health_check:
+                current = self.client.get_status()["result"]
+                hurt_during_probe = (
+                    not current.get("alive", True) or current.get("health", initial_health) < initial_health
+                    or current.get("dimension", dim) != dim
+                )
+                next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
+            return hurt_during_probe
+
         steps = self.pathfinder.plan(
             dim,
             start_cell,
             sub_goal,
             tolerance=min(tolerance, 2.0),
             allow_floor_opening=allow_floor_opening,
+            should_interrupt=was_hurt if isinstance(initial_health, (int, float)) else None,
             has_scaffold=scaffold is not None,
             avoid_block_breaking=plan_avoid,
             threat_positions=threats,
         )
+        if hurt_during_probe:
+            return NavOutcome("PROGRESSED", action_taken="none", reason="hurt_during_route_probe")
         if not steps:
             if in_water:
                 swim_res = self.swimmer.swim_step(tgt, status)

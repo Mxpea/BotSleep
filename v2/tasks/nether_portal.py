@@ -19,6 +19,7 @@ from v2.domain import (
     AIR_BLOCKS,
     Coord3,
     HAZARD_BLOCKS,
+    HOSTILE_MOBS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     PASS_THROUGH_BLOCKS,
@@ -71,6 +72,7 @@ class EnterNetherTask(Task):
         self._portal_anchor: Optional[Coord3] = None
         self._portal_axis: str = "x"
         self._portal_complete_unlit: bool = False
+        self._weapon_prep_steps = 0
         self._parked_water_pos: Optional[Coord3] = None
         self._quench_water_pos: Optional[Coord3] = None
         self._water_pit_pos: Optional[Coord3] = None
@@ -964,6 +966,26 @@ class EnterNetherTask(Task):
 
         # 2) Ensure speedrun portal kit: flint_and_steel always; pickaxe/bucket only if casting needed
         inv = bb.inventory_counts
+        preparing_sword = isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "stone_sword"
+        if (
+            not self._portal_complete_unlit and bb.pos[1] < 54 and self._weapon_prep_steps < 6
+            and (preparing_sword or (
+                inv.get("crafting_table", 0) and inv.get("cobblestone", 0) >= 2 and inv.get("stick", 0)
+                and not any(qty > 0 and item.endswith(("_sword", "_axe")) for item, qty in inv.items())
+                and any(
+                    mob.get("name") in HOSTILE_MOBS and isinstance(mob.get("pos"), list) and len(mob["pos"]) == 3
+                    and abs(mob["pos"][1] - bb.pos[1]) <= 5 and dist3(bb.pos, mob["pos"]) <= 24
+                    for mob in bb.entities
+                )
+            ))
+        ):
+            self._weapon_prep_steps += 1
+            res = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_sword", 1))
+            if res in {"UNKNOWN", "RUNNING"}:
+                return res
+            self._weapon_prep_steps = 6
+            if bb.writes_this_tick:
+                return "RUNNING"
         if inv.get("flint_and_steel", 0) < 1:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "flint_and_steel", 1))
         if not self._portal_complete_unlit:
@@ -1239,6 +1261,7 @@ class EnterNetherTask(Task):
 
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
+        self._weapon_prep_steps = 0
         self._portal_axis = "x"
         self._portal_complete_unlit = False
         self._lava_cave_exhausted = False

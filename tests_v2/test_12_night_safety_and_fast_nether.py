@@ -199,6 +199,33 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
         self.assertEqual(top_comp[0].item, "minecraft:story/enter_the_nether")
         self.assertEqual(top_comp[0].priority_tag, "PORTAL_GATE_READY")
 
+    def test_nether_supplier_crafts_a_carried_stone_weapon_before_the_cave_trip(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 12, 0.5))
+        sim.fill(-15, 11, -4, 15, 11, 4, "stone")
+        for name, qty in (("cobblestone", 40), ("stick", 2), ("crafting_table", 1),
+                          ("flint_and_steel", 1), ("iron_pickaxe", 1), ("bucket", 1)):
+            sim.give(name, qty)
+        sim.add_entity(304, "spider", [14.5, 12, 0.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "CaveDefence", "w1")
+            client = MinecraftAgentClient(srv.base_url, "CaveDefence", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(EnterNetherTask(ctx, TaskCatalogue()))
+                for _ in range(5):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.inventory_counts.get("stone_sword"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("stone_sword"), 1)
+                self.assertEqual(sim.inventory_counts.get("bucket"), 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_underground_miner_fills_bucket_from_visible_source_at_its_feet(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 12, 0.5))
         sim.fill(-4, 10, -4, 4, 16, 4, "stone")

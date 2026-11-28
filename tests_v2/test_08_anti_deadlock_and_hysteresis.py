@@ -13,6 +13,39 @@ from v2.primitives import CombatPrimitive, ContainerPrimitive, DigCollectPrimiti
 
 
 class TestAntiDeadlockAndHysteresis(unittest.TestCase):
+    def test_hurt_during_slow_terrain_reads_yields_to_safety_before_moving(self) -> None:
+        from unittest.mock import patch
+
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-5, 63, -5, 12, 63, 5, "stone")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HurtDuringSurvey", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HurtDuringSurvey", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                nav = MultiHopNavigator(gw, PendingTransactionJournal(db))
+                status = client.get_status()["result"]
+                batches = []
+                prefetch = gw.prefetch_blocks
+
+                def hurt_while_reading(dim, cells, **kwargs):
+                    batches.append(len(cells))
+                    sim.health = 8.0
+                    return prefetch(dim, cells, **kwargs)
+
+                with patch.object(gw, "prefetch_blocks", side_effect=hurt_while_reading), \
+                     patch.object(nav, "ROUTE_HEALTH_RECHECK_SECONDS", 0.0, create=True):
+                    out = nav.step_toward((7.5, 64, 0.5), status, prefer_3d=True, inventory_counts={"stone_pickaxe": 1})
+                self.assertEqual(out.reason, "hurt_during_route_probe")
+                self.assertEqual(out.action_taken, "none")
+                self.assertTrue(batches and max(batches) <= 24)
+                self.assertFalse(sim.write_calls)
+                self.assertFalse(gw.unreachable.is_blocked("overworld", (7, 64, 0), "navigate"))
+            finally:
+                client.close()
+                db.close()
+
     def test_lower_drop_behind_mine_floor_uses_adjacent_dry_landing(self) -> None:
         start, goal = (0, 13, 0), (2, 10, 0)
         for leak in (False, True):
