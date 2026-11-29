@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from unittest import mock
 
 from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
@@ -157,6 +158,46 @@ class TestCorpseRecoveryAndCombat(unittest.TestCase):
                 rt.tick_once()
                 self.assertEqual(rt.bb.active_branch, "ActiveGoalMount")
                 self.assertIs(rt.goal_mount.goal, goal)
+            finally:
+                client.close()
+                db.close()
+
+    def test_empty_respawn_deaths_defer_the_distant_drop_and_preserve_each_landmark(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 67, -0.5))
+        sim.give("iron_pickaxe", 1)
+        sim.give("bucket", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DropSites", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DropSites", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.tick_once()
+                sim.inventory_counts.clear()
+                for pos in ([68.5, 50.1, -48.7], [0.5, 67, -0.5], [1.5, 67, -0.5]):
+                    sim.push_event("death", pos=pos)
+                rt.tick_once()
+                drop = rt.bb.get("active_corpse_drop")
+                self.assertEqual(drop["pos"], [68.5, 50.1, -48.7])
+                self.assertCountEqual(drop["key_items"], ["bucket", "iron_pickaxe"])
+                self.assertGreater(drop["deferred_distance"], 24)
+                marks = db.list_landmarks("overworld", kind="death_drop")
+                self.assertCountEqual([tuple(row["pos"]) for row in marks],
+                                      [(68, 50, -49), (0, 67, -1), (1, 67, -1)])
+                observe = client.observe_tick_bundle
+                def loading_bundle(**kwargs):
+                    bundle = observe(**kwargs)
+                    bundle["status"]["ready"] = False
+                    return bundle
+                with patch.object(client, "observe_tick_bundle", side_effect=loading_bundle):
+                    for _ in range(8):
+                        rt.tick_once()
+                        self.assertEqual(rt.bb.last_action_outcome, "waiting_for_world")
+                        self.assertEqual(rt.bb.writes_this_tick, 0)
+                sim.push_event("death", pos=drop["pos"])
+                rt.tick_once()
+                self.assertIsNone(rt.bb.get("active_corpse_drop"))
             finally:
                 client.close()
                 db.close()
