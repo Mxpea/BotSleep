@@ -692,7 +692,12 @@ class MineResourceTask(Task):
     def _fill_level_gap(self, bb: Blackboard, origin: Coord3, dx: int, dz: int, *, require_rock_face: bool) -> Optional[str]:
         ore = self._survey_ore
         x, y, z = origin
-        if ore is None or dx * (ore[0] - x) + dz * (ore[2] - z) <= 0:
+        if ore is None:
+            # The first pass has already tried every dry direction. On an iron
+            # descent, a tread under solid rock can lead back to a staircase.
+            if require_rock_face or self.item != "raw_iron" or not self.target_y < y < 58:
+                return None
+        elif dx * (ore[0] - x) + dz * (ore[2] - z) <= 0:
             return None
         material = pick_best_item(bb.inventory_counts, ("cobblestone", "cobbled_deepslate", "dirt", "stone", "andesite", "diorite", "granite"))
         floor = (x + dx, y - 1, z + dz)
@@ -714,7 +719,7 @@ class MineResourceTask(Task):
         # miner stays on the old floor until placement has been confirmed.
         rock_face = entries[feet].name in STABLE_ROCK_BLOCKS and entries[head].name in STABLE_ROCK_BLOCKS
         no_landing = entries[beneath].name in NON_SOLID_BLOCKS and entries[landing].name in NON_SOLID_BLOCKS
-        if not rock_face and (require_rock_face or no_landing):
+        if not rock_face and (ore is None or require_rock_face or no_landing):
             return None
         out = self._place.place_at(bb, material, floor)
         if out.status == "UNKNOWN":
@@ -960,7 +965,7 @@ class MineResourceTask(Task):
                     )
 
         diamond_descent = self.item == "diamond" and self.target_y < fy <= 16
-        iron_descent = self.item == "raw_iron" and self.target_y < fy <= 48
+        iron_descent = self.item == "raw_iron" and self.target_y < fy < 58
         if diamond_descent or iron_descent:
             self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
 

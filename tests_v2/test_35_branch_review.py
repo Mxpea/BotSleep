@@ -494,6 +494,40 @@ class TestBranchReview(unittest.TestCase):
             self.assertLess(support, writes.index(("dig", (x, 8, 0))))
             self.assertEqual(self.sim.block_name(x, 7, 0), "cobblestone")
 
+    def test_iron_descent_surveys_and_crosses_a_ledge_above_y48(self):
+        self.sim.pos = [0.5, 50.0, 0.5]
+        self.sim.set_block(0, 49, 0, "cobblestone")
+        self.sim.fill(1, 50, -1, 7, 52, 1, "diorite")
+        self.sim.fill(3, 48, -1, 7, 49, 1, "stone")
+        self.sim.set_block(7, 50, 0, "iron_ore")
+        self.sim.give("stone_pickaxe", 2)
+        self.sim.give("cobblestone", 16)
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 1)
+        for _ in range(65):
+            self.observe()
+            result = task.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if result != "RUNNING":
+                break
+        self.assertEqual(result, "COMPLETED", self.bb.last_failure_reason)
+        self.assertEqual(self.sim.inventory_counts.get("raw_iron"), 1)
+
+    def test_unsurveyed_iron_descent_uses_only_a_solid_rock_face_on_its_last_pass(self):
+        self.sim.pos = [0.5, 50.0, 0.5]
+        self.sim.set_block(0, 49, 0, "diorite")
+        self.sim.give("cobblestone", 16)
+        self.observe()
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 1)
+        origin = (0, 50, 0)
+        self.assertIsNone(task._fill_level_gap(self.bb, origin, 1, 0, require_rock_face=False))
+        self.sim.fill(1, 50, 0, 1, 51, 0, "diorite")
+        self.gw.invalidate_unknown_radius("overworld", (1, 50, 0), radius=2)
+        self.assertIsNone(task._fill_level_gap(self.bb, origin, 1, 0, require_rock_face=True))
+        self.assertFalse(self.sim.write_calls)
+        self.assertEqual(task._fill_level_gap(self.bb, origin, 1, 0, require_rock_face=False), "RUNNING")
+        self.assertEqual(self.sim.block_name(1, 49, 0), "cobblestone")
+        self.assertEqual(self.bb.writes_this_tick, 1)
+
     def test_miner_does_not_extend_into_open_void_or_past_lava(self):
         self.sim.pos = [0.5, 8.0, 0.5]
         self.sim.set_block(0, 7, 0, "stone")
