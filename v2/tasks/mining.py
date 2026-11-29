@@ -321,7 +321,8 @@ class MineResourceTask(Task):
             self._trail_dirty_steps += 1
         self._last_pos_cell = cur
 
-    def _is_safe_to_dig(self, bb: Blackboard, cell: Coord3, *, allow_shallow_floor_water: bool = False) -> bool:
+    def _is_safe_to_dig(self, bb: Blackboard, cell: Coord3, *, allow_shallow_floor_water: bool = False,
+                        require_dry_faces: bool = False) -> bool:
         self._ensure_trail_loaded(bb)
         if cell in self._protected_treads:
             return False
@@ -330,6 +331,12 @@ class MineResourceTask(Task):
         check = [(cx, cy, cz), (cx, cy + 1, cz), (cx, cy - 1, cz)] + lateral
         extra = [(nx, cy + 1, nz) for nx, _, nz in lateral] + [(nx, cy - 1, nz) for nx, _, nz in lateral]
         fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, check + (extra if allow_shallow_floor_water else []), max_age=3.0)
+        if require_dry_faces:
+            if any((face := fetched.get(c)) is None or str(face.properties.get("waterlogged")).lower() == "true"
+                   for c in check):
+                return False
+            if fetched[(cx, cy + 1, cz)].name in GRAVITY_BLOCKS:
+                return False
         target_ent = fetched.get((cx, cy, cz))
         if target_ent is not None and (
             target_ent.name in self.PROTECTED_STATIONS
@@ -1181,6 +1188,77 @@ class MineResourceTask(Task):
         if self._try_alternate_vein(bb, (fx, fy, fz), gather.block_types, exhausted=True):
             return "RUNNING"
         bb.last_failure_reason = "mine:all_directions_blocked"
+        return "NEEDS_AI"
+
+
+class ApproachPortalWorksiteTask(MineResourceTask):
+    """Excavate a dry access gallery to a build site embedded in underground rock."""
+
+    def __init__(self, ctx: PrimitiveContext, catalogue: TaskCatalogue, stand: Coord3, front: Coord3) -> None:
+        super().__init__(ctx, catalogue, "obsidian", 1, target_y=stand[1])
+        self.name = "approach_portal_worksite"
+        self.stand = stand
+        sx, _, sz = stand
+        tx, ty, tz = front
+        nx, nz = (sx - tx) // 2, (sz - tz) // 2
+        dx, dz = (1, 0) if nz else (0, 1)
+        # Clear from the working lip toward the frame. The stone floor stays
+        # intact under the access gallery, one block higher than the water.
+        self._inside_worksite = False
+        self._water_slots = [(tx + nx + w * dx, ty, tz + nz + w * dz) for w in (0, 1)]
+        work_bay = [
+            (tx + n * nx + w * dx, ty + h, tz + n * nz + w * dz)
+            for n in (2, 1) for w in (0, 1, -1, 2) for h in (1, 2, 3, 4)
+        ]
+        # Keep a walkable return lane behind the work stair even after its
+        # upper tiers occupy the original access tunnel.
+        return_lane = [(tx + 3 * nx + w * dx, ty + h, tz + 3 * nz + w * dz)
+                       for w in (0, 1, -1, 2) for h in (1, 2, 3)]
+        # Keep the inner stone beside the upper pillars as the casting mold.
+        front_face = [(tx + w * dx, ty + h, tz + w * dz)
+                      for w in (0, 1, -1, 2) for h in (1, 2, 3, 4)
+                      if w in (-1, 2) or h in (1, 4)]
+        self._bay_cells = deque(work_bay + return_lane + front_face + self._water_slots)
+
+    def is_finished(self, bb: Blackboard) -> bool:
+        return not self._bay_cells
+
+    def on_tick(self, bb: Blackboard) -> str:
+        if not _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe"):
+            return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_pickaxe", 1))
+        fx, fy, fz = block_coord(bb.pos)
+        self._ensure_trail_loaded(bb)
+        if not self._inside_worksite:
+            self._record_step_and_protect(fx, fy, fz)
+            self._sync_trail_to_bb_and_db(bb)
+            self._inside_worksite = (fx, fy, fz) == self.stand
+        self._survey_ore = self.stand
+        if self._inside_worksite:
+            while self._bay_cells:
+                c = self._bay_cells[0]
+                if c in self._water_slots and (fx, fy, fz) != self.stand:
+                    sx, sy, sz = self.stand
+                    out = self._nav.step_to(bb, (sx + .5, float(sy), sz + .5), tolerance=.35,
+                                            avoid_block_breaking=lambda _: True)
+                    return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
+                block = self.ctx.gateway.get_block(bb.dimension, c, max_age=2.0, allow_fetch=True)
+                if block is not None and block.name in AIR_BLOCKS:
+                    self._bay_cells.popleft()
+                    continue
+                if block is None or block.name not in STABLE_ROCK_BLOCKS or not self._is_safe_to_dig(bb, c, require_dry_faces=True):
+                    bb.last_failure_reason = "nether:unsafe_worksite_bank"
+                    return "NEEDS_AI"
+                outcome = self._dig.dig_block(bb, c, collect=False)
+                return "RUNNING" if outcome.status in {"OK", "PROGRESSED"} else outcome.status
+            return "COMPLETED"
+        dy = self.stand[1] - fy
+        levels = (1, 0) if dy > 0 else ((-1, 0) if dy < 0 else (0,))
+        for step_y in levels:
+            step = self._advance_tunnel_step(bb, fx, fy, fz, set(), False, descending=step_y < 0,
+                                            ascending=step_y > 0, avoid_caves=False)
+            if step is not None:
+                return step
+        bb.last_failure_reason = "nether:worksite_unreachable"
         return "NEEDS_AI"
 
 

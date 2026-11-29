@@ -34,7 +34,7 @@ from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
 from v2.tasks.corpse import RecoverDeathDropTask
 from v2.tasks.food import nearby_food_animals
-from v2.tasks.mining import ApproachLavaSourceTask, MineResourceTask
+from v2.tasks.mining import ApproachLavaSourceTask, ApproachPortalWorksiteTask, MineResourceTask
 from v2.tasks.mob_gather import GatherMobDropTask
 from v2.tasks.nether_portal import EnterNetherTask
 from v2.tasks.surface import ReturnToSurfaceTask
@@ -229,6 +229,136 @@ class TestBranchReview(unittest.TestCase):
         self.gw.write_through_dig("overworld", (0, 75, -1))
         self.assertEqual(len(safety._collect_actionable_threats(self.bb, 12, recently_hurt=False)), 2)
         self.assertEqual(self.bb.writes_this_tick, 0)
+
+    def test_underground_portal_opens_a_gallery_to_the_first_frame_block(self):
+        self.sim.pos = [0.5, -54, 0.5]
+        self.sim.fill(-10, -60, -9, 6, -48, 5, "deepslate")
+        self.sim.fill(0, -54, 0, 0, -53, 0, "air")
+        self.sim.set_block(3, -55, 1, "lava")
+        for item in ("diamond_pickaxe", "flint_and_steel", "water_bucket", "bucket"):
+            self.sim.give(item, 1)
+        self.sim.give("cobblestone", 64)
+        task = EnterNetherTask(self.ctx, self.cat)
+        task._portal_anchor = (-6, -55, -6)
+        first = task._frame_cells(task._portal_anchor)[0]
+        for _ in range(130):
+            self.observe()
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.block_name(*first) == "air":
+                break
+        self.assertEqual(self.sim.block_name(*first), "air")
+        self.assertEqual(self.sim.block_name(-6, -56, -5), "air")
+        self.assertEqual(self.sim.block_name(-6, -57, -5), "deepslate")
+        self.assertEqual(self.sim.block_name(-6, -56, -4), "deepslate")
+
+    def test_underground_worksite_does_not_open_a_water_backed_wall(self):
+        self.sim.pos = [0.5, -55, 2.5]
+        self.sim.fill(-4, -59, -4, 5, -49, 5, "deepslate")
+        self.sim.fill(0, -55, 2, 0, -54, 2, "air")
+        self.sim.set_block(0, -53, 1, "water")
+        self.sim.give("stone_pickaxe", 1)
+        task = ApproachPortalWorksiteTask(self.ctx, self.cat, (0, -55, 2), (0, -56, 0))
+        self.observe()
+        self.assertEqual(task.tick(self.bb), "NEEDS_AI")
+        self.assertEqual(self.bb.last_failure_reason, "nether:unsafe_worksite_bank")
+        self.assertEqual(self.bb.writes_this_tick, 0)
+        self.assertEqual(self.sim.block_name(0, -53, 2), "deepslate")
+
+    def test_gallery_return_uses_dry_steps_on_the_build_side_of_the_frame(self):
+        self.sim.pos = [0.5, -55, 7.5]
+        self.sim.fill(-3, -56, -2, 3, -56, 8, "deepslate")
+        self.sim.fill(-1, -55, 2, 1, -55, 2, "water")
+        self.observe()
+        task = EnterNetherTask(self.ctx, self.cat)
+        anchor = (0, -55, 0)
+        task._excavated_worksite = anchor
+        with patch.object(task._nav, "step_to", return_value=ActionOutcome("PROGRESSED", "navigate")) as walk:
+            self.assertEqual(task._approach_work_stair(self.bb, anchor, (0, -54, 0)), "RUNNING")
+            self.assertEqual(walk.call_args.args[1], (2.5, -55.0, 2.5))
+            self.sim.pos = [.5, -55.0, 2.5]
+            self.observe()
+            self.assertIsNone(task._approach_work_stair(self.bb, anchor, (0, -54, 0), returning=True))
+            self.assertEqual(walk.call_count, 1)
+
+    def test_excavated_gallery_keeps_water_in_its_bucket_while_fetching_lava(self):
+        self.sim.pos = [.5, 64, 2.5]
+        self.sim.fill(-8, 63, -8, 8, 63, 8, "stone")
+        self.sim.set_block(3, 64, 2, "lava", {"level": 0})
+        for item in ("water_bucket", "bucket", "diamond_pickaxe", "flint_and_steel"):
+            self.sim.give(item, 1)
+        task = EnterNetherTask(self.ctx, self.cat)
+        task._portal_anchor = task._excavated_worksite = (0, 65, 0)
+        self.observe()
+        self.bb.status["in_water"] = True
+        task._quench_reclaimed_at = time.monotonic()
+        with patch.object(task._fluid, "pickup_liquid", return_value=ActionOutcome("PROGRESSED", "navigate")) as pickup:
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            self.assertEqual(self.bb.get("mining_shore_goal"), (self.bb.dimension, self.bb.active_goal_name))
+            pickup.assert_not_called()
+            task._quench_reclaimed_at -= 13
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            pickup.assert_called_once()
+        for _ in range(8):
+            self.observe()
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.inventory_counts.get("lava_bucket"):
+                break
+        self.assertEqual(self.sim.inventory_counts.get("water_bucket"), 1)
+        self.assertEqual(self.sim.inventory_counts.get("lava_bucket"), 1)
+        for _ in range(8):
+            self.observe()
+            task.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.block_name(0, 64, 0) == "obsidian":
+                break
+        self.assertEqual(self.sim.block_name(0, 64, 0), "obsidian")
+
+    def test_dry_top_beam_is_poured_before_flooding_the_high_step(self):
+        task = EnterNetherTask(self.ctx, self.cat)
+        anchor = (0, 65, 0)
+        task._portal_anchor = task._excavated_worksite = anchor
+        self.sim.pos = [1.5, 67, 2.5]
+        self.sim.fill(-4, 63, -4, 5, 63, 6, "stone")
+        top = task._frame_cells(anchor)[-1]
+        for cell in task._frame_cells(anchor)[:-1]:
+            self.sim.set_block(*cell, "obsidian")
+        for cell in task._work_stair_cells(anchor):
+            self.sim.set_block(*cell, "cobblestone")
+        self.sim.set_block(top[0], top[1] - 1, top[2], "stone")
+        for item in ("lava_bucket", "water_bucket", "diamond_pickaxe", "flint_and_steel"):
+            self.sim.give(item, 1)
+        self.observe()
+        with patch.object(task, "_next_mold_cell", return_value=None), patch.object(
+            task._fluid, "pour_liquid", return_value=ActionOutcome("OK", "interact")
+        ) as pour:
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            pour.assert_called_once_with(self.bb, top, bucket_item="lava_bucket")
+
+    def test_lit_gallery_fills_its_trench_and_clears_the_lip_from_the_work_side(self):
+        task = EnterNetherTask(self.ctx, self.cat)
+        anchor = (0, 65, 0)
+        self.db.save_landmark("overworld", "portal_gallery", "latest", anchor)
+        self.sim.pos = [.5, 65, 2.5]
+        self.sim.fill(-2, 63, -2, 4, 64, 4, "stone")
+        self.sim.set_block(0, 64, 1, "air")
+        self.sim.set_block(0, 67, 1, "cobblestone")
+        for cell in task._frame_cells(anchor):
+            self.sim.set_block(*cell, "obsidian")
+        for cell in task._interior_cells(anchor):
+            self.sim.set_block(*cell, "nether_portal")
+        self.sim.give("cobblestone", 8)
+        self.sim.give("diamond_pickaxe", 1)
+        for _ in range(6):
+            self.observe()
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.block_name(0, 67, 1) == "air":
+                break
+        self.assertEqual(self.sim.block_name(0, 64, 1), "cobblestone")
+        self.assertEqual(self.sim.block_name(0, 67, 1), "air")
+        self.assertTrue(all(self.sim.block_name(*cell) == "obsidian" for cell in task._frame_cells(anchor)))
 
     def test_portal_makes_bucket_with_stone_spares_after_iron_pick_breaks(self):
         self.sim.pos = [0.5, 65, 0.5]
