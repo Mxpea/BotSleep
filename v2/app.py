@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import count
+import math
 from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -251,6 +253,7 @@ def run_v2_session(
     keep_connected: bool = False,
     resume: bool = False,
     new_competition: bool = False,
+    unlimited_competition: bool = False,
     acknowledge_model_idle: bool = False,
     debug_commands: bool = False,
     max_ticks_override: Optional[int] = None,
@@ -265,6 +268,8 @@ def run_v2_session(
 
     mode = agent_cfg["mode"]
     objective = surv_cfg["objective"]
+    if unlimited_competition and (mode != "survival" or objective != "competition"):
+        raise ValueError("Unlimited runs require a survival competition")
     keep_session = bool(keep_connected or api_cfg.get("keep_session_on_exit", False))
     session_file = str(api_cfg.get("session_file") or "").strip()
     if not session_file and keep_session:
@@ -334,6 +339,7 @@ def run_v2_session(
                     "username": client.username,
                     "mode": mode,
                     "objective": objective if mode == "survival" else None,
+                    "unlimited_competition": unlimited_competition,
                     "llm_enabled": brain is not None,
                     "model": config["llm"]["model"] if brain is not None else None,
                 })
@@ -359,6 +365,7 @@ def run_v2_session(
                     db=db,
                     defer_seconds=surv_cfg["competition"]["defer_seconds"],
                     reset=new_competition,
+                    unlimited=unlimited_competition,
                 )
                 comp_mgr.sync_server_advancements(client)
 
@@ -396,7 +403,7 @@ def run_v2_session(
                 else (surv_cfg["competition"]["max_steps"] if objective == "competition" else surv_cfg["max_steps"])
             )
             poll_s = float(sleep_cfg["poll_interval_seconds"] if mode == "sleep" else surv_cfg["poll_interval_seconds"])
-            deadline = time.monotonic() + float(
+            deadline = math.inf if unlimited_competition else time.monotonic() + float(
                 sleep_cfg["timeout_seconds"] if mode == "sleep"
                 else (surv_cfg["competition"]["max_seconds"] if objective == "competition" else surv_cfg["max_runtime_seconds"])
             )
@@ -412,11 +419,13 @@ def run_v2_session(
             reconnect_attempts = 0
             transient_tick_errors = 0
 
-            for tick_idx in range(max_ticks):
+            ticks = count() if unlimited_competition and not once and max_ticks_override is None else range(max_ticks)
+            for tick_idx in ticks:
                 now_loop = time.monotonic()
                 if now_loop >= deadline or rt.bb.stop_requested or (should_stop and should_stop()):
                     break
-                rt.bb.set("competition_remaining_seconds", max(0.0, deadline - now_loop), writer="app")
+                remaining = None if unlimited_competition else max(0.0, deadline - now_loop)
+                rt.bb.set("competition_remaining_seconds", remaining, writer="app")
                 tick_t0 = time.perf_counter()
                 try:
                     tick_status = rt.tick_once()

@@ -8,6 +8,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -64,6 +65,28 @@ class TestSafetyShutdownAndWorkbench(unittest.TestCase):
         self.assertIn("worker_join:8.0", events)
         self.assertIn("brain_close", events)
         self.assertLess(events.index("worker_join:8.0"), events.index("brain_close"))
+
+    def test_unlimited_competition_outlives_both_limits_and_honors_stop(self) -> None:
+        sim = VirtualMcApiServer()
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            cfg = copy.deepcopy(DEFAULTS)
+            cfg["mc_api"]["base_url"] = srv.base_url
+            cfg["agent"].update(name="ContinuousBot", password="pass", mode="survival")
+            cfg["survival"].update(state_dir=td, objective="competition", poll_interval_seconds=0)
+            cfg["survival"]["competition"].update(max_steps=1, max_seconds=.02)
+            cfg["debug"]["monitor"]["enabled"] = False
+            cfg["debug"]["flight_recorder"]["enabled"] = False
+            remaining = []
+
+            def tick(runtime):
+                remaining.append(runtime.bb.get("competition_remaining_seconds"))
+                time.sleep(.03)
+                return Status.RUNNING
+
+            with mock.patch.object(BTRuntime, "tick_once", tick):
+                self.assertEqual(run_v2_session(cfg, unlimited_competition=True,
+                                                should_stop=lambda: len(remaining) == 3), 0)
+            self.assertEqual(remaining, [None, None, None])
 
     def test_resume_mounts_unfinished_server_goal_and_stops_between_ticks(self) -> None:
         goal_id = "minecraft:story/iron_tools"

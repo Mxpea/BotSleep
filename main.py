@@ -22,6 +22,7 @@ def parse_args(argv=None):
     parser.add_argument("--mode", choices=("sleep", "survival"), help="Override agent.mode")
     parser.add_argument("--objective", choices=("starter", "daily", "competition"), help="Select starter, daily survival or competition scoring")
     parser.add_argument("--max-steps", type=int, help="Bound survival observation/action cycles")
+    parser.add_argument("--unlimited", action="store_true", help="Run a survival competition without a time or tick limit")
     parser.add_argument("--once", action="store_true", help="Run one sleep attempt or survival macro-tick and exit")
     parser.add_argument("--keep-connected", action="store_true", help="Keep the Minecraft player logged in on exit and reuse cached session token")
     parser.add_argument("--new-competition", action="store_true", help="Start a fresh competition round")
@@ -48,6 +49,8 @@ def main(argv=None) -> int:
                 raise ConfigError("competition disables in-game debug commands")
         if args.acknowledge_model_idle and (config["agent"]["mode"] != "survival" or not config["llm"]["enabled"]):
             raise ConfigError("--acknowledge-model-idle requires model survival mode")
+        if args.unlimited and (config["agent"]["mode"] != "survival" or config["survival"]["objective"] != "competition"):
+            raise ConfigError("--unlimited requires survival competition mode")
         if args.new_competition and (args.resume or config["survival"]["objective"] != "competition"):
             raise ConfigError("--new-competition requires competition mode and cannot be combined with --resume")
         if args.resume and config["agent"]["mode"] != "survival":
@@ -82,6 +85,7 @@ def main(argv=None) -> int:
             keep_connected=args.keep_connected,
             resume=args.resume,
             new_competition=args.new_competition,
+            unlimited_competition=args.unlimited,
             acknowledge_model_idle=args.acknowledge_model_idle,
             debug_commands=args.debug,
             max_ticks_override=args.max_steps,

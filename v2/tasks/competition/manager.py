@@ -54,11 +54,13 @@ class CompetitionManager:
         defer_seconds: float = 300.0,
         reset: bool = False,
         allow_early_end: bool = False,
+        unlimited: bool = False,
     ) -> None:
         self.catalogue = catalogue
         self.catalog: Dict[str, CompetitionEntry] = scoring_catalog(eligibility_overrides)
         self.db = db
         self.defer_seconds = float(defer_seconds)
+        self.unlimited = unlimited
         self.allow_early_end: bool = bool(allow_early_end)
         self.completed_ids: set[str] = set()
         self.active_task_id: Optional[str] = None
@@ -251,15 +253,13 @@ class CompetitionManager:
         if (
             not self.allow_early_end
             and not force
-            and rem_val is not None
-            and math.isfinite(rem_val)
-            and rem_val > 60.0
+            and (self.unlimited or (rem_val is not None and math.isfinite(rem_val) and rem_val > 60.0))
             and self._has_uncompleted_executable()
         ):
             return {
                 "ok": False,
                 "error": "competition_time_remaining",
-                "remaining_seconds": round(rem_val, 1),
+                "remaining_seconds": None if self.unlimited else round(rem_val, 1),
             }
         self.ended = True
         self.end_reason = reason

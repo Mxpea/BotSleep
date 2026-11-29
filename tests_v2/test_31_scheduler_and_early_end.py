@@ -88,6 +88,11 @@ class TestSchedulerAndEarlyEnd(unittest.TestCase):
                 self.assertEqual(refused["remaining_seconds"], 300.0)
                 self.assertFalse(mgr.ended)
 
+                unlimited = CompetitionManager(cat, unlimited=True)
+                self.assertEqual(unlimited.end_competition("give_up")["error"], "competition_time_remaining")
+                self.assertFalse(unlimited.ended)
+                self.assertTrue(unlimited.end_competition("operator_stop", force=True)["ok"])
+
                 # Allows when <= 60s remain or force=True or allow_early_end=True
                 forced = mgr.end_competition("manual_stop", remaining_seconds=300.0, force=True)
                 self.assertTrue(forced["ok"])
