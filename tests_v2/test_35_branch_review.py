@@ -218,6 +218,37 @@ class TestBranchReview(unittest.TestCase):
         self.assertIn("bucket", crafts)
         self.assertNotIn("iron_pickaxe", crafts)
 
+    def test_portal_mines_and_smelts_iron_for_both_missing_tools_in_one_batch(self):
+        self.sim.pos = [0.5, 40, 0.5]
+        self.sim.fill(-6, 36, -6, 6, 39, 6, "stone")
+        self.sim.fill(2, 40, 0, 2, 41, 1, "iron_ore")
+        self.sim.set_block(-2, 40, 0, "furnace")
+        self.sim.set_block(0, 40, 2, "crafting_table")
+        self.sim.set_block(1, 39, -1, "water")
+        self.sim.smelt_ticks_required = 1
+        for item, count in {"stone_pickaxe": 2, "birch_log": 8, "stick": 4, "coal": 1, "flint": 1}.items():
+            self.sim.give(item, count)
+        task = EnterNetherTask(self.ctx, self.cat)
+        raw_peak = 0
+        for _ in range(95):
+            self.observe()
+            raw_peak = max(raw_peak, self.bb.inventory_counts.get("raw_iron", 0))
+            result = task.tick(self.bb)
+            self.assertEqual(result, "RUNNING", self.bb.last_failure_reason)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            child = task._active_child
+            if child and isinstance(child._active_child, SmeltItemTask):
+                child._active_child.poll_interval_seconds = 0
+                child._active_child._next_inspect_at = 0
+            if self.sim.inventory_counts.get("bucket") and self.sim.inventory_counts.get("flint_and_steel"):
+                break
+        self.assertEqual(raw_peak, 4)
+        self.assertEqual(self.sim.inventory_counts.get("bucket"), 1)
+        self.assertEqual(self.sim.inventory_counts.get("flint_and_steel"), 1)
+        loads = [op["count"] for ep, req in self.sim.write_calls if ep == "window/act"
+                 for op in req["ops"] if op.get("item") == "raw_iron" and op.get("op") == "put"]
+        self.assertEqual(loads, [4])
+
     def test_ascending_miner_keeps_the_roof_under_gravel_or_lava(self):
         self.sim.pos = [0.5, -26, 0.5]
         self.sim.fill(-3, -29, -3, 3, -19, 3, "deepslate")

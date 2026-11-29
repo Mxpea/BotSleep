@@ -1019,10 +1019,15 @@ class EnterNetherTask(Task):
                 planks_needed = (0 if inv.get("crafting_table") or making_pick else 4) + (0 if inv.get("stick", 0) >= 2 else 2)
                 if convertible_planks(inv) >= planks_needed:
                     return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "diamond_pickaxe", 1))
+        has_any_bucket = any(inv.get(item, 0) for item in ("bucket", "water_bucket", "lava_bucket"))
         if inv.get("flint_and_steel", 0) < 1:
+            # Mine and smelt the three bucket ingots and one ignition ingot in the same trip.
+            if not self._portal_complete_unlit and not has_any_bucket and _has_pickaxe_tier(inv, "stone_pickaxe"):
+                finishing_iron = isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "iron_ingot"
+                if inv.get("iron_ingot", 0) < 4 or finishing_iron:
+                    return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "iron_ingot", 4))
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "flint_and_steel", 1))
         if not self._portal_complete_unlit:
-            has_any_bucket = any(inv.get(item, 0) for item in ("bucket", "water_bucket", "lava_bucket"))
             # Stone mines the iron for the bucket and clears the casting mold.
             if not _has_pickaxe_tier(inv, "stone_pickaxe"):
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_pickaxe", 1))
