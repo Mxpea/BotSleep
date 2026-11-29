@@ -894,9 +894,10 @@ class MineResourceTask(Task):
         if isinstance(self._active_child, AcquireItemTask):
             child = self._active_child
             if child.item in PICKAXE_TIERS and child.count > 1:
-                # A worn pick may break before its replacement is ready.
+                # The target includes one spare on top of the original stock.
+                # Rebase only when an original pick actually disappears.
                 have = bb.inventory_counts.get(child.item, 0)
-                if have < child.count:
+                if have < child.count - 1:
                     healthy = _pickaxe_effective_durability(bb, child.item) >= 25
                     child.count = max(1, have if healthy else have + 1)
             if self._active_child.is_finished(bb):

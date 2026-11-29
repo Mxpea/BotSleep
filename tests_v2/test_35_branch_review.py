@@ -942,6 +942,29 @@ class TestBranchReview(unittest.TestCase):
                 self.assertEqual(fluid.approach_dry_bank(self.bb, source).reason, "no_dry_bank_path")
                 self.assertEqual(self.bb.writes_this_tick, 0)
 
+    def test_surface_miner_keeps_building_spare_while_the_original_pick_is_usable(self):
+        self.sim.pos = [.5, 72, .5]
+        self.sim.fill(-4, 71, -4, 4, 71, 4, "stone")
+        for item, qty in {"iron_pickaxe": 1, "birch_log": 8, "iron_ingot": 2, "raw_iron": 2,
+                          "stick": 3, "coal": 3, "cobblestone": 64, "crafting_table": 1}.items():
+            self.sim.give(item, qty)
+        self.sim.smelt_ticks_required = 1
+        task = MineResourceTask(self.ctx, self.cat, "diamond", 3)
+        for _ in range(40):
+            self.observe()
+            self.bb.inventory = {"items": [{"name": "iron_pickaxe", "count": 1, "durability": [174, 250]}]}
+            task.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.inventory_counts.get("iron_pickaxe") == 2:
+                break
+            child = task._active_child
+            while child:
+                if isinstance(child, SmeltItemTask):
+                    child.poll_interval_seconds = 0
+                    child._next_inspect_at = 0
+                child = child._active_child
+        self.assertEqual(self.sim.inventory_counts.get("iron_pickaxe"), 2)
+
     def test_broken_original_pick_rebases_existing_replacement_and_finishes_cleanup(self):
         task = MineResourceTask(self.ctx, self.cat, "diamond", 1)
         self.bb.inventory_counts = {"iron_pickaxe": 1, "iron_ingot": 3, "stick": 2, "crafting_table": 1}
