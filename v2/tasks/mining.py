@@ -1092,6 +1092,11 @@ class MineResourceTask(Task):
             if reuse_target is None and shaft is not None and dist3(bb.pos, shaft) <= 64.0:
                 reuse_target = shaft
             if reuse_target is not None:
+                if (entering_mouth and bb.status.get("in_water") and reuse_target[1] - fy >= 4):
+                    # A high waypoint on the far hillside cannot serve as a swim landing.
+                    bb.set("mining_shore_goal", (bb.dimension, bb.active_goal_name), writer=self.name)
+                    bb.last_action_outcome = "mining:seeking_shore_before_shaft"
+                    return "RUNNING"
                 if self._mine_shaft_last_pos is not None and dist3(self._mine_shaft_last_pos, bb.pos) < 0.35:
                     self._mine_shaft_stalls += 1
                 elif self._mine_shaft_last_pos is not None:
