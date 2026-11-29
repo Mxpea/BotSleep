@@ -473,6 +473,48 @@ class TestCombatSafetyAndEating(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_camped_burrow_extends_through_dry_rock_and_keeps_its_original_cap(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 15.0, 0.5))
+        sim.fill(-8, 12, -8, 8, 19, 8, "stone")
+        sim.fill(0, 15, 0, 0, 16, 0, "air")
+        sim.set_block(0, 17, 0, "cobblestone")
+        sim.set_block(0, 17, -1, "water")
+        sim.time_of_day = 15000
+        sim.health = 13.5
+        sim.add_entity(70, "creeper", (0.5, 15.0, 6.5), kind="hostile")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "CampedBurrow", "w1")
+            client = MinecraftAgentClient(srv.base_url, "CampedBurrow", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, PendingTransactionJournal(db), enable_auto_sleep=False)
+                rt.bb.set("in_sealed_burrow", True)
+                rt.bb.set("sealed_burrow_cap", ("overworld", (0, 17, 0)))
+                rt.bb.set("placed_burrow_roof", ("overworld", (0, 17, 0), "cobblestone"))
+                goal = _CountingGoal()
+                rt.mount_goal(goal)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "waiting_in_shelter")
+                rt.hard_safety._burrow_side_after = 0
+                rt.tick_once()
+                self.assertEqual(sim.block_name(0, 16, -1), "stone")
+                self.assertEqual(sim.block_name(0, 15, -1), "stone")
+                sim.set_block(0, 17, -1, "stone")
+                gw.invalidate_unknown_radius("overworld", (0, 17, -1), 1)
+                for _ in range(30):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if goal.ticks:
+                        break
+                self.assertGreater(goal.ticks, 0)
+                self.assertFalse(rt.bb.get("in_sealed_burrow"))
+                self.assertEqual(sim.block_name(0, 17, 0), "cobblestone")
+            finally:
+                client.close()
+                db.close()
+
     def test_night_burrow_relaxed_to_hp_10_and_requires_scaffold(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-10, 60, -10, 10, 63, 10, "stone")

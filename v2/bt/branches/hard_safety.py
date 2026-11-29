@@ -127,6 +127,8 @@ class HardSafetyBranch(Node):
         self._last_write_error_code: str = ""
         self._burrow_origin: Optional[Coord3] = None
         self._burrow_deep: bool = False
+        self._burrow_side_after: Optional[float] = None
+        self._burrow_side_target: Optional[Tuple[str, Coord3]] = None
         self._burrow_settle_stalls: int = 0
         self._burrow_cooldown_until: float = 0.0
         self._knockback_after: float = 0.0
@@ -1037,6 +1039,66 @@ class HardSafetyBranch(Node):
             self._burrow_deep = False
         return status_ret
 
+    def _extend_burrow_away_from_mobs(self, bb: Blackboard, hostiles: List[Dict[str, Any]]) -> Optional[Status]:
+        """Move one cell into enclosed rock when a cave mob camps outside the shelter."""
+        now = time.monotonic()
+        if self._burrow_side_after is None:
+            self._burrow_side_after = now + 45.0
+        if now < self._burrow_side_after:
+            return None
+        x, y, z = block_coord(bb.pos)
+        if (y >= 58 or not bb.status.get("on_ground") or bb.status.get("in_water")
+                or not any(n.endswith("_pickaxe") and count for n, count in bb.inventory_counts.items())):
+            return None
+        mobs = [ent["pos"] for ent in hostiles]
+        clearance = min(dist3(bb.pos, mob) for mob in mobs)
+        directions = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+
+        def separation(direction: Tuple[int, int]) -> float:
+            dx, dz = direction
+            return min(dist3((x + .5 + dx, float(y), z + .5 + dz), mob) for mob in mobs)
+
+        for dx, dz in sorted(directions, key=separation, reverse=True):
+            if separation((dx, dz)) <= clearance:
+                continue
+            nx, nz = x + dx, z + dz
+            foot, head = (nx, y, nz), (nx, y + 1, nz)
+            protected = bb.get("protected_cells") or ()
+            if foot in protected or head in protected:
+                continue
+            walls = [(nx, y - 1, nz), (nx, y + 2, nz)]
+            for wx, wz in ((nx + dx, nz + dz), (nx + dz, nz - dx), (nx - dz, nz + dx)):
+                walls.extend(((wx, y, wz), (wx, y + 1, wz)))
+            # A single pocket close to the mob can trap the miner beside unstable gravel.
+            # Check that the next length of gallery can also be opened before entering it.
+            if separation((dx, dz)) <= self.threat_radius:
+                walls.extend([(cx + dx, cy, cz + dz) for cx, cy, cz in walls])
+            blocks = self.gateway.prefetch_blocks(bb.dimension, [foot, head, *walls], max_age=2.0)
+            if not all(blocks.get(c) and blocks[c].name in STABLE_ROCK_BLOCKS for c in walls):
+                continue
+            if not all(blocks.get(c) and blocks[c].name in STABLE_ROCK_BLOCKS | AIR_BLOCKS for c in (head, foot)):
+                continue
+            for cell in (head, foot):
+                if blocks[cell].name in STABLE_ROCK_BLOCKS:
+                    bb.last_action_outcome = "safety_extend_burrow"
+                    result, _, ok = self._write_action(bb, "dig", {"pos": list(cell), "collect": False},
+                                                       lambda: self.gateway.client.dig(list(cell), collect=False))
+                    if ok:
+                        self.gateway.write_through_dig(bb.dimension, cell)
+                    else:
+                        self._burrow_side_after = now + 12.0
+                    return result
+            bb.last_action_outcome = "safety_move_inside_burrow"
+            target = {"x": nx + .5, "y": float(y), "z": nz + .5, "range": .35, "timeout_ms": 2000, "stop_on": ["hurt", "death"]}
+            result, _, ok = self._write_action(bb, "move_to", target, lambda: self.gateway.client.move_to(**target))
+            if ok:
+                self._burrow_side_target = (bb.dimension, foot)
+            else:
+                self._burrow_side_after = now + 12.0
+            return result
+        self._burrow_side_after = now + 12.0
+        return None
+
     def _reopen_burrow(self, bb: Blackboard) -> Optional[Status]:
         owned = bb.get("placed_burrow_roof")
         if not owned:
@@ -1261,6 +1323,12 @@ class HardSafetyBranch(Node):
         tod = int(st.get("time_of_day", 1000)) % 24000
         is_night = bb.dimension == "overworld" and (12541 <= tod <= 23458)
         if bool(bb.get("in_sealed_burrow", False)):
+            feet = block_coord(bb.pos)
+            in_side_gallery = self._burrow_side_target == (bb.dimension, feet)
+            if in_side_gallery:
+                x, y, z = feet
+                bb.set("sealed_burrow_cap", (bb.dimension, (x, y + 2, z)), writer=self.name)
+                bb.set("placed_burrow_roof", None, writer=self.name)
             cap = bb.get("sealed_burrow_cap")
             exposed = hp_dropped or any(e.get("type") in {"death", "hurt"} for e in bb.recent_events)
             if cap is not None:
@@ -1277,7 +1345,12 @@ class HardSafetyBranch(Node):
                 and isinstance(ent.get("pos"), list) and len(ent["pos"]) == 3
                 and dist3(bb.pos, ent["pos"]) <= self.threat_radius
             ]
-            if exposed or (not is_night and not close_hostiles) or (bb.health >= 14.0 and not recently_hurt and not close_hostiles):
+            if cap and close_hostiles and not exposed and not recently_hurt:
+                extended = self._extend_burrow_away_from_mobs(bb, close_hostiles)
+                if extended is not None:
+                    return extended
+            safe_to_leave = not close_hostiles and (not is_night or (not recently_hurt and (in_side_gallery or bb.health >= 14.0)))
+            if exposed or safe_to_leave:
                 reopened = None if exposed else self._reopen_burrow(bb)
                 bb.set("in_sealed_burrow", False, writer=self.name)
                 bb.set("sealed_burrow_cap", None, writer=self.name)
@@ -1286,6 +1359,10 @@ class HardSafetyBranch(Node):
                 self._burrow_deep = False
                 if reopened is not None:
                     return reopened
+
+        if not bb.get("in_sealed_burrow"):
+            self._burrow_side_after = None
+            self._burrow_side_target = None
 
         if self._burrow_origin is not None and (not is_night and not self._last_retreat_failed) and bb.health >= 14.0:
             self._burrow_origin = None
