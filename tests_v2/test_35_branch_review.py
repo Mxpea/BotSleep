@@ -105,6 +105,28 @@ class TestBranchReview(unittest.TestCase):
         self.assertEqual(self.sim.block_name(*place.call_args_list[2].args[1:]), "furnace")
         self.assertEqual(self.sim.block_name(-2, 46, 0), "torch")
 
+    def test_crafter_reserves_its_table_ingredient_while_crafting_the_mining_pick(self):
+        from tests_v2.sim.virtual_mc_api import SIM_RECIPES
+
+        self.sim.fill(-5, 45, -5, 5, 45, 5, "stone")
+        for item, count in {"crafting_table": 1, "iron_ingot": 8, "stick": 2, "oak_planks": 4, "dropper": 1}.items():
+            self.sim.give(item, count)
+        task = AcquireItemTask(self.ctx, self.cat, "crafter", 1)
+        recipe = self.cat.get_best_recipe("crafter", self.sim.inventory_counts)
+        with patch.dict(SIM_RECIPES, {"crafter": (True, 1, recipe.ingredients)}):
+            for _ in range(24):
+                self.observe()
+                result = task.tick(self.bb)
+                self.assertLessEqual(self.bb.writes_this_tick, 1)
+                if self.sim.inventory_counts.get("iron_pickaxe") and not self.sim.inventory_counts.get("redstone"):
+                    self.sim.give("redstone", 2)
+                if result == "COMPLETED":
+                    break
+        self.assertEqual(result, "COMPLETED")
+        self.assertEqual(self.sim.inventory_counts.get("crafter"), 1)
+        self.assertEqual(self.sim.inventory_counts.get("iron_pickaxe"), 1)
+        self.assertEqual(self.sim.inventory_counts.get("crafting_table"), 1)
+
     def _check_partial_batch_harvest(self, *, burning, timeout):
         pos = (1, 46, 0)
         self.sim.fill(-2, 45, -2, 2, 45, 2, "stone")

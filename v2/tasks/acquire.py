@@ -1474,6 +1474,11 @@ class AcquireItemTask(Task):
         # otherwise walking >16m to mine ore flips table-proximity and causes A<->B ping-pong.
         for ing, per_batch in rec.ingredients.items():
             req = per_batch * batches
+            if (ing == "crafting_table" and rec.needs_table and bb.inventory_counts.get(ing, 0) <= req
+                    and self._craft.find_nearby_table(bb) is None):
+                # Placing the only table for a subrecipe would consume an ingredient
+                # reserved for the parent and force the parent to dismantle it.
+                req += 1
             if bb.inventory_counts.get(ing, 0) < req:
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, ing, req, _depth=self._depth + 1))
 
