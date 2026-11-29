@@ -113,6 +113,7 @@ class HardSafetyBranch(Node):
         self.threat_dwell_seconds = max(0.0, float(threat_dwell_seconds))
         self.low_oxygen_threshold = int(low_oxygen_threshold)
         self._swimmer = SurfaceSwimExecutor(gateway.client, journal)
+        self._last_dry_footing: Optional[Tuple[str, Coord3, float]] = None
         self._douse_cooldown_until: float = 0.0
         self._eat_cooldown_until: float = 0.0
         self._equip_fail_until: float = 0.0
@@ -154,6 +155,7 @@ class HardSafetyBranch(Node):
         self._burrow_origin = None
         self._burrow_deep = False
         self._burrow_settle_stalls = 0
+        self._last_dry_footing = None
         self._shield_raised = False
         self._pending_retreat_check = None
         self._swim_retreat_check = None
@@ -592,27 +594,45 @@ class HardSafetyBranch(Node):
                 or cache.is_blocked(bb.dimension, destination, "move_to")
                 or cache.is_blocked(bb.dimension, destination, "safety_retreat"))
 
-    def _short_level_retreat(
-        self, bb: Blackboard, dangers: Sequence[Tuple[float, float, float]],
+    def _short_ledge_retreat(
+        self, bb: Blackboard, dangers: Sequence[Tuple[float, float, float]], *, allow_descent: bool = False,
     ) -> Optional[Tuple[float, float, float]]:
-        """Follow a narrow ledge when two connected dry steps lead farther from the mobs."""
+        """Find two connected dry steps away from danger, with at most one block of descent."""
         x, y, z = block_coord(bb.pos)
         start_clearance = min(dist3(bb.pos, pos) for pos in dangers)
         lanes = []
         for dx, dz in ((0, -1), (0, 1), (1, 0), (-1, 0)):
-            first, last = (x + dx, y, z + dz), (x + 2 * dx, y, z + 2 * dz)
-            midpoint = (first[0] + .5, float(y), first[2] + .5)
-            dest = (last[0] + .5, float(y), last[2] + .5)
+            midpoint = (x + dx + .5, float(y), z + dz + .5)
+            dest = (x + 2 * dx + .5, float(y), z + 2 * dz + .5)
             clearance = min(dist3(dest, pos) for pos in dangers)
-            if (clearance >= start_clearance + 1 and min(dist3(midpoint, pos) for pos in dangers) > start_clearance
-                    and not self._retreat_blocked(bb, last)):
-                lanes.append((clearance, first, last, dest))
-        cells = [(step[0], y + dy, step[2]) for _, first, last, _ in lanes
-                 for step in (first, last) for dy in (-1, 0, 1)]
-        self.gateway.prefetch_blocks(bb.dimension, cells)
-        for _, first, last, dest in sorted(lanes, reverse=True):
-            if all(self._is_dry_ground_cell(bb.dimension, c, allow_fetch=False) for c in (first, last)):
-                return dest
+            if clearance >= start_clearance + 1 and min(dist3(midpoint, pos) for pos in dangers) > start_clearance:
+                lanes.append((clearance, dx, dz))
+        heights = (-2, -1, 0, 1) if allow_descent else (-1, 0, 1)
+        self.gateway.prefetch_blocks(bb.dimension, [
+            (x + step * dx, y + dy, z + step * dz)
+            for _, dx, dz in lanes for step in (1, 2) for dy in heights
+        ])
+        for _, dx, dz in sorted(lanes, reverse=True):
+            previous_y = y
+            clearance = start_clearance
+            for step in (1, 2):
+                sx, sz = x + step * dx, z + step * dz
+                offsets = (0, -1) if allow_descent and previous_y == y else (previous_y - y,)
+                stand = self._find_dry_stand_cell(bb.dimension, sx, y, sz, allow_fetch=False, dys=offsets)
+                if stand is None or self._retreat_blocked(bb, stand):
+                    break
+                if stand[1] < previous_y:
+                    upper = self.gateway.peek_block(bb.dimension, (sx, previous_y + 1, sz))
+                    if upper is None or upper.name not in AIR_BLOCKS:
+                        break
+                dest = (sx + .5, float(stand[1]), sz + .5)
+                next_clearance = min(dist3(dest, pos) for pos in dangers)
+                if next_clearance <= clearance:
+                    break
+                previous_y, clearance = stand[1], next_clearance
+            else:
+                if clearance >= start_clearance + 1:
+                    return dest
         return None
 
     def _mine_stair_escape(self, bb: Blackboard) -> Optional[Tuple[float, float, float]]:
@@ -770,12 +790,14 @@ class HardSafetyBranch(Node):
 
         # Under immediate attack a single verified escape lane is enough to start moving.
         creeper = threat.get("name") == "creeper"
-        if creeper or urgent_melee or (fy >= 58 and self._is_recently_hurt(bb) and not self._has_melee_weapon(bb.inventory_counts)):
+        unarmed_hit = fy >= 58 and self._is_recently_hurt(bb) and not self._has_melee_weapon(bb.inventory_counts)
+        if creeper or urgent_melee or unarmed_hit:
             direct = _probe_pass(retreat_step, (-2, -1, 0, 1, 2), (0, 1, -1), (0.0,))
             if direct is not None:
                 return direct[0], direct[1], direct[2], True
-            if creeper and fy >= 58 and d <= 8:
-                ledge = self._short_level_retreat(bb, all_threat_pos)
+            nearby_melee = unarmed_hit and not creeper and d <= 4 and threat.get("name") not in RANGED_MOBS
+            if (creeper and fy >= 58 and d <= 8) or nearby_melee:
+                ledge = self._short_ledge_retreat(bb, all_threat_pos, allow_descent=nearby_melee)
                 if ledge is not None:
                     return ledge[0], ledge[1], ledge[2], True
             if creeper or urgent_melee:
@@ -1162,6 +1184,8 @@ class HardSafetyBranch(Node):
             return Status.RUNNING
 
         now_mono = time.monotonic()
+        if st.get("on_ground") and not any(st.get(k) for k in ("in_lava", "on_fire", "in_water", "submerged")):
+            self._last_dry_footing = (bb.dimension, block_coord(bb.pos), now_mono)
         hp_dropped = self._prev_health is not None and bb.health < self._prev_health
         self._hp_history.append((now_mono, bb.health))
         while self._hp_history and (now_mono - self._hp_history[0][0]) > 4.0:
@@ -1241,10 +1265,20 @@ class HardSafetyBranch(Node):
                 return status_ret
             if not self._burning_with_land_threat(bb, recently_hurt):
                 bb.last_action_outcome = "safety_escape_lava"
-                status_ret, _, _ = self._write_action(
-                    bb, "control", {"forward": True, "jump": True, "ms": 400, "stop_on": ["death"]},
-                    lambda: self.gateway.client.control(forward=True, jump=True, ms=400, stop_on=["death"]),
-                )
+                pulse = {"forward": True, "jump": True, "ms": 400, "stop_on": ["death"]}
+                if self._last_dry_footing is not None:
+                    dim, bank, seen = self._last_dry_footing
+                    bx, by, bz = bank
+                    if (dim == bb.dimension and now_mono - seen <= 15
+                            and dist3(bb.pos, (bx + .5, by, bz + .5)) <= 6):
+                        cells = [bank, (bx, by - 1, bz), (bx, by + 1, bz)]
+                        self.gateway.prefetch_blocks(dim, cells, max_age=2.0)
+                        if self._is_dry_ground_cell(dim, bank, allow_fetch=False):
+                            if not st.get("in_lava") and st.get("on_ground") and block_coord(bb.pos) == bank:
+                                bb.last_action_outcome = "safety_wait_on_dry_bank"
+                                return Status.RUNNING
+                            pulse["yaw"] = math.atan2(px - bx - .5, pz - bz - .5)
+                status_ret, _, _ = self._write_action(bb, "control", pulse, lambda: self.gateway.client.control(**pulse))
                 return status_ret
 
         # 2) Low oxygen / drowning -> dig ceiling if trapped, else surface buoyancy pulse
@@ -1616,7 +1650,7 @@ class HardSafetyBranch(Node):
         eid = int(threat.get("id", -1))
         d = dist3(bb.pos, threat["pos"])
         short_climb = ry is not None and ry >= bb.pos[1] + 1 and math.hypot(rx - bb.pos[0], rz - bb.pos[2]) < 3.5
-        short_level = ry == float(origin[1]) and math.hypot(rx - bb.pos[0], rz - bb.pos[2]) < 2.6
+        short_level = ry in (float(origin[1]), float(origin[1] - 1)) and math.hypot(rx - bb.pos[0], rz - bb.pos[2]) < 2.6
         move_range = 0.7 if short_climb or short_level or precise_cover else 1.5
         move_payload: Dict[str, Any] = {"x": rx, "z": rz, "range": move_range, "timeout_ms": 2200, "stop_on": ["death"]}
         if ry is not None:

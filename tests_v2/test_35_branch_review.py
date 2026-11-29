@@ -3,6 +3,7 @@ from collections import deque
 from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 import time
+import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -932,6 +933,43 @@ class TestBranchReview(unittest.TestCase):
         self.sim.give("stone_pickaxe", 1)
         self.sim.give("bucket", 1)
 
+    def test_lava_escape_turns_back_to_verified_ground_and_stays_on_the_bank(self):
+        self.sim.pos = [.5, 76, .5]
+        self.sim.set_block(0, 75, 0, "stone")
+        self.sim.set_block(1, 75, 0, "lava")
+        self.observe()
+        self.bb.status["on_ground"] = True
+        branch = BTRuntime(self.gw, self.ctx.journal).hard_safety
+        branch.update(self.bb)
+        self.sim.pos = [1.4, 75.2, .5]
+        self.observe()
+        self.bb.status.update(in_lava=True, on_ground=False)
+        with patch.object(self.client, "control", wraps=self.client.control) as pulse:
+            branch.update(self.bb)
+            self.assertAlmostEqual(pulse.call_args.kwargs["yaw"], math.pi / 2)
+        self.sim.pos = [.5, 76, .5]
+        self.observe()
+        self.bb.status.update(in_lava=False, on_ground=True, on_fire=True)
+        self.assertEqual(branch.update(self.bb), Status.RUNNING)
+        self.assertEqual(self.bb.last_action_outcome, "safety_wait_on_dry_bank")
+        self.assertEqual(self.bb.writes_this_tick, 0)
+
+    def test_unarmed_surface_miner_takes_a_short_verified_drop_under_melee_pressure(self):
+        self.sim.pos = [0.5, 73, 0.5]
+        self.sim.fill(-8, 68, -8, 8, 76, 8, "air")
+        self.sim.set_block(0, 72, 0, "grass_block")
+        self.sim.fill(-2, 71, 0, -1, 71, 0, "grass_block")
+        self.observe()
+        self.bb.recent_events = [{"type": "hurt", "source": "mob_attack"}]
+        branch = BTRuntime(self.gw, self.ctx.journal).hard_safety
+        mob = {"name": "zombie", "pos": [2.8, 73, 0.6]}
+        with patch.object(self.gw, "prefetch_blocks", wraps=self.gw.prefetch_blocks) as reads:
+            self.assertEqual(branch._select_terrain_retreat_target(self.bb, mob, 2.3), (-1.5, 72.0, .5, True))
+            self.assertEqual(reads.call_count, 2)
+        self.sim.set_block(-1, 74, 0, "stone")
+        self.gw.invalidate_unknown_radius("overworld", (-1, 74, 0), 1)
+        self.assertIsNone(branch._short_ledge_retreat(self.bb, [mob["pos"]], allow_descent=True))
+
     def test_close_creeper_uses_two_connected_dry_cells_on_a_mountain_ledge(self):
         self.sim.pos = [0.5, 78, 0.5]
         self.sim.fill(-10, 74, -10, 10, 82, 10, "air")
@@ -946,7 +984,7 @@ class TestBranchReview(unittest.TestCase):
         self.sim.set_block(0, 78, -1, "seagrass")
         self.gw.invalidate_unknown_radius("overworld", (0, 78, -1), radius=1)
         self.observe()
-        self.assertIsNone(rt.hard_safety._short_level_retreat(self.bb, [(5.2, 78, 3.5)]))
+        self.assertIsNone(rt.hard_safety._short_ledge_retreat(self.bb, [(5.2, 78, 3.5)]))
 
     def test_lava_staircase_uses_another_source_at_the_reached_bank(self):
         self.sim.pos = [0.5, -54, 0.5]
