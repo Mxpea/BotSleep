@@ -606,7 +606,11 @@ class MineResourceTask(Task):
             if self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
                 continue
             level = -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY
-            lower_iron = self.item == "raw_iron" and max(-53, y - 10) <= ore[1] < y - 1
+            # Follow a distant vein in the stone layers if a one-down,
+            # one-forward staircase can cover the drop without overshooting it.
+            horizontal_steps = abs(origin[0] - ore[0]) + abs(origin[2] - ore[2])
+            on_descent = ore[1] >= 0 and horizontal_steps >= y - ore[1] - 1
+            lower_iron = self.item == "raw_iron" and -53 <= ore[1] < y - 1 and (y - ore[1] <= 10 or on_descent)
             lower_diamond = self.item == "diamond" and max(self.target_y - 1, y - 12) <= ore[1] < y - 1
             upper_iron = self.item == "raw_iron" and y < 0 and 0 < ore[1] - y <= 10
             upper_gravel = (self.item == "gravel" and y < 0 and self.CLOSE_ORE_MAX_DY < ore[1] - y

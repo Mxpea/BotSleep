@@ -873,6 +873,28 @@ class TestBranchReview(unittest.TestCase):
             self.assertLess(support, writes.index(("dig", (x, 8, 0))))
             self.assertEqual(self.sim.block_name(x, 7, 0), "cobblestone")
 
+    def test_iron_descent_turns_toward_a_distant_vein_on_the_planned_staircase(self):
+        self.sim.pos = [0.5, 48.0, 0.5]
+        self.sim.fill(-6, 33, -19, 2, 50, 2, "stone")
+        self.sim.set_block(0, 48, 0, "air")
+        self.sim.set_block(0, 49, 0, "air")
+        self.sim.set_block(0, 34, 0, "iron_ore")
+        self.sim.set_block(1, 34, 0, "air")
+        self.sim.set_block(-3, 35, -17, "iron_ore")
+        self.sim.set_block(-4, 35, -17, "air")
+        self.observe()
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 1)
+        task._orient_tunnel_to_ore(self.bb, (0, 48, 0), ("iron_ore",))
+        self.assertEqual(task._survey_ore, (-3, 35, -17))
+        self.assertEqual(task._dirs[task._dir_idx], (0, -1))
+        self.sim.set_block(-3, 35, -17, "water")
+        self.assertIsNone(task._survey_nearby_ore(self.bb, (0, 48, 0), ("iron_ore",)))
+
+        self.sim.pos = [0.5, 16.0, 0.5]
+        self.sim.set_block(-14, 2, -4, "iron_ore")
+        self.observe()
+        self.assertEqual(task._survey_nearby_ore(self.bb, (0, 16, 0), ("iron_ore",)), (-14, 2, -4))
+
     def test_iron_descent_surveys_and_crosses_a_ledge_above_y48(self):
         self.sim.pos = [0.5, 50.0, 0.5]
         self.sim.set_block(0, 49, 0, "cobblestone")
