@@ -85,11 +85,12 @@ class LoopWatchdogNode(Node):
         # Bounding-Sphere progress invariant (ignores idle, sleeping, frozen, furnace wait, or active safety preemption;
         # stays active when in_water/submerged even between goals so bobbing still escalates PhysicalUnstuckBranch)
         in_water = bool(bb.status.get("in_water") or bb.status.get("submerged"))
+        waiting_in_shelter = bb.last_action_outcome == "waiting_in_shelter" and not bb.get("shelter_wait_credit_exhausted")
         skip_sphere = (
             bb.paused
             or bool(bb.get("pending_frozen"))
             or bool(bb.status.get("is_sleeping", False))
-            or bb.last_action_outcome in {"smelt_waiting_furnace", "nether_portal_waiting", "waiting_in_shelter"}
+            or waiting_in_shelter or bb.last_action_outcome in {"smelt_waiting_furnace", "nether_portal_waiting"}
             or bb.active_branch in {"HardSafetyBranch", "PendingUnknownGuard"}
             or (not bb.active_goal_name and unstuck_level == 0 and not in_water)
         )
@@ -160,7 +161,7 @@ class LoopWatchdogNode(Node):
                 return Status.SUCCESS
 
         # Count exact occurrences of current signature in recent window
-        if bb.active_goal_name and bb.last_action_outcome not in {"smelt_waiting_furnace", "nether_portal_waiting", "waiting_in_shelter"}:
+        if bb.active_goal_name and not waiting_in_shelter and bb.last_action_outcome not in {"smelt_waiting_furnace", "nether_portal_waiting"}:
             repeats = sum(1 for s in self._signatures if s == sig)
             if repeats >= self.max_repeats:
                 self.stalled = True

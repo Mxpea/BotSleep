@@ -230,6 +230,16 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 placed = first._container.load_furnace(bb, furnace, input_item="raw_iron", input_count=1)
                 self.assertEqual(placed.status, "OK")
                 self.assertIsNone(bb.get("last_empty_furnace"))
+                sim.pos = [12.5, 13.0, 0.5]
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                bb.inventory_counts = dict(sim.inventory_counts)
+                resumed = SmeltItemTask(ctx, cat, "iron_ingot", 2)
+                with patch.object(resumed, "run_child") as mine:
+                    self.assertEqual(resumed.tick(bb), "RUNNING")
+                    mine.assert_not_called()
+                    self.assertEqual(sim.write_calls[-1][0], "move_to")
+                    self.assertLess(sim.pos[0], 12.5)
             finally:
                 client.close()
                 db.close()

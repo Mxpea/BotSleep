@@ -50,16 +50,22 @@ class GatherMobDropTask(Task):
         super().stop(bb)
 
     def is_finished(self, bb: Blackboard) -> bool:
-        return bb.inventory_counts.get(self.item, 0) >= self.count
+        child = self._active_child
+        return bb.inventory_counts.get(self.item, 0) >= self.count and not (
+            isinstance(child, AcquireItemTask) and child.item.endswith("_sword") and not child.is_finished(bb)
+        )
 
     def _find_target_mob(self, bb: Blackboard) -> Optional[dict]:
+        now = time.time()
+        failed = bb.get("failed_combat_entities") or {}
         cands = [
             e for e in bb.entities
             if isinstance(e, dict)
             and str(e.get("name") or "") in self.mob_names
             and isinstance(e.get("pos"), list)
             and len(e["pos"]) == 3
-            and (self.item != "string" or abs(e["pos"][1] - bb.pos[1]) <= 8)
+            and failed.get(e.get("id"), 0) <= now
+            and (self.item not in {"string", "white_wool"} or abs(e["pos"][1] - bb.pos[1]) <= 8)
         ]
         if not cands:
             return None
@@ -70,6 +76,8 @@ class GatherMobDropTask(Task):
         recon = bb.get("island_recon")
         if not isinstance(recon, dict):
             return None
+        now = time.time()
+        failed = bb.get("failed_combat_entities") or {}
         for m in self.mob_names:
             rows = recon.get(m)
             if not isinstance(rows, list):
@@ -80,15 +88,26 @@ class GatherMobDropTask(Task):
                 pos = row.get("pos")
                 if not isinstance(pos, (list, tuple)) or len(pos) != 3:
                     continue
-                if self.item == "string" and (
+                if self.item in {"string", "white_wool"} and (
                     abs(pos[1] - bb.pos[1]) > 8 or dist3(bb.pos, pos) > 32
-                    or time.time() - float(row.get("ts") or 0) > 60
+                    or now - float(row.get("ts") or 0) > 60
+                ):
+                    continue
+                if failed.get(row.get("id"), 0) > now or any(
+                    failed.get(e.get("id"), 0) > now and e.get("name") == m
+                    and isinstance(e.get("pos"), list) and len(e["pos"]) == 3 and dist3(pos, e["pos"]) <= 2
+                    for e in bb.entities
                 ):
                     continue
                 return (float(pos[0]), float(pos[1]), float(pos[2]))
         return None
 
     def on_tick(self, bb: Blackboard) -> str:
+        if isinstance(self._active_child, AcquireItemTask) and self._active_child.item.endswith("_sword"):
+            if not self._active_child.is_finished(bb):
+                return self.run_child(bb, self._active_child)
+            self._clear_child(bb)
+
         if bb.inventory_counts.get(self.item, 0) >= self.count:
             return "COMPLETED"
         self._steps += 1
@@ -107,6 +126,12 @@ class GatherMobDropTask(Task):
             if web_out.status in {"OK", "PROGRESSED", "UNKNOWN"}:
                 return "UNKNOWN" if web_out.status == "UNKNOWN" else "RUNNING"
 
+        if (self.item == "white_wool" and bb.dimension == "overworld" and bb.pos[1] >= 58
+                and int(bb.status.get("time_of_day", 1000)) % 24000 >= 12000
+                and not any(n and it.endswith(("_sword", "_axe")) for it, n in bb.inventory_counts.items())):
+            bb.last_failure_reason = "wool:unarmed_at_night"
+            return "NEEDS_AI"
+
         # 3) If hunting surface passive mobs while underground, return to surface first
         need_surface_passive = all(m not in HOSTILE_MOBS and m != "glow_squid" for m in self.mob_names)
         if need_surface_passive and is_underground(bb, self.ctx.gateway):
@@ -116,8 +141,6 @@ class GatherMobDropTask(Task):
         recon_pos = self._find_recon_pos(bb) if ent is None else None
         if bb.dimension == "overworld" and self.item == "string" and (ent is not None or recon_pos is not None):
             inv = bb.inventory_counts
-            if isinstance(self._active_child, AcquireItemTask) and self._active_child.item.endswith("_sword"):
-                return self.run_child(bb, self._active_child)
             if not any(n.endswith(("_sword", "_axe")) and cnt for n, cnt in inv.items()):
                 stone = inv.get("cobblestone", 0) >= 2
                 plank_cost = (0 if inv.get("crafting_table") else 4) + (0 if inv.get("stick") else 2) + (0 if stone else 2)

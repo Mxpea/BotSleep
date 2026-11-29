@@ -441,6 +441,7 @@ class MultiHopNavigator:
 
         # 1) Water tracking & open long-distance crossing (boat / direct swim only when >10m and unstalled)
         key = (dim, tgt_cell)
+        prior_stalls = self._stall_counts.get(key, 0)
         in_water = bool(status.get("in_water") or status.get("submerged"))
         water_stalls = 0
         if in_water:
@@ -640,9 +641,15 @@ class MultiHopNavigator:
         def route_interrupted() -> bool:
             nonlocal next_health_check, interruption, last_health
             if not interruption and time.monotonic() >= next_health_check:
-                current = self.client.get_status()["result"]
-                hp = current.get("health", last_health)
-                if not current.get("alive", True) or hp < last_health:
+                try:
+                    current = self.client.get_status(timeout_seconds=1.5).get("result")
+                except APIError:
+                    interruption = "status_unavailable_during_route_probe"
+                    return True
+                hp = current.get("health") if isinstance(current, dict) else None
+                if not isinstance(hp, (int, float)):
+                    interruption = "status_unavailable_during_route_probe"
+                elif not current.get("alive", True) or hp < last_health:
                     interruption = "hurt_during_route_probe"
                 elif current.get("dimension", dim) != dim or dist3(cur_p, current.get("pos") or cur_p) >= 2.0:
                     interruption = "displaced_during_route_probe"
@@ -662,6 +669,7 @@ class MultiHopNavigator:
             threat_positions=threats,
         )
         if interruption:
+            self._stall_counts[key] = prior_stalls
             return NavOutcome("PROGRESSED", action_taken="none", reason=interruption)
         if not steps:
             if in_water:

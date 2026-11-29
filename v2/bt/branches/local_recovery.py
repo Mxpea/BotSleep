@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from v2.bt.blackboard import Blackboard
 from v2.bt.branches.unstuck import PhysicalUnstuckBranch
 from v2.bt.kernel import Node, Status
+from v2.bt.portable_stations import clear_owned_station, load_owned_stations, save_owned_station
 from v2.domain import (
     AIR_BLOCKS,
     ARMOR_EQUIP_SLOT_BY_INVENTORY_KEY,
@@ -342,36 +343,48 @@ class LocalRecoveryBranch(Node):
         avail.sort(reverse=True)
         return avail[0][1]
 
-    def _prepare_shelter_workbench(self, bb: Blackboard) -> None:
+    def _prepare_shelter_workbench(self, bb: Blackboard, *, collect_only: bool = False) -> None:
         inv = bb.inventory_counts
         if time.monotonic() < self._shelter_craft_after:
             return
         armed = any(n and item.endswith(("_sword", "_axe")) for item, n in inv.items())
         if self._shelter_bench is not None:
             pos = self._shelter_bench
+            if dist3(bb.pos, pos) > 4.0:
+                return
             block = self.gateway.get_block(bb.dimension, pos, max_age=1.0)
-            if block is None or block.name != "crafting_table" or dist3(bb.pos, pos) > 3:
+            if block is None:
+                return
+            if block.name != "crafting_table":
+                clear_owned_station(bb, self.gateway.db, "crafting_table", writer=self.name)
                 self._shelter_bench = None
                 return
-            if armed:
+            if armed or collect_only:
                 bb.last_action_outcome = "shelter_recover_workbench"
                 res = self._write_action(bb, "dig", {"pos": list(pos), "collect": True}, lambda: self.gateway.client.dig(pos))
                 if res == Status.RUNNING and not bb.get("pending_frozen"):
                     self.gateway.write_through_dig(bb.dimension, pos)
+                    clear_owned_station(bb, self.gateway.db, "crafting_table", writer=self.name)
                     self._shelter_bench = None
                 else:
                     self._shelter_craft_after = time.monotonic() + 60.0
                 return
-            item = "stone_sword"
+            item = "stone_sword" if inv.get("stick") else "stick"
         elif armed or max(inv.get("cobblestone", 0), inv.get("cobbled_deepslate", 0)) < 2:
             return
         elif inv.get("crafting_table"):
-            if inv.get("stick") and any(inv.get(p) for p in PICKAXE_TIERS):
+            if inv.get("stick"):
                 self._place_sheltered_workbench(bb)
-            return
+                return
+            item = "stick"
         elif any(inv.get(plank, 0) >= 4 for plank in PLANK_ITEMS):
             item = "crafting_table"
         else:
+            log = pick_best_item(inv, sorted(LOG_BLOCKS))
+            if not log:
+                return
+            item = log.removesuffix("_log") + "_planks"
+        if item == "stick" and sum(inv.get(p, 0) for p in PLANK_ITEMS) < 2:
             log = pick_best_item(inv, sorted(LOG_BLOCKS))
             if not log:
                 return
@@ -397,6 +410,8 @@ class LocalRecoveryBranch(Node):
             if target is None:
                 continue
             if target.name in _STABLE_ROCK_BLOCKS:
+                if not any(bb.inventory_counts.get(pick) for pick in PICKAXE_TIERS):
+                    continue
                 bb.last_action_outcome = "shelter_cut_workbench_space"
                 res = self._write_action(bb, "dig", {"pos": list(pos), "collect": True}, lambda: self.gateway.client.dig(pos))
                 if res == Status.RUNNING and not bb.get("pending_frozen"):
@@ -408,6 +423,7 @@ class LocalRecoveryBranch(Node):
                                          lambda: self.gateway.client.place_block("crafting_table", *pos))
                 if res == Status.RUNNING and not bb.get("pending_frozen"):
                     self.gateway.write_through_place(bb.dimension, pos, "crafting_table")
+                    save_owned_station(bb, self.gateway.db, "crafting_table", bb.dimension, pos, writer=self.name, shelter=True)
                     self._shelter_bench = pos
                     return
             else:
@@ -505,11 +521,16 @@ class LocalRecoveryBranch(Node):
                     lambda: self.gateway.client.use_item(food),
                 )
 
+        owned = load_owned_stations(bb, self.gateway.db).get("crafting_table", {})
+        self._shelter_bench = tuple(owned["pos"]) if owned.get("shelter") and owned["dim"] == bb.dimension else None
         if not in_water and bb.get("in_sealed_burrow") and bb.get("sealed_burrow_cap"):
             bb.last_action_outcome = "waiting_in_shelter"
             self._prepare_shelter_workbench(bb)
             return Status.RUNNING
-        self._shelter_bench = None
+        if self._shelter_bench is not None and not in_water:
+            self._prepare_shelter_workbench(bb, collect_only=True)
+            if bb.writes_this_tick:
+                return Status.RUNNING
 
         # 2) Water shore buoyancy: escape drowning or do a bounded shore-hop without starving AI replan
         if not in_water:

@@ -87,6 +87,10 @@ class _AdvPluginBase(Task):
         return "NEEDS_AI"
 
     def _ensure_items(self, bb: Blackboard, reqs: Sequence[Tuple[str, int]]) -> Optional[str]:
+        active = self._active_child
+        if (isinstance(active, AcquireItemTask) and any(item == active.item for item, _ in reqs)
+                and not active.is_finished(bb)):
+            return self.run_child(bb, active)
         for item, need in reqs:
             if bb.inventory_counts.get(item, 0) < need:
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, item, need))

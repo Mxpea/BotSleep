@@ -301,6 +301,9 @@ class TestP0P1AndAntiPacing(unittest.TestCase):
                     client.observe_tick_bundle.return_value["events"] = [{"type": "hurt", "damage": 2}]
                     self.assertEqual(obs.update(bb), Status.SUCCESS)
 
+                    client.observe_tick_bundle.return_value["events"] = []
+                    self.assertEqual(obs.update(bb), Status.SUCCESS)
+
                     # Only damage after the last death in the fetched page belongs to this life.
                     events = [{"type": "hurt", "damage": 7}, {"type": "death"}]
                     client.observe_tick_bundle.return_value["events"] = events

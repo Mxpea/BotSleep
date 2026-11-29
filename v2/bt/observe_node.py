@@ -221,11 +221,13 @@ class SyncBlackboardNode(Node):
         )
         if died_this_tick or respawn_jumped:
             self._respawn_settle_until = now_mono + 2.5
+        if hurt_after_respawn:
+            self._respawn_settle_until = 0.0
         self._last_observed_pos = bb.pos
         self._last_observed_dim = bb.dimension
 
         self.gateway.ingest_status_stance(bb.status)
-        if now_mono < self._respawn_settle_until and not bb.status.get("on_ground", True) and not hurt_after_respawn:
+        if now_mono < self._respawn_settle_until and not bb.status.get("on_ground", True):
             bb.last_action_outcome = "respawn_world_loading"
             return Status.RUNNING
         return Status.SUCCESS

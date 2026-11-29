@@ -7,6 +7,11 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
+from v2.bt.portable_stations import (
+    clear_owned_station as _clear_owned_station,
+    get_owned_station_pos as _get_owned_station_pos,
+    save_owned_station as _save_owned_station,
+)
 from v2.domain import (
     AIR_BLOCKS,
     Coord3,
@@ -47,7 +52,7 @@ from v2.tasks.surface import (
 
 _RAW_FOOD_INPUTS = frozenset({"beef", "porkchop", "mutton", "chicken", "potato"})
 _BATCH_SMELT_INPUTS = frozenset({"raw_iron", "raw_gold"}) | _RAW_FOOD_INPUTS
-_PORTABLE_STATION_SLOT = "owned_portable_stations"
+
 _PORTABLE_STATION_PICKUP_RANGE = 6.0
 _GROUNDED_TRUNK_BASES = frozenset({
     "dirt",
@@ -116,54 +121,6 @@ def _is_valid_trunk_ground(name: Optional[str]) -> bool:
     if name is None or name in (AIR_BLOCKS | LEAF_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | NON_SOLID_BLOCKS):
         return False
     return name in _GROUNDED_TRUNK_BASES or name in OVERWORLD_LOG_TYPES or name.endswith("_log")
-
-
-def _load_owned_stations(bb: Blackboard, db: Any) -> Dict[str, Dict[str, Any]]:
-    """Read owned_portable_stations from Blackboard, hydrating once from DB checkpoint if present."""
-    raw = bb.get(_PORTABLE_STATION_SLOT)
-    if raw is None and db is not None and hasattr(db, "load_checkpoint"):
-        saved = db.load_checkpoint(_PORTABLE_STATION_SLOT)
-        if isinstance(saved, dict):
-            raw = saved
-            bb.set(_PORTABLE_STATION_SLOT, dict(saved), writer="portable_stations")
-    if not isinstance(raw, dict):
-        return {}
-    out: Dict[str, Dict[str, Any]] = {}
-    for kind, rec in raw.items():
-        if isinstance(rec, dict) and isinstance(rec.get("dim"), str):
-            pos = rec.get("pos")
-            if isinstance(pos, (list, tuple)) and len(pos) == 3:
-                out[str(kind)] = {"dim": str(rec["dim"]), "pos": [int(pos[0]), int(pos[1]), int(pos[2])]}
-    return out
-
-
-def _get_owned_station_pos(bb: Blackboard, db: Any, kind: str) -> Optional[Coord3]:
-    stations = _load_owned_stations(bb, db)
-    rec = stations.get(kind)
-    if not isinstance(rec, dict) or rec.get("dim") != bb.dimension:
-        return None
-    pos = rec.get("pos")
-    if isinstance(pos, (list, tuple)) and len(pos) == 3:
-        return (int(pos[0]), int(pos[1]), int(pos[2]))
-    return None
-
-
-def _save_owned_station(bb: Blackboard, db: Any, kind: str, dim: str, pos: Coord3, *, writer: str) -> None:
-    stations = _load_owned_stations(bb, db)
-    stations[kind] = {"dim": str(dim), "pos": [int(pos[0]), int(pos[1]), int(pos[2])]}
-    bb.set(_PORTABLE_STATION_SLOT, stations, writer=writer)
-    if db is not None and hasattr(db, "save_checkpoint"):
-        db.save_checkpoint(_PORTABLE_STATION_SLOT, stations)
-
-
-def _clear_owned_station(bb: Blackboard, db: Any, kind: str, *, writer: str) -> None:
-    stations = _load_owned_stations(bb, db)
-    if kind not in stations:
-        return
-    stations.pop(kind, None)
-    bb.set(_PORTABLE_STATION_SLOT, stations, writer=writer)
-    if db is not None and hasattr(db, "save_checkpoint"):
-        db.save_checkpoint(_PORTABLE_STATION_SLOT, stations)
 
 
 def _has_pickaxe_tier(counts: Dict[str, int], required: str) -> bool:
@@ -685,6 +642,7 @@ class AcquireItemTask(Task):
         self._trunk_failures: int = 0
         self._exhausted_trunks: Set[Tuple[int, int]] = set()
         self._surface_wood_steps = 0
+        self._surface_wood_highwater = -1
         self._failed_water_bank: Optional[Tuple[Coord3, float]] = None
 
     def _should_pickup_placed_table(self, bb: Blackboard) -> bool:
@@ -745,6 +703,7 @@ class AcquireItemTask(Task):
         self._trunk_failures = 0
         self._exhausted_trunks.clear()
         self._surface_wood_steps = 0
+        self._surface_wood_highwater = -1
         super().stop(bb)
 
     def _acquire_liquid_bucket(self, bb: Blackboard, liquid_name: str) -> str:
@@ -1280,18 +1239,24 @@ class AcquireItemTask(Task):
                 # Budget for the first iron pick and workbench while trees are still at hand.
                 inv = bb.inventory_counts
                 if (
-                    self.item == "diamond" and self._surface_wood_steps < 16
+                    self.item == "diamond" and (self._surface_wood_steps < 16 or wood_equivalents(inv) > self._surface_wood_highwater)
                     and bb.dimension == "overworld" and bb.pos[1] >= 58 and bb.health >= 10
                     and int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
                     and inv.get("stone_pickaxe", 0) and inv.get("raw_iron", 0) + inv.get("iron_ingot", 0) < 3
                 ):
                     shortfall = 40 - wood_equivalents(inv)
                     if shortfall > 0 and not is_underground(bb, self.ctx.gateway, min_surface_y=int(bb.pos[1]) + 1):
-                        log, nearby = nearest_overworld_log(self.ctx, bb, max_dy=6)
-                        if nearby:
-                            count = inv.get(log, 0) + (shortfall + 3) // 4
+                        child = self._active_child
+                        if not isinstance(child, AcquireItemTask) or child.item not in OVERWORLD_LOG_TYPES:
+                            log, nearby = nearest_overworld_log(self.ctx, bb, max_dy=6)
+                            child = AcquireItemTask(self.ctx, self.catalogue, log, inv.get(log, 0) + (shortfall + 3) // 4) if nearby else None
+                        if child is not None:
+                            wood = wood_equivalents(inv)
+                            if wood > self._surface_wood_highwater:
+                                self._surface_wood_highwater = wood
+                                self._surface_wood_steps = 0
                             self._surface_wood_steps += 1
-                            result = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, log, count))
+                            result = self.run_child(bb, child)
                             if result in {"UNKNOWN", "RUNNING"}:
                                 return result
                             self._surface_wood_steps = 16
@@ -1412,19 +1377,26 @@ class AcquireItemTask(Task):
             return out.status
 
         if self.item == "white_wool" and bb.inventory_counts.get("string", 0) < 4 * missing:
-            sheep_visible = any(ent.get("name") == "sheep" for ent in bb.entities)
-            unarmed = not any(n.endswith(("_sword", "_axe")) and cnt > 0 for n, cnt in bb.inventory_counts.items())
+            failed = bb.get("failed_combat_entities") or {}
+            now = time.time()
+            sheep_visible = any(ent.get("name") == "sheep" and isinstance(ent.get("pos"), list)
+                               and len(ent["pos"]) == 3 and abs(ent["pos"][1] - bb.pos[1]) <= 8
+                               and failed.get(ent.get("id"), 0) <= now for ent in bb.entities)
             surface = bb.dimension == "overworld" and bb.pos[1] >= 58
             daylight = int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
             miss = bb.get("sheep_search_miss")
             recent_miss = (miss and miss[0] == bb.dimension and dist3(bb.pos, miss[1]) <= 32
                            and time.monotonic() - miss[2] < 180)
-            if sheep_visible or (surface and (unarmed or (daylight and not recent_miss))):
+            armed = any(count and item.endswith(("_sword", "_axe")) for item, count in bb.inventory_counts.items())
+            if surface and not daylight and not armed:
+                bb.last_failure_reason = "wool:unarmed_at_night"
+                return "NEEDS_AI"
+            if sheep_visible or (surface and daylight and not recent_miss):
                 from v2.tasks.mob_gather import GatherMobDropTask
 
                 search = GatherMobDropTask(self.ctx, self.item, self.count, ("sheep",), max_steps=12)
                 result = self.run_child(bb, search)
-                if result == "NEEDS_AI" and not sheep_visible and not unarmed:
+                if result == "NEEDS_AI" and not sheep_visible:
                     bb.set("sheep_search_miss", (bb.dimension, bb.pos, time.monotonic()), writer=self.name)
                     self._clear_child(bb)
                     return "RUNNING"

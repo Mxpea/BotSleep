@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
 from v2.bt.blackboard import Blackboard
@@ -83,33 +84,55 @@ class RecoverDeathDropTask(Task):
         self._clear_child(bb)
         return "COMPLETED"
 
-    def _lower_tread(self, bb: Blackboard, drop_pos: List[float]) -> Optional[Coord3]:
-        """Follow a short connected stretch of the staircase the miner already walked."""
+    def _trail_stands(self, bb: Blackboard) -> set[Coord3]:
         trail = bb.get("mine_trail_state")
         if not isinstance(trail, dict) and self.ctx.gateway.db is not None:
             trail = self.ctx.gateway.db.load_checkpoint("mine_trail")
         if not isinstance(trail, dict) or not isinstance(trail.get(bb.dimension), dict):
-            return None
-        raw = trail[bb.dimension].get("protected_treads", [])
-        floors = {tuple(c) for c in raw if isinstance(c, (list, tuple)) and len(c) == 3}
-        fx, fy, fz = block_coord(bb.pos)
-        frontier = {(fx, fy - 1, fz)}
-        seen = set(frontier)
-        for _ in range(8):
-            neighbors = set()
-            for x, y, z in frontier:
-                for dx, dz in ((0, 1), (0, -1), (1, 0), (-1, 0)):
-                    for dy in (-1, 0, 1):
-                        cell = (x + dx, y + dy, z + dz)
-                        if cell in floors and cell not in seen:
-                            neighbors.add(cell)
-            if not neighbors:
-                break
-            seen.update(neighbors)
-            frontier = neighbors
-        choices = [(x, y + 1, z) for x, y, z in seen if drop_pos[1] <= y + 1 <= fy - 2
-                   and (x, y + 1, z) not in self._blocked_treads]
-        return min(choices, key=lambda c: (c[1], dist3(c, drop_pos)), default=None)
+            return set()
+        return {(c[0], c[1] + 1, c[2]) for c in trail[bb.dimension].get("protected_treads", ())
+                if isinstance(c, (list, tuple)) and len(c) == 3} - self._blocked_treads
+
+    @staticmethod
+    def _nearby_tread(point, stands: set[Coord3]) -> Optional[Coord3]:
+        cell = block_coord(point)
+        if cell in stands:
+            return cell
+        nearby = (c for c in stands if abs(c[1] - cell[1]) <= 1
+                  and dist3(point, (c[0] + 0.5, c[1], c[2] + 0.5)) <= 2.5)
+        return min(nearby, key=lambda c: (dist3(point, (c[0]+0.5, c[1], c[2]+0.5)), c), default=None)
+
+    @staticmethod
+    def _trail_route(start: Coord3, stands: set[Coord3], drop_pos: List[float]) -> List[Coord3]:
+        """Shortest connected path to the recorded landing nearest the drop."""
+        pending = deque([start])
+        parent = {start: None}
+        nearest = start
+        while pending:
+            cell = pending.popleft()
+            if dist3(cell, drop_pos) < dist3(nearest, drop_pos):
+                nearest = cell
+            x, y, z = cell
+            for dx, dz in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                for dy in (0, -1, 1):
+                    step = (x + dx, y + dy, z + dz)
+                    if step in stands and step not in parent:
+                        parent[step] = cell
+                        pending.append(step)
+        path = []
+        while nearest != start:
+            path.append(nearest)
+            nearest = parent[nearest]
+        path.reverse()
+        return path
+
+    def _lower_tread(self, bb: Blackboard, drop_pos: List[float]) -> Optional[Coord3]:
+        stands = self._trail_stands(bb)
+        start = self._nearby_tread(bb.pos, stands)
+        if start is None or start != block_coord(bb.pos):
+            return start
+        path = self._trail_route(start, stands, drop_pos)
+        return path[min(len(path), 8) - 1] if path else None
 
     def on_tick(self, bb: Blackboard) -> str:
         drop = bb.get("active_corpse_drop")
@@ -182,22 +205,31 @@ class RecoverDeathDropTask(Task):
 
         # Mode A / Rush: route via surface_entry anchor when descending from surface to underground corpse
         nav_target: Tuple[float, float, float] = (drop_pos[0], drop_pos[1], drop_pos[2])
+        approaching_anchor = False
         if not self._via_anchor_done and drop_pos[1] < 55.0 and bb.pos[1] >= 58.0:
             anchor: Optional[Coord3] = load_anchor_landmark(
                 self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer="corpse"
             )
-            if anchor is not None and dist2_xz(anchor, drop_pos) <= 32:
+            if anchor is not None:
                 anchor_pt = (anchor[0] + 0.5, float(anchor[1]), anchor[2] + 0.5)
-                if dist3(bb.pos, anchor_pt) <= 2.5:
+                nearby_drop = dist2_xz(anchor, drop_pos) <= 32
+                connected = False
+                if not nearby_drop:
+                    stands = self._trail_stands(bb)
+                    entrance = self._nearby_tread(anchor_pt, stands)
+                    path = self._trail_route(entrance, stands, drop_pos) if entrance is not None else []
+                    connected = bool(path and dist3(path[-1], drop_pos) <= 6)
+                if (nearby_drop or connected) and dist3(bb.pos, anchor_pt) <= 2.5:
                     self._via_anchor_done = True
-                elif dist3(bb.pos, anchor_pt) <= 48.0 and (
+                elif (nearby_drop or connected) and dist3(bb.pos, anchor_pt) <= 48.0 and (
                     dist3(anchor_pt, drop_pos) < dist3(bb.pos, drop_pos)
-                    or (bb.pos[1] - drop_pos[1] >= 16 and dist2_xz(anchor_pt, drop_pos) <= 32)
+                    or bb.pos[1] - drop_pos[1] >= 16 or connected
                 ):
                     nav_target = anchor_pt
+                    approaching_anchor = True
 
         tread = None
-        if self._via_anchor_done and bb.pos[1] - drop_pos[1] >= 6:
+        if self._via_anchor_done and dist3(bb.pos, drop_pos) > 6:
             tread = self._lower_tread(bb, drop_pos)
             if tread is not None:
                 nav_target = (tread[0] + 0.5, float(tread[1]), tread[2] + 0.5)
@@ -207,7 +239,7 @@ class RecoverDeathDropTask(Task):
         surface_hop = bb.dimension == "overworld" and bb.pos[1] >= 58 and horizontal > 32
         if surface_hop:
             nav_target = surface_waypoint(bb.pos, nav_target, 12)
-        out = self._nav.step_to(bb, nav_target, tolerance=1.0 if tread else 2.0, xz_only=surface_hop)
+        out = self._nav.step_to(bb, nav_target, tolerance=0.35 if tread or approaching_anchor else 2.0, xz_only=surface_hop)
         if out.status == "UNKNOWN":
             return "UNKNOWN"
         if out.status == "FAILED_LOCAL":

@@ -498,6 +498,8 @@ class ReturnToSurfaceTask(Task):
                 )
                 if n_out.status == "FAILED_LOCAL":
                     self._dir_idx += 1
+                    if bb.writes_this_tick:
+                        return "RUNNING"
                     continue
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
 

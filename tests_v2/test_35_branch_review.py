@@ -1,0 +1,403 @@
+"""Regression cases from the dev-ink-v2 branch review, using a scoped local world."""
+from collections import deque
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
+from v2.app import CompetitionSupervisor
+from v2.bt.blackboard import Blackboard
+from v2.bt.branches.hard_safety import HardSafetyBranch
+from v2.bt.branches.local_recovery import LocalRecoveryBranch
+from v2.bt.kernel import Status
+from v2.bt.portable_stations import save_owned_station
+from v2.bt.watchdog import LoopWatchdogNode
+from v2.domain import block_coord
+from v2.gateway import VirtualWorldGateway
+from v2.gateway.world_proxy import BucketSightPlan
+from v2.kernel import APIError, MinecraftAgentClient, PendingTransactionJournal, UnifiedWorldDB
+from v2.planner.competition_scheduler import CompetitionScheduler
+from v2.planner.deps_planner import DepsPlanner
+from v2.planner.horizon_selector import HorizonSelector
+from v2.planner.intent_compiler import IntentCompiler
+from v2.primitives import PrimitiveContext
+from v2.primitives.base import ActionOutcome
+from v2.primitives.fluid import FluidPrimitive
+from v2.tasks.acquire import AcquireItemTask
+from v2.tasks.advancement_actions import CombatAndRangedAdvTask
+from v2.tasks.catalogue import TaskCatalogue
+from v2.tasks.competition import CompetitionManager
+from v2.tasks.corpse import RecoverDeathDropTask
+from v2.tasks.mining import ApproachLavaSourceTask, MineResourceTask
+from v2.tasks.mob_gather import GatherMobDropTask
+from v2.tasks.surface import ReturnToSurfaceTask
+
+
+class TestBranchReview(unittest.TestCase):
+    def setUp(self):
+        self.sim = VirtualMcApiServer(spawn_pos=(0.5, 46, 0.5))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        server = stack.enter_context(VirtualMcHttpServer(self.sim))
+        self.db = UnifiedWorldDB.for_scope(stack.enter_context(TemporaryDirectory()), server.base_url, "ReviewBot", "review")
+        self.addCleanup(self.db.close)
+        self.client = MinecraftAgentClient(server.base_url, "ReviewBot", "pw")
+        self.addCleanup(self.client.close)
+        self.client.login()
+        self.gw = VirtualWorldGateway(self.client, db=self.db)
+        self.ctx = PrimitiveContext(self.gw, PendingTransactionJournal(self.db))
+        self.cat = TaskCatalogue()
+        self.bb = Blackboard()
+        self.observe()
+
+    def observe(self):
+        self.bb.begin_tick()
+        self.bb.status = self.client.get_status()["result"]
+        self.bb.inventory_counts = dict(self.sim.inventory_counts)
+
+    def test_flat_retreat_and_recorded_stairs_skip_failed_edges(self):
+        safety = HardSafetyBranch(self.gw, self.ctx.journal)
+        mob = {"id": 8, "name": "creeper", "pos": [7.5, 46, 0.5]}
+        safety._last_all_near = [(7.0, mob)]
+        treads = [[-i, 45, 0] for i in range(5)]
+        self.sim.fill(-4, 45, 0, 0, 45, 0, "stone")
+        self.bb.set("mine_trail_state", {"overworld": {"protected_treads": treads}})
+        longest = safety._mine_stair_escape(self.bb)
+        self.assertEqual(longest, (-3.5, 46.0, 0.5))
+        flat = (longest[0], None, longest[2])
+        with patch.object(self.client, "move_to", side_effect=APIError("path_not_found", "blocked")) as move:
+            self.assertEqual(safety._retreat_on_land(self.bb, mob, flat), Status.RUNNING)
+            self.assertEqual(self.bb.writes_this_tick, 1)
+            self.bb.begin_tick()
+            self.assertEqual(safety._retreat_on_land(self.bb, mob, longest), Status.FAILURE)
+            self.assertEqual(self.bb.writes_this_tick, 0)
+            self.assertEqual(move.call_count, 1)
+        self.assertNotEqual(safety._mine_stair_escape(self.bb), longest)
+
+    def test_known_write_failure_yields_in_coal_gather_and_surface_exit(self):
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 1)
+        self.bb.inventory_counts = {"stone_pickaxe": 1}
+        def reject(bb, *args, **kwargs):
+            bb.writes_this_tick += 1
+            return ActionOutcome("FAILED_LOCAL", "move_to", "path_not_found")
+        with patch.object(task._dig, "dig_nearest_of_types", side_effect=reject) as dig:
+            self.assertEqual(task._mine_opportunistic_ores(self.bb, 46), "RUNNING")
+            self.assertIn("coal_ore", dig.call_args.args[1])
+            self.assertEqual(self.bb.writes_this_tick, 1)
+        self.bb.begin_tick()
+        self.sim.fill(-2, 46, -2, 2, 46, 2, "stone")
+        self.sim.set_block(0, 46, 0, "air")
+        task = ReturnToSurfaceTask(self.ctx)
+        with patch.object(task._nav, "step_to", side_effect=reject) as nav:
+            self.assertEqual(task.on_tick(self.bb), "RUNNING")
+            self.assertEqual(nav.call_count, 1)
+            self.assertEqual(self.bb.writes_this_tick, 1)
+
+    def test_sealed_wait_expires_and_watchdog_resumes_across_reentries(self):
+        mgr = CompetitionManager(self.cat)
+        aid = "minecraft:story/lava_bucket"
+        mgr.select_task(aid)
+        sup = CompetitionSupervisor(mgr, start_mono=100)
+        self.bb.active_goal_name = aid
+        self.bb.last_action_outcome = "waiting_in_shelter"
+        self.bb.set("in_sealed_burrow", True)
+        rt = SimpleNamespace(bb=self.bb, goal_mount=Mock())
+        wd = LoopWatchdogNode(max_repeats=3)
+        with patch.object(mgr, "get_timeout_seconds", return_value=240):
+            for t in (100, 165, 200):
+                sup.step(rt, self.client, now_mono=t)
+                wd.update(self.bb)
+                self.assertFalse(wd.stalled)
+            self.bb.set("in_sealed_burrow", False)
+            sup.step(rt, self.client, now_mono=201)
+            self.bb.set("in_sealed_burrow", True)
+            sup.step(rt, self.client, now_mono=205)
+            sup.step(rt, self.client, now_mono=290)
+            self.assertEqual(sup.shelter_credited_seconds, 180)
+            self.assertEqual(sup.start_mono, 100)
+            self.assertTrue(self.bb.get("shelter_wait_credit_exhausted"))
+            wd.update(self.bb)
+            self.assertTrue(wd.stalled)
+            self.assertEqual(sup.step(rt, self.client, now_mono=1300), f"timeout:{aid}")
+            self.assertIn(aid, mgr.deferred_until)
+
+    def test_acquisition_children_recover_workbench_after_output_or_target_disappears(self):
+        pos = (1, 46, 0)
+        for parent_type, item in (("adv", "shield"), ("mob", "stone_sword")):
+            with self.subTest(parent_type=parent_type):
+                self.sim.set_block(*pos, "crafting_table")
+                self.gw.write_through_place("overworld", pos, "crafting_table")
+                self.bb.begin_tick()
+                self.bb.inventory_counts = {item: 1}
+                save_owned_station(self.bb, self.db, "crafting_table", "overworld", pos, writer="test")
+                child = AcquireItemTask(self.ctx, self.cat, item, 1)
+                if parent_type == "adv":
+                    task = CombatAndRangedAdvTask(self.ctx, self.cat, "deflect_arrow")
+                    task._active_child = child
+                    result = task._ensure_items(self.bb, [(item, 1)])
+                else:
+                    task = GatherMobDropTask(self.ctx, "string", 1, ("spider",), catalogue=self.cat)
+                    task._active_child = child
+                    self.bb.inventory_counts["string"] = 1
+                    result = task.tick(self.bb)
+                self.assertEqual(result, "RUNNING")
+                self.assertEqual(self.sim.block_name(*pos), "air")
+                self.assertEqual(self.bb.writes_this_tick, 1)
+
+    def test_detour_crosses_grid_boundary_and_failed_direction_keeps_task(self):
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 2)
+        self.sim.fill(-3, 45, -3, 3, 45, 3, "stone")
+        self.sim.pos = [0.95, 46, 0.5]
+        self.observe()
+        task._detour = deque([(1, 46, 0)])
+        self.assertEqual(task._follow_detour(self.bb, block_coord(self.bb.pos)), "RUNNING")
+        self.assertEqual(block_coord(self.sim.pos), (1, 46, 0))
+        self.assertEqual(self.bb.writes_this_tick, 1)
+        self.observe()
+        self.assertIsNone(task._follow_detour(self.bb, block_coord(self.bb.pos)))
+        attempted = []
+        def fail_once(bb, dest, *, tolerance):
+            attempted.append(dest)
+            self.assertLess(tolerance, 0.5)
+            if len(attempted) == 1:
+                bb.writes_this_tick += 1
+                return ActionOutcome("FAILED_LOCAL", "move_to", "stalled")
+            return ActionOutcome("PROGRESSED", "move_to")
+        with patch.object(task._nav, "step_to", side_effect=fail_once):
+            for _ in range(2):
+                self.bb.begin_tick()
+                self.assertEqual(task._advance_tunnel_step(self.bb, 1, 46, 0, set(), False, descending=False, avoid_caves=False), "RUNNING")
+            self.assertEqual(len(set(attempted)), 2)
+
+    def test_cold_probe_batches_and_interrupted_navigation_do_not_increment_stalls(self):
+        nav = self.ctx.navigator
+        self.sim.fill(-5, 45, -4, 12, 45, 4, "stone")
+        with patch.object(self.gw, "prefetch_blocks", wraps=self.gw.prefetch_blocks) as fetch:
+            steps = nav.pathfinder.plan("overworld", (0, 46, 0), (8, 46, 0), should_interrupt=lambda: False)
+            self.assertTrue(steps)
+            batches = [a.args[1] for a in fetch.call_args_list]
+            coords = [p for batch in batches for p in batch]
+            self.assertEqual(len(coords), len(set(coords)))
+            self.assertEqual(len(batches[0]), 24)
+            self.assertEqual(max(map(len, batches)), 96)
+            self.assertLess(len(batches), 1 + len(coords) // 24)
+        target = (8.5, 46, 0.5)
+        key = ("overworld", block_coord(target))
+        nav._stall_counts[key] = 2
+        nav._last_pos_for_target[key] = self.bb.pos
+        for response in ({"result": {"health": None}}, APIError("network_error", "read timeout")):
+            with patch.object(nav, "ROUTE_HEALTH_RECHECK_SECONDS", 0), patch.object(self.client, "get_status") as status:
+                if isinstance(response, Exception):
+                    status.side_effect = response
+                else:
+                    status.return_value = response
+                out = nav.step_toward(target, self.bb.status, prefer_3d=True)
+                self.assertEqual(out.reason, "status_unavailable_during_route_probe")
+                self.assertEqual(out.action_taken, "none")
+                status.assert_called_once_with(timeout_seconds=1.5)
+                self.assertEqual(nav._stall_counts[key], 2)
+        self.assertFalse(self.sim.write_calls)
+
+    def test_corpse_rejoins_offset_entrance_and_follows_connected_long_tunnel(self):
+        task = RecoverDeathDropTask(self.ctx, self.cat)
+        treads = [[x, max(45, 64-x)-1, 0] for x in range(49)]
+        self.bb.set("mine_trail_state", {"overworld": {"protected_treads": treads}})
+        self.bb.set("last_surface_anchor", (0, 64, 0))
+        self.bb.set("active_corpse_drop", {"dim": "overworld", "pos": [48.5, 45, 0.5]})
+        self.bb.status["pos"] = [-9.5, 64, 0.5]
+        with patch.object(task._nav, "step_to", return_value=ActionOutcome("PROGRESSED", "navigate")) as nav:
+            self.assertEqual(task.on_tick(self.bb), "RUNNING")
+            self.assertEqual(nav.call_args.args[1], (0.5, 64.0, 0.5))
+            self.bb.status["pos"] = [-1.5, 64, 0.5]
+            task.on_tick(self.bb)
+            self.assertEqual(nav.call_args.args[1], (0.5, 64.0, 0.5))
+            self.assertLess(nav.call_args.kwargs["tolerance"], 0.5)
+            self.bb.status["pos"] = [0.5, 64, 0.5]
+            task.on_tick(self.bb)
+            self.assertLess(nav.call_args.args[1][1], 64)
+            self.bb.status["pos"] = [33.5, 45, 0.5]
+            task.on_tick(self.bb)
+            self.assertGreater(nav.call_args.args[1][0], 33.5)
+        task.stop(self.bb)
+        self.bb.status["pos"] = [-9.5, 64, 0.5]
+        self.bb.set("mine_trail_state", {"overworld": {"protected_treads": treads[:4] + treads[12:]}})
+        with patch.object(task._nav, "step_to", return_value=ActionOutcome("PROGRESSED", "navigate")) as nav:
+            task.on_tick(self.bb)
+            self.assertNotEqual(nav.call_args.args[1], (0.5, 64.0, 0.5))
+
+    def test_cooled_and_off_level_sheep_skipped_and_naked_night_search_yields(self):
+        task = GatherMobDropTask(self.ctx, "white_wool", 1, ("sheep",), catalogue=self.cat)
+        self.bb.status.update(pos=[0.5, 70, 0.5], time_of_day=17000)
+        self.bb.entities = [{"id": i, "name": "sheep", "pos": pos} for i, pos in
+                            [(1, [2,70,0]), (2, [0,59,0]), (3, [9,70,0])]]
+        self.bb.set("failed_combat_entities", {1: time.time()+60})
+        self.assertEqual(task._find_target_mob(self.bb)["id"], 3)
+        wool = AcquireItemTask(self.ctx, self.cat, "white_wool", 1)
+        self.assertEqual(wool.tick(self.bb), "NEEDS_AI")
+        self.assertEqual(self.bb.writes_this_tick, 0)
+
+    def test_nested_string_recipe_and_release_skip_ineligible_earlier_task(self):
+        mgr = CompetitionManager(self.cat)
+        bed, mining = "minecraft:adventure/sleep_in_bed", "minecraft:story/mine_stone"
+        mgr.completed_ids = set(mgr.catalog) - {bed, mining}
+        now = time.time()
+        mgr.deferred_until = {bed: now+10, mining: now+20}
+        self.bb.set("string_search_miss", (self.bb.dimension, self.bb.pos, time.monotonic()))
+        scheduler = CompetitionScheduler(self.cat, mgr)
+        self.assertTrue(scheduler._requires_missing_string([("white_bed", 1)], {"string": 11}, can_gather_wool=False))
+        self.assertFalse(scheduler._requires_missing_string([("white_bed", 1)], {"white_wool": 2, "string": 4}, can_gather_wool=False))
+        self.assertFalse(scheduler._requires_missing_string([("white_bed", 1)], {}, can_gather_wool=True))
+        planner = DepsPlanner(None, IntentCompiler(self.ctx, self.cat, objective="competition", competition=mgr),
+                              HorizonSelector(self.cat, objective="competition", competition=mgr))
+        task, result = planner._competition_idle_fallback(self.bb, "test")
+        self.assertIsNotNone(task)
+        self.assertTrue(result["ok"])
+        self.assertEqual(mgr.active_task_id, mining)
+        self.assertIn(bed, mgr.deferred_until)
+
+
+    def test_seven_log_quota_keeps_the_same_tree_child_across_budget_boundary(self):
+        self.bb.status.update(pos=[0.5, 70, 0.5], time_of_day=5000)
+        self.bb.inventory_counts = {"stone_pickaxe": 1, "oak_planks": 12}
+        task = AcquireItemTask(self.ctx, self.cat, "diamond", 1)
+        children = []
+        def harvest(child, bb):
+            children.append(child)
+            if len(children) % 5 == 0:
+                bb.inventory_counts["birch_log"] = bb.inventory_counts.get("birch_log", 0) + 1
+            return "RUNNING"
+        with (patch("v2.tasks.acquire.nearest_overworld_log", side_effect=[("birch_log", True)]) as scan,
+              patch("v2.tasks.acquire.is_underground", return_value=False),
+              patch.object(AcquireItemTask, "tick", autospec=True, side_effect=harvest)):
+            for _ in range(35):
+                self.bb.begin_tick()
+                self.assertEqual(task.on_tick(self.bb), "RUNNING")
+        self.assertEqual(self.bb.inventory_counts["birch_log"], 7)
+        self.assertEqual(len(set(children)), 1)
+        self.assertEqual((children[0].item, children[0].count), ("birch_log", 7))
+        scan.assert_called_once()
+
+    def test_healed_player_recovers_shelter_bench_after_restart_and_makes_sticks(self):
+        self.sim.fill(-3, 44, -3, 3, 49, 3, "stone")
+        self.sim.fill(0, 46, 0, 0, 47, 0, "air")
+        for item, qty in {"stone_pickaxe": 1, "crafting_table": 1, "cobblestone": 4, "oak_planks": 2}.items():
+            self.sim.give(item, qty)
+        self.sim.health, self.sim.food = 5, 14
+        rec = LocalRecoveryBranch(self.gw, self.ctx.journal, enable_auto_sleep=False)
+        self.bb.set("in_sealed_burrow", True)
+        self.bb.set("sealed_burrow_cap", ("overworld", (0, 48, 0)))
+        for _ in range(3):
+            self.observe()
+            rec.update(self.bb)
+            self.assertEqual(self.bb.writes_this_tick, 1)
+        self.assertGreater(self.sim.inventory_counts.get("stick", 0), 0)
+        self.assertEqual([ep for ep, _ in self.sim.write_calls], ["craft", "dig", "place"])
+        record = self.db.load_checkpoint("owned_portable_stations")["crafting_table"]
+        self.assertTrue(record["shelter"])
+        self.bb = Blackboard()
+        self.sim.health = 16
+        self.observe()
+        restarted = LocalRecoveryBranch(self.gw, self.ctx.journal, enable_auto_sleep=False)
+        self.assertEqual(restarted.update(self.bb), Status.RUNNING)
+        self.assertEqual(self.sim.write_calls[-1][0], "dig")
+        self.assertEqual(self.sim.inventory_counts.get("crafting_table"), 1)
+        self.assertNotIn("crafting_table", self.db.load_checkpoint("owned_portable_stations"))
+
+    def test_historical_capabilities_and_new_gear_each_extend_goal_only_once(self):
+        mgr = CompetitionManager(self.cat)
+        mgr.select_task("minecraft:story/lava_bucket")
+        mgr.completed_ids.add("minecraft:story/smelt_iron")
+        sup = CompetitionSupervisor(mgr, start_mono=100)
+        rt = SimpleNamespace(bb=self.bb, goal_mount=Mock())
+        with patch.object(CompetitionScheduler, "owned_capabilities", wraps=CompetitionScheduler.owned_capabilities) as caps:
+            sup.step(rt, self.client, now_mono=100)
+            self.assertEqual(caps.call_args.args[1], mgr.completed_ids)
+        self.bb.inventory_counts["bucket"] = 1
+        sup.step(rt, self.client, now_mono=115)
+        self.assertEqual(sup.started_mono, 115)
+        self.bb.inventory_counts.clear()
+        sup.step(rt, self.client, now_mono=120)
+        self.bb.inventory_counts["bucket"] = 1
+        sup.step(rt, self.client, now_mono=124)
+        self.assertEqual(sup.started_mono, 115)
+
+    def test_arrow_cover_respects_reserved_cells_and_stop_clears_local_attempts(self):
+        safety = HardSafetyBranch(self.gw, self.ctx.journal)
+        self.sim.fill(-2, 45, -1, 12, 45, 1, "stone")
+        self.bb.inventory_counts["cobblestone"] = 3
+        shooter = {"id": 2, "name": "skeleton", "pos": [10.5, 46, 0.5]}
+        self.bb.set("protected_cells", {(2, 46, 0)})
+        self.assertIsNone(safety._build_arrow_cover(self.bb, shooter))
+        self.assertFalse(self.sim.write_calls)
+        safety._air_pocket_attempts[((0, 46, 0), (1, 46, 0))] = 3
+        safety._knockback_after = 99999
+        safety._drown_stalls = 4
+        safety.stop(self.bb)
+        self.assertEqual(safety._air_pocket_attempts, {})
+        self.assertEqual((safety._knockback_after, safety._drown_stalls), (0, 0))
+        self.assertFalse(self.sim.write_calls)
+
+    def test_dry_bank_torch_grass_and_liquid_fire_blockers(self):
+        fluid = FluidPrimitive(self.ctx)
+        source = (4, 45, 1)
+        self.sim.fill(-1, 45, -1, 5, 45, 1, "stone")
+        self.sim.set_block(1, 46, 0, "torch")
+        self.sim.set_block(2, 46, 0, "short_grass")
+        plan = BucketSightPlan("READY", source, (3, 46, 0))
+        with patch.object(self.gw, "plan_liquid_interaction", return_value=plan):
+            self.assertEqual(fluid.approach_dry_bank(self.bb, source).status, "PROGRESSED")
+            self.assertEqual(self.bb.writes_this_tick, 1)
+            for hazard in ("lava", "fire", "water"):
+                self.sim.pos = [0.5, 46, 0.5]
+                self.observe()
+                self.sim.set_block(1, 46, 0, hazard)
+                self.gw.invalidate_unknown_radius("overworld", (1, 46, 0), radius=0)
+                self.assertEqual(fluid.approach_dry_bank(self.bb, source).reason, "no_dry_bank_path")
+                self.assertEqual(self.bb.writes_this_tick, 0)
+
+    def test_broken_original_pick_rebases_existing_replacement_and_finishes_cleanup(self):
+        task = MineResourceTask(self.ctx, self.cat, "diamond", 1)
+        self.bb.inventory_counts = {"iron_pickaxe": 1, "iron_ingot": 3, "stick": 2, "crafting_table": 1}
+        self.bb.inventory = {"items": [{"name": "iron_pickaxe", "durability": 3, "count": 1}]}
+        with patch.object(AcquireItemTask, "tick", autospec=True, return_value="RUNNING"):
+            task.on_tick(self.bb)
+            child = task._active_child
+            self.assertIsInstance(child, AcquireItemTask)
+            self.assertEqual((child.item, child.count), ("iron_pickaxe", 2))
+            self.bb.inventory_counts.pop("iron_pickaxe")
+            self.bb.inventory = {"items": []}
+            task.on_tick(self.bb)
+            self.assertIs(task._active_child, child)
+            self.assertEqual(child.count, 1)
+        self.bb.inventory_counts = {"iron_pickaxe": 1}
+        table = (1, 46, 0)
+        self.sim.set_block(*table, "crafting_table")
+        child._placed_table_pos = table
+        task.on_tick(self.bb)
+        self.assertEqual(self.sim.write_calls[-1][0], "dig")
+        self.assertFalse(any(ep == "craft" for ep, _ in self.sim.write_calls))
+
+    def test_exhausted_tunnel_accepts_other_vein_and_lava_descent_preserves_checkpoint(self):
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 1)
+        task._survey_ore = (6, 45, 1)
+        task._blocked_approaches = {(x, 46, 0) for x in (0, 1, 2)}
+        task._find_detour((0, 46, 0))
+        self.assertFalse(task._detour)
+        with patch.object(task, "_survey_nearby_ore", return_value=(-8, 44, 0)) as scan:
+            self.assertTrue(task._try_alternate_vein(self.bb, (0, 46, 0), ("iron_ore",), exhausted=True))
+            self.assertEqual(scan.call_args.kwargs["skip_vein"], (6, 45, 1))
+            self.assertEqual(task._survey_ore, (-8, 44, 0))
+        other = {"protected_treads": [[30, 19, 30]], "visited_air": [[30, 20, 30]]}
+        self.db.save_checkpoint("mine_trail", {"overworld": {"protected_treads": [[8, 37, 0]], "visited_air": []}, "the_nether": other})
+        lava = ApproachLavaSourceTask(self.ctx, self.cat, (5, 20, 0))
+        self.bb.inventory_counts = {"stone_pickaxe": 1}
+        lava._trail_dirty_steps = lava.TRAIL_CHECKPOINT_INTERVAL
+        with patch.object(lava, "_advance_tunnel_step", return_value="RUNNING"):
+            self.assertEqual(lava.on_tick(self.bb), "RUNNING")
+        checkpoint = self.db.load_checkpoint("mine_trail")
+        self.assertEqual(checkpoint["the_nether"], other)
+        for old_or_new in ([8, 37, 0], [0, 45, 0]):
+            self.assertIn(old_or_new, checkpoint["overworld"]["protected_treads"])

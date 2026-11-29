@@ -106,6 +106,10 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
                 client.login()
                 journal = PendingTransactionJournal(db)
                 rt = BTRuntime(VirtualWorldGateway(client, db=db), journal, enable_auto_sleep=False)
+                with mock.patch.object(client, "use_item", side_effect=APIError("missing_item", "item no longer held")):
+                    rt.tick_once()
+                    self.assertEqual(rt.bb.writes_this_tick, 1)
+                    self.assertEqual(rt.bb.active_branch, "LocalRecoveryBranch")
                 rt.tick_once()
                 self.assertEqual(rt.bb.last_action_outcome, "recovery_eat:cooked_mutton")
                 self.assertEqual(sim.food, 20)
@@ -410,6 +414,34 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
                                      for ep, args in sim.write_calls), 1)
             finally:
                 client.close()
+
+    def test_dig_with_a_malformed_response_envelope_freezes_and_is_sent_once(self) -> None:
+        from v2.bt import Blackboard
+        from v2.primitives import PrimitiveContext
+
+        for body in ([], {"result": {}}, {"ok": 1}):
+            sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+                db = UnifiedWorldDB.for_scope(td, srv.base_url, "WriteEnvelopeBot", "world")
+                client = MinecraftAgentClient(srv.base_url, "WriteEnvelopeBot", "pass")
+                try:
+                    client.login()
+                    target = (1, 64, 0)
+                    sim.set_block(*target, "dirt")
+                    journal = PendingTransactionJournal(db)
+                    bb = Blackboard()
+                    ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                    with mock.patch.object(requests.Response, "json", return_value=body):
+                        out = ctx.execute_write(bb, "dig", {"pos": list(target)},
+                                                lambda: client.dig(list(target)), unknown_center=target)
+                    self.assertEqual(out.status, "UNKNOWN")
+                    self.assertTrue(journal.has_pending_unknown())
+                    self.assertEqual(sim.block_name(*target), "air")
+                    self.assertEqual(bb.writes_this_tick, 1)
+                    self.assertEqual(sum(ep == "dig" for ep, _ in sim.write_calls), 1)
+                finally:
+                    client.close()
+                    db.close()
 
     def test_run_v2_session_retries_transient_not_ready_and_never_swallows_unknown(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))

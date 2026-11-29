@@ -132,16 +132,18 @@ class ContainerPrimitive:
         if not ops:
             return ActionOutcome("FAILED_LOCAL", "window/act", reason="nothing_to_load")
 
-        empty = bb.get("last_empty_furnace")
-        if empty is not None and empty[:2] == (bb.dimension, furnace_pos):
-            bb.set("last_empty_furnace", None, writer="smelt")
-        return self.ctx.execute_write(
+        loaded = self.ctx.execute_write(
             bb,
             "window/act",
             {"pos": list(furnace_pos), "ops": ops},
             lambda: self.ctx.client.window_act(list(furnace_pos), ops),
             unknown_center=furnace_pos,
         )
+        empty = bb.get("last_empty_furnace")
+        # A known rejection leaves the previous inspection valid. An unknown write may have loaded the furnace.
+        if loaded.status in {"OK", "UNKNOWN"} and empty is not None and empty[:2] == (bb.dimension, furnace_pos):
+            bb.set("last_empty_furnace", None, writer="smelt")
+        return loaded
 
     def harvest_furnace(self, bb: Blackboard, furnace_pos: Coord3, *, count: int = 64) -> ActionOutcome:
         """Take smelted output from furnace using exact upstream `{op: take, from: output}` schema."""

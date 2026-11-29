@@ -213,7 +213,7 @@ class CompetitionManager:
     def _has_uncompleted_executable(self) -> bool:
         return any(aid not in self.completed_ids and self.is_executable(aid) for aid in self.catalog)
 
-    def release_earliest_deferred(self, now: Optional[float] = None, *, force: bool = False) -> Optional[str]:
+    def release_earliest_deferred(self, now: Optional[float] = None, *, force: bool = False, eligible: Optional[set[str]] = None) -> Optional[str]:
         """Clear the earliest-expiring deferred entry when no selectable tasks remain (tie-breaking to core story/mining)."""
         ts = time.time() if now is None else float(now)
         if not force and self.selectable_tasks(now=ts):
@@ -221,7 +221,7 @@ class CompetitionManager:
         cands = [
             (aid, float(exp))
             for aid, exp in self.deferred_until.items()
-            if aid in self.catalog and aid not in self.completed_ids and self.is_executable(aid)
+            if (eligible is None or aid in eligible) and aid in self.catalog and aid not in self.completed_ids and self.is_executable(aid)
         ]
         if not cands:
             return None

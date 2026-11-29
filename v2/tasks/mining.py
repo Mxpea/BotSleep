@@ -209,7 +209,6 @@ class MineResourceTask(Task):
         self._steps_since_lava_scan: int = 0
         self._trail_loaded_dim: Optional[str] = None
         self._trail_dirty_steps: int = 0
-        self._hydrate_trail_from_db("overworld")
 
     def is_finished(self, bb: Blackboard) -> bool:
         return bb.inventory_counts.get(self.item, 0) >= self.count
@@ -266,15 +265,6 @@ class MineResourceTask(Task):
                     self.VISITED_AIR_MAX,
                 )
 
-    def _hydrate_trail_from_db(self, dimension: str) -> None:
-        db = self.ctx.gateway.db
-        if db is None or not hasattr(db, "load_checkpoint"):
-            return
-        cp = db.load_checkpoint("mine_trail")
-        if isinstance(cp, dict) and isinstance(cp.get(dimension), dict):
-            self._hydrate_trail_dict(cp.get(dimension))
-            self._trail_loaded_dim = dimension
-
     def _ensure_trail_loaded(self, bb: Blackboard) -> None:
         if self._trail_loaded_dim == bb.dimension:
             return
@@ -283,12 +273,16 @@ class MineResourceTask(Task):
             self._protected_tread_order.clear()
             self._visited_air.clear()
             self._visited_air_order.clear()
-        bb_state = bb.get("mine_trail_state")
-        dim_data = bb_state.get(bb.dimension) if isinstance(bb_state, dict) else None
+        raw = bb.get("mine_trail_state")
+        bb_state = raw if isinstance(raw, dict) else {}
+        if bb.dimension not in bb_state and self.ctx.gateway.db is not None:
+            saved = self.ctx.gateway.db.load_checkpoint("mine_trail")
+            if isinstance(saved, dict):
+                bb_state = {**saved, **bb_state}
+                bb.set("mine_trail_state", bb_state, writer=self.name)
+        dim_data = bb_state.get(bb.dimension)
         if isinstance(dim_data, dict):
             self._hydrate_trail_dict(dim_data)
-        else:
-            self._hydrate_trail_from_db(bb.dimension)
         self._trail_loaded_dim = bb.dimension
 
     def _sync_trail_to_bb_and_db(self, bb: Blackboard) -> None:
@@ -326,6 +320,7 @@ class MineResourceTask(Task):
         self._last_pos_cell = cur
 
     def _is_safe_to_dig(self, bb: Blackboard, cell: Coord3, *, allow_shallow_floor_water: bool = False) -> bool:
+        self._ensure_trail_loaded(bb)
         if cell in self._protected_treads:
             return False
         cx, cy, cz = cell
@@ -553,10 +548,10 @@ class MineResourceTask(Task):
                 max_dy=self.CLOSE_ORE_MAX_DY,
                 candidate_filter=lambda c: self._is_safe_to_dig(bb, c, allow_shallow_floor_water=False),
             )
-            if opp_coal.status in {"OK", "PROGRESSED"}:
-                return "RUNNING"
             if opp_coal.status == "UNKNOWN":
                 return "UNKNOWN"
+            if opp_coal.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                return "RUNNING"
         return None
 
     def has_local_gravel(self, bb: Blackboard) -> bool:
@@ -631,9 +626,9 @@ class MineResourceTask(Task):
         if dx or dz:
             self._dir_idx = max(range(len(self._dirs)), key=lambda i: self._dirs[i][0] * dx + self._dirs[i][1] * dz)
 
-    def _try_alternate_vein(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> bool:
+    def _try_alternate_vein(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str], *, exhausted: bool = False) -> bool:
         previous = self._survey_ore
-        if previous is None or origin in self._blocked_approaches or len(self._blocked_approaches) not in (2, 6):
+        if previous is None or (not exhausted and (origin in self._blocked_approaches or len(self._blocked_approaches) not in (2, 6))):
             return False
         target = self._survey_nearby_ore(bb, origin, block_types, skip_vein=previous)
         if target is None:
@@ -682,11 +677,12 @@ class MineResourceTask(Task):
         if abs(origin[0] - x) + abs(origin[2] - z) != 1 or abs(origin[1] - y) > 1:
             self._detour.clear()
             return None
-        out = self._nav.step_to(bb, (x + 0.5, float(y), z + 0.5), tolerance=0.6, avoid_block_breaking=lambda _: True)
+        out = self._nav.step_to(bb, (x + 0.5, float(y), z + 0.5), tolerance=0.35, avoid_block_breaking=lambda _: True)
         if out.status == "FAILED_LOCAL":
-            self._blocked_approaches.add(self._detour[-1])
+            if out.reason not in {"interrupted", "not_ready", "dead"}:
+                self._blocked_approaches.add(self._detour[-1])
             self._detour.clear()
-            return "NEEDS_AI"
+            return "RUNNING" if bb.writes_this_tick else None
         return "UNKNOWN" if out.status == "UNKNOWN" else "RUNNING"
 
     def _fill_level_gap(self, bb: Blackboard, origin: Coord3, dx: int, dz: int) -> Optional[str]:
@@ -792,12 +788,24 @@ class MineResourceTask(Task):
                         blocked_by_hazard = True
                         break
                     d_out = self._dig.dig_block(bb, cell, collect=is_target or clear_collect)
-                    return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
+                    if d_out.status != "FAILED_LOCAL":
+                        return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
+                    if d_out.reason not in {"interrupted", "not_ready", "dead"}:
+                        self._blocked_approaches.add(next_cell)
+                    if bb.writes_this_tick:
+                        return "RUNNING"
+                    blocked_by_hazard = True
+                    break
             if blocked_by_hazard:
                 self._dir_idx += 1
                 continue
-            n_out = self._nav.step_to(bb, (fx + dx + 0.5, step_y, fz + dz + 0.5), tolerance=0.6)
-            return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
+            n_out = self._nav.step_to(bb, (fx + dx + 0.5, step_y, fz + dz + 0.5), tolerance=0.35)
+            if n_out.status != "FAILED_LOCAL":
+                return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
+            if n_out.reason not in {"interrupted", "not_ready", "dead"}:
+                self._blocked_approaches.add(next_cell)
+            if bb.writes_this_tick:
+                return "RUNNING"
         return None
 
     def _select_in_place_replacement_pickaxe(self, bb: Blackboard, min_tier: str) -> Optional[str]:
@@ -860,6 +868,13 @@ class MineResourceTask(Task):
 
         # Clear any finished acquire child (e.g. after crafting table pickup)
         if isinstance(self._active_child, AcquireItemTask):
+            child = self._active_child
+            if child.item in PICKAXE_TIERS and child.count > 1:
+                # A worn pick may break before its replacement is ready.
+                have = bb.inventory_counts.get(child.item, 0)
+                if have < child.count:
+                    healthy = _pickaxe_effective_durability(bb, child.item) >= 25
+                    child.count = max(1, have if healthy else have + 1)
             if self._active_child.is_finished(bb):
                 self._clear_child(bb)
                 if bb.last_failure_reason == "dig:no_proper_tool":
@@ -1132,6 +1147,8 @@ class MineResourceTask(Task):
         detour_step = self._follow_detour(bb, (fx, fy, fz))
         if detour_step is not None:
             return detour_step
+        if self._try_alternate_vein(bb, (fx, fy, fz), gather.block_types, exhausted=True):
+            return "RUNNING"
         bb.last_failure_reason = "mine:all_directions_blocked"
         return "NEEDS_AI"
 
@@ -1152,6 +1169,7 @@ class ApproachLavaSourceTask(MineResourceTask):
         if not _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe"):
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_pickaxe", 1))
         fx, fy, fz = block_coord(bb.pos)
+        self._ensure_trail_loaded(bb)
         self._record_step_and_protect(fx, fy, fz)
         self._sync_trail_to_bb_and_db(bb)
         self._survey_ore = self.source

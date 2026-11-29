@@ -70,10 +70,11 @@ def update_island_recon(bb: Any, gateway: VirtualWorldGateway, *, now: Optional[
                 if abs(rp[0] - p[0]) + abs(rp[1] - p[1]) + abs(rp[2] - p[2]) <= 8.0 and row.get("dim") == dim:
                     row["pos"] = p
                     row["ts"] = ts
+                    row["id"] = ent.get("id")
                     deduped = True
                     break
         if not deduped:
-            rows.append({"dim": dim, "pos": p, "ts": ts})
+            rows.append({"dim": dim, "pos": p, "ts": ts, "id": ent.get("id")})
             if len(rows) > 4:
                 rows = rows[-4:]
             if name in _STATIC_LANDMARK_ENTITIES and gateway.db is not None:
@@ -94,6 +95,7 @@ class CompetitionSupervisor:
         self.started_mono: float = float(start_mono)
         self.last_progress_mono: float = float(start_mono)
         self.last_shelter_mono: Optional[float] = None
+        self.shelter_credited_seconds = 0.0
         self.last_inv_sig: Tuple[Tuple[str, int], ...] = ()
         self.last_completed: set[str] = set(comp_mgr.completed_ids)
         self.prepared_capabilities: Optional[set[str]] = None
@@ -109,6 +111,7 @@ class CompetitionSupervisor:
             self.started_mono = now
             self.last_progress_mono = now
             self.last_shelter_mono = None
+            self.shelter_credited_seconds = 0.0
             self.prepared_capabilities = None
             self.mining_depths.clear()
             self.descent_phase_used = False
@@ -121,10 +124,14 @@ class CompetitionSupervisor:
 
         # Charge the match clock normally while excluding verified shelter time from the task.
         sheltered = cur_id is not None and bb.get("in_sealed_burrow") and bb.last_action_outcome == "waiting_in_shelter"
+        shelter_budget = min(180.0, self.comp_mgr.get_timeout_seconds(cur_id)) if cur_id else 0.0
         if sheltered and self.last_shelter_mono is not None:
-            waited = max(0.0, now - self.last_shelter_mono)
+            waited = min(max(0.0, now - self.last_shelter_mono), shelter_budget - self.shelter_credited_seconds)
+            self.shelter_credited_seconds += waited
             self.started_mono += waited
             self.last_progress_mono = min(now, self.last_progress_mono + waited)
+        bb.set("shelter_wait_credit_exhausted", bool(cur_id) and self.shelter_credited_seconds >= shelter_budget,
+               writer="competition")
         self.last_shelter_mono = now if sheltered else None
 
         inv_sig = tuple(sorted((k, int(v)) for k, v in bb.inventory_counts.items() if v > 0))
@@ -152,7 +159,7 @@ class CompetitionSupervisor:
                             })
             spec = get_advancement_spec(self.active_id)
             if spec and spec.capabilities_req:
-                ready = CompetitionScheduler.owned_capabilities(bb, set()) & spec.capabilities_req
+                ready = CompetitionScheduler.owned_capabilities(bb, self.comp_mgr.completed_ids) & spec.capabilities_req
                 ready.update(item for item in _FLUID_TASK_SUPPLIES.get(self.active_id, ())
                              if bb.inventory_counts.get(item, 0) > 0)
                 if self.prepared_capabilities is None:
@@ -192,8 +199,9 @@ class CompetitionSupervisor:
             gained = (granted & active.capabilities_req) - (self.prepared_capabilities or set()) if active else set()
             if gained:
                 self.started_mono = now
-                if self.prepared_capabilities is not None:
-                    self.prepared_capabilities.update(gained)
+                if self.prepared_capabilities is None:
+                    self.prepared_capabilities = set()
+                self.prepared_capabilities.update(gained)
         if self.recorder:
             self.recorder.record("INFO", "v2.competition", "COMPETITION_SCORE", {
                 **self.comp_mgr.snapshot(),

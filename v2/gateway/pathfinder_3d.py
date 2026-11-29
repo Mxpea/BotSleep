@@ -117,10 +117,16 @@ class Pathfinder3D:
             gw.prefetch_blocks(dimension, probe_coords)
         else:
             unique = list(dict.fromkeys(probe_coords))
-            for offset in range(0, len(unique), 24):
-                gw.prefetch_blocks(dimension, unique[offset:offset + 24])
+            offset = 0
+            while offset < len(unique):
                 if should_interrupt():
                     return None
+                # Observe after a short first wave, then amortize steady-state round trips.
+                batch = unique[offset:offset + (24 if offset == 0 else 96)]
+                gw.prefetch_blocks(dimension, batch)
+                offset += len(batch)
+            if should_interrupt():
+                return None
 
         lazy_fetches = 0
 

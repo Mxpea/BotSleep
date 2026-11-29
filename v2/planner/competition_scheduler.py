@@ -167,12 +167,40 @@ class CompetitionScheduler:
         inv = bb.inventory_counts
         return _has_pickaxe_tier(inv, "iron_pickaxe") or inv.get("iron_ingot", 0) >= 4
 
+    def _requires_missing_string(self, requirements, inv, *, can_gather_wool: bool) -> bool:
+        stock = dict(inv)
+
+        def missing(item, count, ancestors):
+            available = min(count, stock.get(item, 0))
+            stock[item] = stock.get(item, 0) - available
+            count -= available
+            if count <= 0 or item in ancestors:
+                return False
+            if item == "string":
+                return True
+            if (item == "white_wool" and can_gather_wool) or item in self.catalogue.gathering or item in self.catalogue.smelting:
+                return False
+            recipe = self.catalogue.get_best_recipe(item, inv)
+            if not recipe:
+                return False
+            batches = math.ceil(count / recipe.output_count)
+            return any(missing(name, qty * batches, ancestors | {item}) for name, qty in recipe.ingredients.items())
+
+        return any(missing(item, count, set()) for item, count in requirements)
+
+    def release_eligible_deferred(self, bb: Blackboard) -> Optional[str]:
+        if not self.competition.deferred_until:
+            return None
+        candidates = self.select_top(bb, include_deferred=True, limit=len(self.competition.catalog))
+        return self.competition.release_earliest_deferred(force=True, eligible={c.item for c in candidates})
+
     def select_top(
         self,
         bb: Blackboard,
         *,
         corpse_cand: Any = None,
         limit: int = 5,
+        include_deferred: bool = False,
     ) -> List[Any]:
         HorizonCandidate = _horizon_candidate_cls()
         inv = bb.inventory_counts
@@ -187,14 +215,23 @@ class CompetitionScheduler:
         fail_counts = getattr(self.competition, "failure_counts", {})
         tod = int(bb.status.get("time_of_day", 1000)) % 24000
         is_night_or_rain = (12541 <= tod <= 23458) or bool(bb.status.get("is_raining"))
+        failed = bb.get("failed_combat_entities") or {}
+        now = time.time()
+
+        def reachable_mob(e):
+            pos = e.get("pos")
+            return (isinstance(pos, list) and len(pos) == 3 and abs(pos[1] - bb.pos[1]) <= 8
+                    and failed.get(e.get("id"), 0) <= now)
+
+        can_gather_wool = (tod < 12000 or any(n and it.endswith(("_sword", "_axe")) for it, n in inv.items())) and any(
+            e.get("name") == "sheep" and reachable_mob(e) for e in bb.entities)
         string_miss = bb.get("string_search_miss")
         string_unavailable = bool(
             string_miss and string_miss[0] == bb.dimension and dist3(bb.pos, string_miss[1]) <= 32.0
             and time.monotonic() - string_miss[2] < 120.0
-            and not any(e.get("name") in {"spider", "cave_spider"} and isinstance(e.get("pos"), list) and len(e["pos"]) == 3
-                        and abs(e["pos"][1] - bb.pos[1]) <= 8 for e in bb.entities)
+            and not any(e.get("name") in {"spider", "cave_spider"} and reachable_mob(e) for e in bb.entities)
         )
-        selectable = self.competition.selectable_tasks()
+        selectable = self.competition.selectable_tasks(now=math.inf) if include_deferred else self.competition.selectable_tasks()
         selectable_ids = {e.id for e in selectable}
         has_unfinished_ug_core = any(aid in selectable_ids for aid in _UNDERGROUND_CORE_REMAINING)
         if "stone_pick" not in caps and (
@@ -259,11 +296,7 @@ class CompetitionScheduler:
                 est_minutes = spec.base_minutes if spec else 1.0
             else:
                 req_items = spec.required_items if (spec and spec.required_items) else ((target, 1),)
-                if string_unavailable and any(
-                    inv.get(it, 0) < cnt and (recipe := self.catalogue.get_best_recipe(it, inv)) is not None
-                    and recipe.ingredients.get("string", 0) > inv.get("string", 0)
-                    for it, cnt in req_items
-                ):
+                if string_unavailable and self._requires_missing_string(req_items, inv, can_gather_wool=can_gather_wool):
                     continue
                 miss_steps = sum(max(0, self.catalogue.estimate_steps(it, cnt, inv)) for it, cnt in req_items)
                 step_est = max(1, miss_steps + max(0, entry.difficulty - 1) * 18)
