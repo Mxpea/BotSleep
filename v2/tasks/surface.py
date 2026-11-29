@@ -8,6 +8,7 @@ from v2.bt.blackboard import Blackboard
 from v2.domain import (
     AIR_BLOCKS,
     Coord3,
+    GRAVITY_BLOCKS,
     HAZARD_BLOCKS,
     LEAF_BLOCKS,
     LIQUID_BLOCKS,
@@ -185,7 +186,7 @@ class ReturnToSurfaceTask(Task):
         if target_ent is not None and (target_ent.name in _PROTECTED_SURFACE_BLOCKS or target_ent.name.endswith("_bed")):
             return None
         overhead = fetched.get((cx, cy + 1, cz))
-        if overhead is not None and (overhead.name in HAZARD_BLOCKS or overhead.name in LIQUID_BLOCKS):
+        if overhead is not None and overhead.name in GRAVITY_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
             return None
         if any((ent := fetched.get(c)) is not None and ent.name in HAZARD_BLOCKS for c in lateral):
             return None
@@ -217,10 +218,41 @@ class ReturnToSurfaceTask(Task):
             target_ent.name in _PROTECTED_SURFACE_BLOCKS or target_ent.name.endswith("_bed")
         ):
             return False
+        overhead = fetched.get((cx, cy + 1, cz))
+        if overhead is not None and overhead.name in GRAVITY_BLOCKS:
+            return False
         return not any(
             (ent := fetched.get(c)) is not None and (ent.name in HAZARD_BLOCKS or ent.name in LIQUID_BLOCKS)
             for c in probe
         )
+
+    def _step_out_from_under_gravel(self, bb: Blackboard, origin: Coord3) -> Optional[str]:
+        x, y, z = origin
+        cap = self.ctx.gateway.get_block(bb.dimension, (x, y + 3, z), allow_fetch=True)
+        if cap is None or cap.name not in GRAVITY_BLOCKS:
+            return None
+        for dx, dz in self._dirs:
+            sx, sz = x + dx, z + dz
+            cells = [(sx, h, sz) for h in range(y - 2, y + 4)]
+            terrain = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+            if any(terrain.get(c) is None for c in cells):
+                continue
+            for sy in (y, y - 1):
+                floor = terrain[(sx, sy - 1, sz)].name
+                if floor in NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
+                    continue
+                if any(terrain[(sx, h, sz)].name not in AIR_BLOCKS for h in range(sy, y + 2)):
+                    continue
+                cover = terrain[(sx, sy + 3, sz)].name
+                if cover in GRAVITY_BLOCKS | LIQUID_BLOCKS:
+                    continue
+                out = self._nav.step_to(bb, (sx + 0.5, float(sy), sz + 0.5),
+                                        tolerance=0.35, avoid_block_breaking=lambda _: True)
+                if out.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                    return "RUNNING"
+        return None
 
     def _staircase_opens_into_cave(self, bb: Blackboard, fx: int, fy: int, fz: int, dx: int, dz: int) -> bool:
         """Return True when upward 3-high staircase step breaks into a natural cavern or hazard."""
@@ -446,7 +478,16 @@ class ReturnToSurfaceTask(Task):
                     (fx + dx, fy + 1, fz + dz),
                 ]
                 floor_cell = (fx + dx, fy, fz + dz)
-                fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, clearance + [floor_cell], max_age=3.0)
+                next_roof = (fx + dx, fy + 3, fz + dz)
+                above_roof = (fx + dx, fy + 4, fz + dz)
+                fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, clearance + [floor_cell, next_roof, above_roof], max_age=3.0)
+                roof = fetched.get(next_roof)
+                covering = fetched.get(above_roof)
+                if (roof is not None and roof.name not in NON_SOLID_BLOCKS and covering is not None
+                        and covering.name in GRAVITY_BLOCKS | LIQUID_BLOCKS):
+                    # The next ascent would remove the cap while standing directly underneath.
+                    self._dir_idx += 1
+                    continue
 
                 blocked = False
                 for cell in clearance:
@@ -539,5 +580,8 @@ class ReturnToSurfaceTask(Task):
                     continue
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
 
+        retreat = self._step_out_from_under_gravel(bb, (fx, fy, fz))
+        if retreat is not None:
+            return retreat
         bb.last_failure_reason = "surface_escape:all_directions_blocked"
         return "NEEDS_AI"

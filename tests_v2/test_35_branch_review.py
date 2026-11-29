@@ -541,6 +541,34 @@ class TestBranchReview(unittest.TestCase):
                  for op in req["ops"] if op.get("item") == "raw_iron" and op.get("op") == "put"]
         self.assertEqual(loads, [4])
 
+    def test_surface_stair_turns_before_moving_under_submerged_gravel(self):
+        self.sim.pos = [1.5, 49, 0.5]
+        self.sim.fill(-4, 45, -5, 6, 56, 5, "stone")
+        self.sim.fill(1, 49, 0, 1, 51, 0, "air")
+        self.sim.fill(0, 50, 0, 0, 51, 0, "air")
+        self.sim.set_block(0, 52, 0, "diorite")
+        self.sim.set_block(0, 53, 0, "gravel")
+        self.sim.set_block(0, 54, 0, "water")
+        self.sim.give("iron_pickaxe", 1)
+        task = ReturnToSurfaceTask(self.ctx, target_y=56)
+        task._dir_idx = 2
+        for _ in range(12):
+            self.observe()
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            self.assertNotEqual(block_coord(self.sim.pos), (0, 50, 0))
+        self.assertGreater(self.sim.pos[1], 49)
+        self.assertEqual(self.sim.block_name(0, 52, 0), "diorite")
+        self.assertEqual(self.sim.block_name(0, 53, 0), "gravel")
+
+        self.sim.pos = [0.5, 50, 0.5]
+        self.observe()
+        task = ReturnToSurfaceTask(self.ctx)
+        self.assertFalse(task._is_safe_to_dig(self.bb, (0, 52, 0)))
+        with patch.object(task._nav, "step_to", return_value=ActionOutcome("PROGRESSED", "navigate")) as nav:
+            self.assertEqual(task._step_out_from_under_gravel(self.bb, (0, 50, 0)), "RUNNING")
+            self.assertEqual(nav.call_args.args[1], (1.5, 49.0, 0.5))
+
     def test_ascending_miner_keeps_the_roof_under_gravel_or_lava(self):
         self.sim.pos = [0.5, -26, 0.5]
         self.sim.fill(-3, -29, -3, 3, -19, 3, "deepslate")
