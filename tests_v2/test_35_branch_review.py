@@ -14,6 +14,7 @@ from v2.bt.branches.hard_safety import HardSafetyBranch
 from v2.bt.branches.local_recovery import LocalRecoveryBranch
 from v2.bt.kernel import Status
 from v2.bt.portable_stations import save_owned_station
+from v2.bt.runtime import BTRuntime
 from v2.bt.watchdog import LoopWatchdogNode
 from v2.domain import block_coord
 from v2.gateway import VirtualWorldGateway
@@ -534,6 +535,22 @@ class TestBranchReview(unittest.TestCase):
         self.sim.set_block(1, -28, 0, "lava")
         self.sim.give("stone_pickaxe", 1)
         self.sim.give("bucket", 1)
+
+    def test_close_creeper_uses_two_connected_dry_cells_on_a_mountain_ledge(self):
+        self.sim.pos = [0.5, 78, 0.5]
+        self.sim.fill(-10, 74, -10, 10, 82, 10, "air")
+        self.sim.fill(0, 77, -2, 0, 77, 0, "grass_block")
+        self.sim.add_entity(912, "creeper", (5.2, 78, 3.5), kind="hostile")
+        rt = BTRuntime(self.gw, self.ctx.journal, enable_auto_sleep=False)
+        rt.tick_once()
+        self.assertEqual(rt.bb.last_action_outcome, "safety_retreat:creeper")
+        self.assertEqual(self.sim.pos, [0.5, 78.0, -1.5])
+        self.assertEqual(rt.bb.writes_this_tick, 1)
+        self.sim.pos = [0.5, 78, 0.5]
+        self.sim.set_block(0, 78, -1, "seagrass")
+        self.gw.invalidate_unknown_radius("overworld", (0, 78, -1), radius=1)
+        self.observe()
+        self.assertIsNone(rt.hard_safety._short_level_retreat(self.bb, [(5.2, 78, 3.5)]))
 
     def test_lava_staircase_uses_another_source_at_the_reached_bank(self):
         self.sim.pos = [0.5, -54, 0.5]

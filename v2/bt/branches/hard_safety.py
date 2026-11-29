@@ -513,8 +513,9 @@ class HardSafetyBranch(Node):
         head = self.gateway.get_block(dimension, (cx, cy + 1, cz), allow_fetch=allow_fetch)
         if floor is None or floor.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS):
             return False
+        dry_space = PASS_THROUGH_BLOCKS - HAZARD_BLOCKS - {"kelp", "kelp_plant", "seagrass", "tall_seagrass", "bubble_column", "nether_portal"}
         for ent in (feet, head):
-            if ent is None or ent.name not in PASS_THROUGH_BLOCKS or ent.name in HAZARD_BLOCKS:
+            if ent is None or ent.name not in dry_space or str(ent.properties.get("waterlogged")).lower() == "true":
                 return False
         return True
 
@@ -574,6 +575,29 @@ class HardSafetyBranch(Node):
         return (cache.is_edge_blocked(bb.dimension, block_coord(bb.pos), destination)
                 or cache.is_blocked(bb.dimension, destination, "move_to")
                 or cache.is_blocked(bb.dimension, destination, "safety_retreat"))
+
+    def _short_level_retreat(
+        self, bb: Blackboard, dangers: Sequence[Tuple[float, float, float]],
+    ) -> Optional[Tuple[float, float, float]]:
+        """Follow a narrow ledge when two connected dry steps lead farther from the mobs."""
+        x, y, z = block_coord(bb.pos)
+        start_clearance = min(dist3(bb.pos, pos) for pos in dangers)
+        lanes = []
+        for dx, dz in ((0, -1), (0, 1), (1, 0), (-1, 0)):
+            first, last = (x + dx, y, z + dz), (x + 2 * dx, y, z + 2 * dz)
+            midpoint = (first[0] + .5, float(y), first[2] + .5)
+            dest = (last[0] + .5, float(y), last[2] + .5)
+            clearance = min(dist3(dest, pos) for pos in dangers)
+            if (clearance >= start_clearance + 1 and min(dist3(midpoint, pos) for pos in dangers) > start_clearance
+                    and not self._retreat_blocked(bb, last)):
+                lanes.append((clearance, first, last, dest))
+        cells = [(step[0], y + dy, step[2]) for _, first, last, _ in lanes
+                 for step in (first, last) for dy in (-1, 0, 1)]
+        self.gateway.prefetch_blocks(bb.dimension, cells)
+        for _, first, last, dest in sorted(lanes, reverse=True):
+            if all(self._is_dry_ground_cell(bb.dimension, c, allow_fetch=False) for c in (first, last)):
+                return dest
+        return None
 
     def _mine_stair_escape(self, bb: Blackboard) -> Optional[Tuple[float, float, float]]:
         """Verify a short escape along connected treads previously walked by the miner."""
@@ -734,6 +758,10 @@ class HardSafetyBranch(Node):
             direct = _probe_pass(retreat_step, (-2, -1, 0, 1, 2), (0, 1, -1), (0.0,))
             if direct is not None:
                 return direct[0], direct[1], direct[2], True
+            if creeper and fy >= 58 and d <= 8:
+                ledge = self._short_level_retreat(bb, all_threat_pos)
+                if ledge is not None:
+                    return ledge[0], ledge[1], ledge[2], True
             if creeper or urgent_melee:
                 short = _probe_pass(3.0, (-2, -1, 0, 1, 2), (0, 1, -1), (0.0, 45.0, -45.0))
                 if short is not None:
@@ -1487,7 +1515,8 @@ class HardSafetyBranch(Node):
         eid = int(threat.get("id", -1))
         d = dist3(bb.pos, threat["pos"])
         short_climb = ry is not None and ry >= bb.pos[1] + 1 and math.hypot(rx - bb.pos[0], rz - bb.pos[2]) < 3.5
-        move_range = 0.7 if short_climb or precise_cover else 1.5
+        short_level = ry == float(origin[1]) and math.hypot(rx - bb.pos[0], rz - bb.pos[2]) < 2.6
+        move_range = 0.7 if short_climb or short_level or precise_cover else 1.5
         move_payload: Dict[str, Any] = {"x": rx, "z": rz, "range": move_range, "timeout_ms": 2200, "stop_on": ["death"]}
         if ry is not None:
             move_payload["y"] = ry
