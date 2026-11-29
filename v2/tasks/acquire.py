@@ -1202,6 +1202,8 @@ class AcquireItemTask(Task):
         missing = self.count - have
 
         pickup = self._dig.approach_requested_drop(bb, self.item)
+        if pickup is None and self.item == "flint" and not bb.inventory_counts.get("gravel"):
+            pickup = self._dig.approach_requested_drop(bb, "gravel")
         if pickup is not None:
             if pickup.status == "UNKNOWN":
                 return "UNKNOWN"

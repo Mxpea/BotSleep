@@ -303,6 +303,40 @@ class TestBranchReview(unittest.TestCase):
             self.assertEqual(self.bb.writes_this_tick, 0)
             self.assertEqual(self.sim.block_name(0, -24, 0), "deepslate")
 
+    def test_flint_maker_recovers_loose_gravel_after_excavating_the_vein(self):
+        self.sim.pos = [0.5, -40, 0.5]
+        self.observe()
+        self.bb.entities = [{"id": 5, "name": "item", "item": "gravelx1", "pos": [2.5, -38, 0.5]}]
+        task = AcquireItemTask(self.ctx, self.cat, "flint", 1)
+        with patch.object(task._dig._nav, "step_to", return_value=ActionOutcome("PROGRESSED", "navigate")) as nav:
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            self.assertEqual(nav.call_args.args[1], (2.5, -38.0, 0.5))
+            self.bb.entities.append({"id": 6, "name": "item", "item": "flintx1", "pos": [3.5, -40, 0.5]})
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            self.assertEqual(nav.call_args.args[1], (3.5, -40.0, 0.5))
+
+    def test_finding_flint_climbs_a_checked_stair_to_high_gravel(self):
+        self.sim.pos = [0.5, -53, 0.5]
+        self.sim.fill(-3, -56, -3, 17, -33, 16, "deepslate")
+        self.sim.fill(0, -53, 0, 0, -52, 0, "air")
+        self.sim.fill(13, -38, 12, 14, -38, 12, "gravel")
+        self.sim.fill(13, -38, 13, 14, -37, 13, "air")
+        for item, n in (("stone_pickaxe", 2), ("birch_log", 5), ("cobblestone", 30),
+                        ("crafting_table", 1), ("stick", 4), ("torch", 5)):
+            self.sim.give(item, n)
+        task = AcquireItemTask(self.ctx, self.cat, "flint", 1)
+        heights = []
+        for _ in range(180):
+            self.observe()
+            status = task.tick(self.bb)
+            heights.append(self.bb.pos[1])
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            self.assertIn(status, ("RUNNING", "COMPLETED"))
+            if self.sim.inventory_counts.get("flint"):
+                break
+        self.assertGreaterEqual(max(heights), -40)
+        self.assertEqual(self.sim.inventory_counts.get("flint"), 1)
+
     def test_deep_miner_climbs_to_surveyed_iron_eight_blocks_above(self):
         self.sim.pos = [0.5, -26, 0.5]
         self.sim.fill(-4, -29, -4, 13, -12, 4, "deepslate")

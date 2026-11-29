@@ -559,7 +559,10 @@ class MineResourceTask(Task):
     def has_local_gravel(self, bb: Blackboard) -> bool:
         origin = block_coord(bb.pos)
         self._orient_tunnel_to_ore(bb, origin, ("gravel",))
-        return self._survey_ore is not None and dist3(origin, self._survey_ore) <= 12
+        if self._survey_ore is None:
+            return False
+        above = self._survey_ore[1] - origin[1] > self.CLOSE_ORE_MAX_DY
+        return dist3(origin, self._survey_ore) <= (24 if above and origin[1] < 0 else 12)
 
     def vein_behind_wall(self, bb: Blackboard, cell: Optional[Coord3] = None) -> bool:
         """A surveyed near vein behind rock is best reached by the active tunnel."""
@@ -599,9 +602,11 @@ class MineResourceTask(Task):
             lower_iron = self.item == "raw_iron" and max(-53, y - 10) <= ore[1] < y - 1
             lower_diamond = self.item == "diamond" and max(self.target_y - 1, y - 12) <= ore[1] < y - 1
             upper_iron = self.item == "raw_iron" and y < 0 and 0 < ore[1] - y <= 10
-            if not (level or lower_iron or lower_diamond or upper_iron):
+            upper_gravel = (self.item == "gravel" and y < 0 and self.CLOSE_ORE_MAX_DY < ore[1] - y
+                            and (ore[0], ore[2]) != (origin[0], origin[2]) and dist3(origin, ore) <= 24)
+            if not (level or lower_iron or lower_diamond or upper_iron or upper_gravel):
                 continue
-            climb = ore[1] - y if upper_iron else 0
+            climb = ore[1] - y if upper_iron or upper_gravel else 0
             cost = dist3(origin, ore) + 0.5 * max(0, y - ore[1] - 1, climb - 1)
             if ore == self._survey_ore:
                 cost -= 2.0
@@ -1128,10 +1133,13 @@ class MineResourceTask(Task):
         depth = self.target_y
         if self._survey_ore is not None:
             vein_landing = self._survey_ore[1] + 1
-            depth = max(self.target_y, vein_landing) if diamond_descent or iron_descent else min(self.target_y, vein_landing)
-        climb_to_iron = (self.item == "raw_iron" and self._survey_ore is not None
+            if self.item == "gravel":
+                depth = self._survey_ore[1]
+            else:
+                depth = max(self.target_y, vein_landing) if diamond_descent or iron_descent else min(self.target_y, vein_landing)
+        climb_to_vein = (self.item in {"raw_iron", "gravel"} and self._survey_ore is not None
                          and self._survey_ore[1] - fy > self.CLOSE_ORE_MAX_DY)
-        if fy > depth or climb_to_iron:
+        if fy > depth or climb_to_vein:
             for avoid_caves in cave_passes:
                 step_res = self._advance_tunnel_step(
                     bb,
@@ -1140,8 +1148,8 @@ class MineResourceTask(Task):
                     fz,
                     gather_types,
                     clear_collect,
-                    descending=not climb_to_iron,
-                    ascending=climb_to_iron,
+                    descending=not climb_to_vein,
+                    ascending=climb_to_vein,
                     avoid_caves=avoid_caves,
                 )
                 if step_res is not None:
