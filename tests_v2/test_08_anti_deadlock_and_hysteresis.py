@@ -381,24 +381,26 @@ class TestAntiDeadlockAndHysteresis(unittest.TestCase):
         sim.health = 14
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
             db = UnifiedWorldDB.for_scope(td, srv.base_url, "CanopyLedge", "w1")
-            self.addCleanup(db.close)
             client = MinecraftAgentClient(srv.base_url, "CanopyLedge", "pass")
-            self.addCleanup(client.close)
-            client.login()
-            rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
-            rt.tick_once()
-            self.assertEqual(sim.block_name(0, 75, 0), "birch_leaves")
-            self.assertEqual(rt.bb.last_action_outcome, "unstuck_l3_canopy_lateral_to_trunk")
-            self.assertLessEqual(rt.bb.writes_this_tick, 1)
-            self.assertEqual(rt.bb.status["health"], 14)
-            # Two unsuccessful moves to the same ledge switch to a short control pulse.
-            sim.pos = [.5, 76, .5]
-            rt.unstuck._canopy_stall_count = 1
-            rt.tick_once()
-            controls = [body for ep, body in sim.write_calls if ep == "control"]
-            self.assertAlmostEqual(controls[-1]["yaw"], -math.pi / 2)
-            self.assertTrue(controls[-1]["forward"])
-            self.assertEqual(controls[-1]["ms"], 180)
+            try:
+                client.login()
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                rt.tick_once()
+                self.assertEqual(sim.block_name(0, 75, 0), "birch_leaves")
+                self.assertEqual(rt.bb.last_action_outcome, "unstuck_l3_canopy_lateral_to_trunk")
+                self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual(rt.bb.status["health"], 14)
+                # Two unsuccessful moves to the same ledge switch to a short control pulse.
+                sim.pos = [.5, 76, .5]
+                rt.unstuck._canopy_stall_count = 1
+                rt.tick_once()
+                controls = [body for ep, body in sim.write_calls if ep == "control"]
+                self.assertAlmostEqual(controls[-1]["yaw"], -math.pi / 2)
+                self.assertTrue(controls[-1]["forward"])
+                self.assertEqual(controls[-1]["ms"], 180)
+            finally:
+                client.close()
+                db.close()
 
 
     def test_tall_canopy_leaf_roof_moves_to_trunk_not_corner_and_steps_down(self) -> None:

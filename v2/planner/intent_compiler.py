@@ -165,14 +165,28 @@ class IntentCompiler:
             if name == "force_exit_task":
                 return None, self.competition.force_exit_task(str(args.get("reason", "deferred")))
             if name == "end_competition":
+                rem = bb.get("competition_remaining_seconds")
                 res = self.competition.end_competition(
                     str(args.get("reason", "completed")),
-                    remaining_seconds=bb.get("competition_remaining_seconds"),
+                    remaining_seconds=rem,
                 )
-                if not res.get("ok") and not self.competition.selectable_tasks():
-                    released = self.release_eligible_deferred(bb)
-                    if released is not None:
-                        res = {**res, "released_deferred": released}
+                if not res.get("ok"):
+                    if not self.competition.selectable_tasks():
+                        released = self.release_eligible_deferred(bb)
+                        if released is not None:
+                            res = {**res, "released_deferred": released}
+                    if res.get("error") == "competition_time_remaining" and self.competition.unlimited:
+                        from v2.planner.competition_scheduler import CompetitionScheduler
+
+                        cands = CompetitionScheduler(self.catalogue, self.competition).select_top(
+                            bb, include_deferred=True, limit=1
+                        )
+                        if not cands:
+                            res = self.competition.end_competition(
+                                str(args.get("reason", "completed")),
+                                remaining_seconds=rem,
+                                force=True,
+                            )
                 return None, res
 
         if name == "run_goal":

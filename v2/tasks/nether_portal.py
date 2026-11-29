@@ -948,6 +948,8 @@ class EnterNetherTask(Task):
             yaw = math.atan2(bb.pos[0] - px - .5, bb.pos[2] - pz - .5)
             action = {"forward": True, "yaw": yaw, "ms": 320, "wait": True}
             out = self.ctx.execute_write(bb, "control", action, lambda: self.ctx.client.control(**action))
+        if out.status == "FAILED_LOCAL":
+            return "RUNNING" if bb.writes_this_tick >= 1 else None
         return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
 
     def _place_block_safe(self, bb: Blackboard, anchor: Coord3, cell: Coord3, *, allow_dirt: bool = False) -> str:
@@ -1190,6 +1192,9 @@ class EnterNetherTask(Task):
             for dy in range(-2, 5):
                 for dz in range(-2, 4):
                     protected.add((ax + dx, ay + dy, az + dz))
+        if isinstance(self._active_child, ApproachPortalWorksiteTask):
+            # Never block the worksite excavator from carving out its own gallery and water slots.
+            protected -= set(self._active_child._bay_cells) | set(self._active_child._water_slots)
         bb.set("protected_cells", protected, writer=self.name)
         site_stand = (anchor[0] + 0.5, float(anchor[1] - 1), anchor[2] + 2.5)
         # Only re-center to portal site if we wandered far away (never yank back while walking 8-18m to lava/water pools!)
@@ -1441,7 +1446,8 @@ class EnterNetherTask(Task):
             # Water spreading off an upper mold can briefly follow the miner down
             # the tunnel even after the source is safely back in its bucket.
             if (carrying_water and bb.status.get("in_water") and not bb.status.get("submerged")
-                    and time.monotonic() - self._quench_reclaimed_at < 12.0):
+                    and time.monotonic() - self._quench_reclaimed_at < 12.0
+                    and time.monotonic() >= float(bb.get("mining_shore_cooldown_until") or 0.0)):
                 bb.set("mining_shore_goal", (bb.dimension, bb.active_goal_name), writer=self.name)
                 bb.last_action_outcome = "portal:seeking_dry_lava_bank"
                 return "RUNNING"

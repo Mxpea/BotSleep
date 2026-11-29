@@ -383,21 +383,23 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
         sim.health = 11.3
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
             db = UnifiedWorldDB.for_scope(td, srv.base_url, "ClimbingSpider", "w1")
-            self.addCleanup(db.close)
             client = MinecraftAgentClient(srv.base_url, "ClimbingSpider", "pass")
-            self.addCleanup(client.close)
-            client.login()
-            rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
-            bb, safety = rt.bb, rt.hard_safety
-            bb.status = client.get_status()["result"]
-            spider = {"id": 81, "name": "spider", "pos": [4.5, 77, .5]}
-            bb.entities = [spider]
-            safety._retreat_path_fails[81] = 1
-            self.assertTrue(safety._try_exempt_walled_threat(bb, spider, 4, False, safety._is_los_occluded(bb, spider["pos"])))
-            self.assertIsNone(safety._find_actionable_threat(bb, recently_hurt=False))
-            spider["pos"] = [2.5, 78, -2.5]
-            self.assertEqual(safety._find_actionable_threat(bb, recently_hurt=False), spider)
-            self.assertNotIn(81, safety._exempt_threats)
+            try:
+                client.login()
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                bb, safety = rt.bb, rt.hard_safety
+                bb.status = client.get_status()["result"]
+                spider = {"id": 81, "name": "spider", "pos": [4.5, 77, .5]}
+                bb.entities = [spider]
+                safety._retreat_path_fails[81] = 1
+                self.assertTrue(safety._try_exempt_walled_threat(bb, spider, 4, False, safety._is_los_occluded(bb, spider["pos"])))
+                self.assertIsNone(safety._find_actionable_threat(bb, recently_hurt=False))
+                spider["pos"] = [2.5, 78, -2.5]
+                self.assertEqual(safety._find_actionable_threat(bb, recently_hurt=False), spider)
+                self.assertNotIn(81, safety._exempt_threats)
+            finally:
+                client.close()
+                db.close()
 
     def test_acquire_ore_skips_water_lava_adjacent_and_falls_back_on_stall(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 40.0, 0.5))

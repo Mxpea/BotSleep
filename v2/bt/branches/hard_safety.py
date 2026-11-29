@@ -1118,9 +1118,9 @@ class HardSafetyBranch(Node):
             bb.last_action_outcome = "safety_move_inside_burrow"
             target = {"x": nx + .5, "y": float(y), "z": nz + .5, "range": .35, "timeout_ms": 2000, "stop_on": ["hurt", "death"]}
             result, _, ok = self._write_action(bb, "move_to", target, lambda: self.gateway.client.move_to(**target))
-            if ok:
-                self._burrow_side_target = (bb.dimension, foot)
-            else:
+            # Track attempted side gallery target even on timeout in case the bot stepped into it before failing.
+            self._burrow_side_target = (bb.dimension, foot)
+            if not ok:
                 self._burrow_side_after = now + 12.0
             return result
         self._burrow_side_after = now + 12.0
@@ -1391,6 +1391,8 @@ class HardSafetyBranch(Node):
             safe_to_leave = not close_hostiles and (not is_night or (not recently_hurt and (in_side_gallery or bb.health >= 14.0)))
             if exposed or safe_to_leave:
                 reopened = None if exposed else self._reopen_burrow(bb)
+                if not exposed and (reopened == Status.FAILURE or (reopened is not None and bb.get("pending_frozen"))):
+                    return reopened
                 bb.set("in_sealed_burrow", False, writer=self.name)
                 bb.set("sealed_burrow_cap", None, writer=self.name)
                 bb.set("placed_burrow_roof", None, writer=self.name)

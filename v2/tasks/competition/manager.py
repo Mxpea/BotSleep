@@ -96,6 +96,8 @@ class CompetitionManager:
             self.failure_counts = {str(k): max(0, int(v)) for k, v in raw_fail.items() if isinstance(v, (int, float))}
         self.ended = bool(saved.get("ended", False))
         self.end_reason = str(saved.get("end_reason") or "")
+        if not self.unlimited and "unlimited" in saved:
+            self.unlimited = bool(saved.get("unlimited"))
 
     def sync_server_advancements(self, client: MinecraftAgentClient) -> Dict[str, Any]:
         """Server `/advancements` (`status == 'completed'`) is the ONLY scoring truth."""
@@ -250,16 +252,17 @@ class CompetitionManager:
                 rem_val = float(remaining_seconds)
             except (TypeError, ValueError):
                 rem_val = None
+        is_inf_remaining = rem_val is not None and math.isinf(rem_val) and rem_val > 0
         if (
             not self.allow_early_end
             and not force
-            and (self.unlimited or (rem_val is not None and math.isfinite(rem_val) and rem_val > 60.0))
+            and (self.unlimited or is_inf_remaining or (rem_val is not None and math.isfinite(rem_val) and rem_val > 60.0))
             and self._has_uncompleted_executable()
         ):
             return {
                 "ok": False,
                 "error": "competition_time_remaining",
-                "remaining_seconds": None if self.unlimited else round(rem_val, 1),
+                "remaining_seconds": None if (self.unlimited or is_inf_remaining) else round(rem_val, 1),
             }
         self.ended = True
         self.end_reason = reason
@@ -303,4 +306,5 @@ class CompetitionManager:
                 "failure_counts": self.failure_counts,
                 "ended": self.ended,
                 "end_reason": self.end_reason,
+                "unlimited": self.unlimited,
             })

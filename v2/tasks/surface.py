@@ -123,6 +123,8 @@ class ReturnToSurfaceTask(Task):
         self._surface_route_stalls: int = 0
         self._surface_route_last_pos: Optional[Tuple[float, float, float]] = None
         self._no_pick_hard_digs: int = 0
+        self._escape_pick_failed: bool = False
+        self._escape_catalogue: Optional[Any] = None
         self._open_pillar_stalls: int = 0
         self._open_pillar_last_y: Optional[int] = None
 
@@ -134,6 +136,7 @@ class ReturnToSurfaceTask(Task):
         self._surface_route_stalls = 0
         self._surface_route_last_pos = None
         self._no_pick_hard_digs = 0
+        self._escape_pick_failed = False
         self._open_pillar_stalls = 0
         self._open_pillar_last_y = None
         super().stop(bb)
@@ -143,6 +146,8 @@ class ReturnToSurfaceTask(Task):
         from v2.tasks.acquire import AcquireItemTask, convertible_planks
         from v2.tasks.catalogue import TaskCatalogue
 
+        if self._escape_pick_failed:
+            return None
         inv = bb.inventory_counts
         stone = any(inv.get(item, 0) >= 3 for item in ("cobblestone", "cobbled_deepslate", "blackstone"))
         planks = convertible_planks(inv)
@@ -163,7 +168,14 @@ class ReturnToSurfaceTask(Task):
             pick = "wooden_pickaxe"
         else:
             return None
-        return self.run_child(bb, AcquireItemTask(self.ctx, TaskCatalogue(), pick, 1))
+        if self._escape_catalogue is None:
+            self._escape_catalogue = TaskCatalogue()
+        res = self.run_child(bb, AcquireItemTask(self.ctx, self._escape_catalogue, pick, 1))
+        if res in {"FAILED_LOCAL", "NEEDS_AI"}:
+            self._clear_child(bb)
+            self._escape_pick_failed = True
+            return None
+        return res
 
     def _try_plug_water_cell(self, bb: Blackboard, cell: Coord3) -> Optional[str]:
         scaffold = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
@@ -241,7 +253,7 @@ class ReturnToSurfaceTask(Task):
                 floor = terrain[(sx, sy - 1, sz)].name
                 if floor in NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
                     continue
-                if any(terrain[(sx, h, sz)].name not in AIR_BLOCKS for h in range(sy, y + 2)):
+                if any(terrain[(sx, h, sz)].name not in AIR_BLOCKS for h in range(sy, min(y + 4, max(y + 2, sy + 3)))):
                     continue
                 cover = terrain[(sx, sy + 3, sz)].name
                 if cover in GRAVITY_BLOCKS | LIQUID_BLOCKS:

@@ -168,7 +168,7 @@ class FluidPrimitive:
             if out.status == "OK":
                 return ActionOutcome("PROGRESSED", "navigate", reason="reached_lava_bank")
             if out.status == "FAILED_LOCAL":
-                if out.reason in {"no_3d_path", "path_not_found"}:
+                if out.reason in {"no_3d_path", "path_not_found", "timeout"}:
                     gw.unreachable.record_blocked_edge(dim, here, stand)
                 if bb.writes_this_tick:
                     return ActionOutcome("PROGRESSED", out.action, reason=out.reason)

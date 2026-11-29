@@ -394,6 +394,7 @@ class PhysicalUnstuckBranch(Node):
         )
         if (
             out.status not in {"PROGRESSED", "REACHED", "UNKNOWN"}
+            and out.action_taken in {"none", "pathfinder_3d"}
             and fy < 58
             and str(bb.last_failure_reason or "") == "surface_escape:no_pickaxe"
             and self._l3_no_pick_digs < 2

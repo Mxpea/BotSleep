@@ -116,9 +116,10 @@ class GatherMobDropTask(Task):
             return "NEEDS_AI"
 
         # 1) Pick up any dropped item right nearby first
+        writes_before = bb.writes_this_tick
         drop_out = self._dig.pickup_pending_drop(bb)
-        if drop_out is not None and drop_out.status in {"OK", "PROGRESSED", "UNKNOWN"}:
-            return "UNKNOWN" if drop_out.status == "UNKNOWN" else "RUNNING"
+        if bb.writes_this_tick > writes_before or (drop_out is not None and drop_out.status in {"OK", "PROGRESSED", "UNKNOWN"}):
+            return "UNKNOWN" if (drop_out is not None and drop_out.status == "UNKNOWN") else "RUNNING"
 
         # 2) Safe cobweb harvest shortcut for string
         if self.item == "string":

@@ -51,6 +51,8 @@ def main(argv=None) -> int:
             raise ConfigError("--acknowledge-model-idle requires model survival mode")
         if args.unlimited and (config["agent"]["mode"] != "survival" or config["survival"]["objective"] != "competition"):
             raise ConfigError("--unlimited requires survival competition mode")
+        if args.unlimited and (args.max_steps is not None or args.once):
+            raise ConfigError("--unlimited cannot be combined with --max-steps or --once")
         if args.new_competition and (args.resume or config["survival"]["objective"] != "competition"):
             raise ConfigError("--new-competition requires competition mode and cannot be combined with --resume")
         if args.resume and config["agent"]["mode"] != "survival":

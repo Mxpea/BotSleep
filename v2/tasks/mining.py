@@ -1165,7 +1165,8 @@ class MineResourceTask(Task):
             if reuse_target is None and shaft is not None and dist3(bb.pos, shaft) <= 64.0:
                 reuse_target = shaft
             if reuse_target is not None:
-                if (entering_mouth and bb.status.get("in_water") and reuse_target[1] - fy >= 4):
+                if (entering_mouth and bb.status.get("in_water") and reuse_target[1] - fy >= 4
+                        and time.monotonic() >= float(bb.get("mining_shore_cooldown_until") or 0.0)):
                     # A high waypoint on the far hillside cannot serve as a swim landing.
                     bb.set("mining_shore_goal", (bb.dimension, bb.active_goal_name), writer=self.name)
                     bb.last_action_outcome = "mining:seeking_shore_before_shaft"
@@ -1298,6 +1299,10 @@ class ApproachPortalWorksiteTask(MineResourceTask):
                       if w in (-1, 2) or h in (1, 4)]
         self._bay_cells = deque(work_bay + return_lane + front_face + self._water_slots)
 
+    def stop(self, bb: Blackboard) -> None:
+        self._inside_worksite = False
+        super().stop(bb)
+
     def is_finished(self, bb: Blackboard) -> bool:
         return not self._bay_cells
 
@@ -1350,7 +1355,7 @@ class ApproachLavaSourceTask(MineResourceTask):
 
     def is_finished(self, bb: Blackboard) -> bool:
         x, y, z = self.source
-        return dist3(bb.pos, (x + 0.5, y + 0.85, z + 0.5)) <= 3.5
+        return abs(bb.pos[1] - self.target_y) <= 1.5 and dist3(bb.pos, (x + 0.5, y + 0.85, z + 0.5)) <= 3.5
 
     def on_tick(self, bb: Blackboard) -> str:
         if not _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe"):
@@ -1372,8 +1377,14 @@ class ApproachLavaSourceTask(MineResourceTask):
         if self.item == "gravel" and self._survey_ore is not None:
             progress_y = min(progress_y, self._survey_ore[1])
         bb.set("active_mining_level", (bb.tick_index, bb.dimension, self.item, fy, progress_y), writer=self.name)
-        for descending in ((True, False) if fy > self.target_y else (False,)):
-            step = self._advance_tunnel_step(bb, fx, fy, fz, set(), False, descending=descending, avoid_caves=False)
+        steps = (
+            ((True, False), (False, False))
+            if fy > self.target_y
+            else (((False, True), (False, False)) if fy < self.target_y else ((False, False),))
+        )
+        for descending, ascending in steps:
+            step = self._advance_tunnel_step(bb, fx, fy, fz, set(), False,
+                                            descending=descending, ascending=ascending, avoid_caves=False)
             if step is not None:
                 return step
         bb.last_failure_reason = "lava_bucket:no_safe_approach"

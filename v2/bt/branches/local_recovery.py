@@ -400,7 +400,7 @@ class LocalRecoveryBranch(Node):
             if block is None:
                 return
             if block.name != "crafting_table":
-                clear_owned_station(bb, self.gateway.db, "crafting_table", writer=self.name)
+                clear_owned_station(bb, self.gateway.db, "crafting_table", writer=self.name, shelter=True)
                 self._shelter_bench = None
                 return
             if (armed and not shield_recipe) or collect_only:
@@ -408,7 +408,7 @@ class LocalRecoveryBranch(Node):
                 res = self._write_action(bb, "dig", {"pos": list(pos), "collect": True}, lambda: self.gateway.client.dig(pos))
                 if res == Status.RUNNING and not bb.get("pending_frozen"):
                     self.gateway.write_through_dig(bb.dimension, pos)
-                    clear_owned_station(bb, self.gateway.db, "crafting_table", writer=self.name)
+                    clear_owned_station(bb, self.gateway.db, "crafting_table", writer=self.name, shelter=True)
                     self._shelter_bench = None
                 else:
                     self._shelter_craft_after = time.monotonic() + 60.0
@@ -433,7 +433,7 @@ class LocalRecoveryBranch(Node):
             if not log:
                 return
             item = log.removesuffix("_log") + "_planks"
-        if item == "stick" and sum(inv.get(p, 0) for p in PLANK_ITEMS) < 2:
+        if item == "stick" and not any(inv.get(p, 0) >= 2 for p in PLANK_ITEMS):
             log = pick_best_item(inv, sorted(LOG_BLOCKS))
             if not log:
                 return
@@ -581,8 +581,14 @@ class LocalRecoveryBranch(Node):
                 )
 
         owned = load_owned_stations(bb, self.gateway.db).get("crafting_table", {})
-        self._shelter_bench = tuple(owned["pos"]) if owned.get("shelter") and owned["dim"] == bb.dimension else None
-        if not in_water and bb.get("in_sealed_burrow") and bb.get("sealed_burrow_cap"):
+        self._shelter_bench = tuple(owned["pos"]) if owned.get("shelter") and owned.get("dim") == bb.dimension else None
+        if (
+            not in_water
+            and bb.get("in_sealed_burrow")
+            and bb.get("sealed_burrow_cap")
+            and not bb.get("shelter_wait_credit_exhausted")
+            and not bb.get("unstuck_needed")
+        ):
             bb.last_action_outcome = "waiting_in_shelter"
             self._prepare_shelter_workbench(bb)
             return Status.RUNNING
@@ -637,6 +643,8 @@ class LocalRecoveryBranch(Node):
                 if not critically_drowning and ((stalled_in_water and self._swim_consec >= 3) or (not needs_air and self._swim_consec >= 12)):
                     # Yield to PhysicalUnstuckBranch & lock LLM replanning until dry footing returns
                     self._swim_cooldown_until = now + 8.0
+                    bb.set("mining_shore_goal", None, writer=self.name)
+                    bb.set("mining_shore_cooldown_until", now + 8.0, writer=self.name)
                     self._swim_consec = 0
                     self._swim_anchor = None
                     bb.set("unstuck_needed", True, writer=self.name)

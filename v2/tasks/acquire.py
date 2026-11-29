@@ -679,6 +679,7 @@ class AcquireItemTask(Task):
         self._surface_wood_steps = 0
         self._surface_wood_highwater = -1
         self._failed_water_bank: Optional[Tuple[Coord3, float]] = None
+        self._water_exit_surface_y: Optional[int] = None
 
     def _replant_gravel(self, bb: Blackboard) -> ActionOutcome:
         out = self._place.place_near_player(bb, "gravel")
@@ -687,7 +688,7 @@ class AcquireItemTask(Task):
             # Keep the ordinary stall recovery available after a long dry streak.
             self._gravel_replants += 1
             bb.set("planted_gravel_for_flint", (bb.tick_index, bb.active_goal_name,
-                   bb.inventory_counts["gravel"]), writer=self.name)
+                   bb.inventory_counts.get("gravel", 0)), writer=self.name)
         return out
 
     def _should_pickup_placed_table(self, bb: Blackboard) -> bool:
@@ -734,7 +735,11 @@ class AcquireItemTask(Task):
         return "RUNNING"
 
     def is_finished(self, bb: Blackboard) -> bool:
-        return bb.inventory_counts.get(self.item, 0) >= self.count and not self._should_pickup_placed_table(bb)
+        return (
+            bb.inventory_counts.get(self.item, 0) >= self.count
+            and not self._should_pickup_placed_table(bb)
+            and (self._active_child is None or self._active_child.is_finished(bb))
+        )
 
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
@@ -749,6 +754,7 @@ class AcquireItemTask(Task):
         self._exhausted_trunks.clear()
         self._surface_wood_steps = 0
         self._surface_wood_highwater = -1
+        self._water_exit_surface_y = None
         super().stop(bb)
 
     def _acquire_liquid_bucket(self, bb: Blackboard, liquid_name: str) -> str:
@@ -760,6 +766,8 @@ class AcquireItemTask(Task):
         if approach is not None and dist3(bb.pos, approach.source) > 12:
             return self.run_child(bb, approach)
         surface_y = nearby_surface_height(bb, self.ctx.gateway) if liquid_name == "water" else 62
+        if liquid_name == "water" and self._water_exit_surface_y is not None:
+            surface_y = max(surface_y, self._water_exit_surface_y)
         underground_water = liquid_name == "water" and is_underground(bb, self.ctx.gateway, min_surface_y=surface_y)
         rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
@@ -781,6 +789,7 @@ class AcquireItemTask(Task):
             if closest[1] > bb.pos[1] and dist2_xz(bb.pos, closest) <= 16:
                 # A hillside pond also gives us an exit elevation when the old shaft mouth is unknown.
                 surface_y = max(surface_y, closest[1] + 1)
+                self._water_exit_surface_y = surface_y
                 underground_water = is_underground(bb, self.ctx.gateway, min_surface_y=surface_y)
         if approach is not None:
             # A staircase can reach another edge of the same pool first.

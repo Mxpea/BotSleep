@@ -219,6 +219,8 @@ class DigCollectPrimitive:
                             reason="drop_wall_cleared",
                             details={"pos": list(bcell), "drop": list(drop_pos)},
                         )
+                    if dig_out.status == "FAILED_LOCAL" and bb.writes_this_tick >= 1:
+                        return ActionOutcome("PROGRESSED", dig_out.action, reason=dig_out.reason, details=dig_out.details)
                     return dig_out
 
         return None
@@ -260,6 +262,8 @@ class DigCollectPrimitive:
 
         opening = self._clear_thin_drop_wall(bb, drop_pos)
         if opening is not None:
+            if opening.status == "FAILED_LOCAL" and bb.writes_this_tick >= 1:
+                return ActionOutcome("PROGRESSED", opening.action, reason=opening.reason, details=opening.details)
             return opening
 
         nav_out = self._nav.step_to(bb, drop_pos, tolerance=1.0, allow_floor_opening=True)
@@ -320,7 +324,8 @@ class DigCollectPrimitive:
 
         ore = self.ctx.gateway.peek_block(bb.dimension, target)
         if (collect and ore is not None and ore.name.endswith("_ore") and
-                (bb.status.get("submerged") or (bb.status.get("in_water") and bb.status.get("on_ground") is False))):
+                (bb.status.get("submerged") or (bb.status.get("in_water") and bb.status.get("on_ground") is False))
+                and time.monotonic() >= float(bb.get("mining_shore_cooldown_until") or 0.0)):
             bb.set("mining_shore_goal", (bb.dimension, bb.active_goal_name), writer="dig_collect")
             bb.last_action_outcome = "dig:seeking_dry_footing"
             return ActionOutcome("PROGRESSED", "dig", reason="seeking_dry_footing")

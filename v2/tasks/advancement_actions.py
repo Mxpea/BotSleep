@@ -103,6 +103,9 @@ class _AdvPluginBase(Task):
         return None
 
     def _ensure_placed_block(self, bb: Blackboard, block_name: str, *, radius: int = 12) -> Tuple[Optional[Coord3], Optional[str]]:
+        if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == block_name
+                and not self._active_child.is_finished(bb)):
+            return None, self.run_child(bb, self._active_child)
         if self._placed_pos is not None:
             ent = self.ctx.gateway.get_block(bb.dimension, self._placed_pos, allow_fetch=False)
             if ent is not None and ent.name == block_name:
@@ -169,6 +172,10 @@ class InteractBlockAdvTask(_AdvPluginBase):
         super().stop(bb)
 
     def _step_plant_seed(self, bb: Blackboard) -> str:
+        if (isinstance(self._active_child, AcquireItemTask)
+                and self._active_child.item in {"wheat_seeds", "wooden_hoe"}
+                and not self._active_child.is_finished(bb)):
+            return self.run_child(bb, self._active_child)
         seed = next((s for s in ("wheat_seeds", "carrot", "potato", "beetroot_seeds") if bb.inventory_counts.get(s, 0) >= 1), None)
         if seed is None:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "wheat_seeds", 1))
@@ -218,6 +225,9 @@ class InteractBlockAdvTask(_AdvPluginBase):
             return self._step_plant_seed(bb)
 
         if self.target == "sleep_in_bed":
+            if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "white_bed"
+                    and not self._active_child.is_finished(bb)):
+                return self.run_child(bb, self._active_child)
             bed_item = pick_best_item(bb.inventory_counts, BED_BLOCKS)
             placed_beds = self.ctx.gateway.scan_blocks(bb.dimension, list(BED_BLOCKS), radius=12, limit=2)
             if bed_item is None and not placed_beds:
@@ -272,6 +282,9 @@ class InteractBlockAdvTask(_AdvPluginBase):
             return "UNKNOWN" if out.status == "UNKNOWN" else ("COMPLETED" if out.status == "OK" else "RUNNING")
 
         if self.target == "wax_off":
+            if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "stone_axe"
+                    and not self._active_child.is_finished(bb)):
+                return self.run_child(bb, self._active_child)
             axe = next((a for a in ("diamond_axe", "iron_axe", "stone_axe", "wooden_axe") if bb.inventory_counts.get(a, 0) > 0), None)
             if axe is None:
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_axe", 1))
@@ -597,7 +610,7 @@ class CombatAndRangedAdvTask(_AdvPluginBase):
             return "NEEDS_AI"
 
         if self.target == "kill_a_mob":
-            if isinstance(self._active_child, AcquireItemTask) and bb.inventory_counts.get("stone_sword", 0):
+            if isinstance(self._active_child, AcquireItemTask) and not self._active_child.is_finished(bb):
                 return self.run_child(bb, self._active_child)
             if not any(k.endswith(("_sword", "_axe")) and v > 0 for k, v in bb.inventory_counts.items()):
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_sword", 1))
@@ -786,6 +799,9 @@ class WindowActionAdvTask(_AdvPluginBase):
             child = self._ensure_items(bb, (("lapis_lazuli", 1),))
             if child:
                 return child
+            if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "stone_pickaxe"
+                    and not self._active_child.is_finished(bb)):
+                return self.run_child(bb, self._active_child)
             gear = next(
                 (it for it in ("diamond_pickaxe", "iron_pickaxe", "iron_sword", "iron_boots", "stone_pickaxe", "stone_sword") if bb.inventory_counts.get(it, 0) > 0),
                 None,
@@ -832,6 +848,9 @@ class StructureBuildAdvTask(_AdvPluginBase):
             child = self._ensure_items(bb, (("iron_block", 4),))
             if child:
                 return child
+        if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "pumpkin"
+                and not self._active_child.is_finished(bb)):
+            return self.run_child(bb, self._active_child)
         if bb.inventory_counts.get("carved_pumpkin", 0) < 1 and self._part_idx < 4:
             if bb.inventory_counts.get("pumpkin", 0) > 0 and bb.inventory_counts.get("shears", 0) > 0:
                 pos, st = self._ensure_placed_block(bb, "pumpkin")
@@ -876,6 +895,9 @@ class StructureBuildAdvTask(_AdvPluginBase):
         ]
         while self._part_idx < len(blueprint):
             coord, item = blueprint[self._part_idx]
+            if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == item
+                    and not self._active_child.is_finished(bb)):
+                return self.run_child(bb, self._active_child)
             ent = self.ctx.gateway.get_block(bb.dimension, coord, allow_fetch=True)
             if ent is not None and ent.name == item:
                 self._part_idx += 1

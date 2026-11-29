@@ -91,7 +91,7 @@ class RecoverDeathDropTask(Task):
         if not isinstance(trail, dict) or not isinstance(trail.get(bb.dimension), dict):
             return set()
         return {(c[0], c[1] + 1, c[2]) for c in trail[bb.dimension].get("protected_treads", ())
-                if isinstance(c, (list, tuple)) and len(c) == 3} - self._blocked_treads
+                if isinstance(c, (list, tuple)) and len(c) == 3}
 
     @staticmethod
     def _nearby_tread(point, stands: set[Coord3]) -> Optional[Coord3]:
@@ -128,11 +128,14 @@ class RecoverDeathDropTask(Task):
 
     def _lower_tread(self, bb: Blackboard, drop_pos: List[float]) -> Optional[Coord3]:
         stands = self._trail_stands(bb)
-        start = self._nearby_tread(bb.pos, stands)
+        start = self._nearby_tread(bb.pos, stands - self._blocked_treads)
         if start is None or start != block_coord(bb.pos):
             return start
         path = self._trail_route(start, stands, drop_pos)
-        return path[min(len(path), 8) - 1] if path else None
+        candidates = [step for step in path[:8] if step not in self._blocked_treads]
+        if not candidates:
+            candidates = [step for step in path if step not in self._blocked_treads]
+        return candidates[-1] if candidates else None
 
     def on_tick(self, bb: Blackboard) -> str:
         drop = bb.get("active_corpse_drop")
@@ -229,7 +232,7 @@ class RecoverDeathDropTask(Task):
                     approaching_anchor = True
 
         tread = None
-        if self._via_anchor_done and dist3(bb.pos, drop_pos) > 6:
+        if (self._via_anchor_done or bb.pos[1] < 58.0) and dist3(bb.pos, drop_pos) > 6:
             tread = self._lower_tread(bb, drop_pos)
             if tread is not None:
                 nav_target = (tread[0] + 0.5, float(tread[1]), tread[2] + 0.5)
@@ -278,7 +281,8 @@ class NearbyDeathDropBranch(Node):
         deferred_distance = drop.get("deferred_distance")
         if deferred_distance is not None:
             distance = dist3(bb.pos, pos)
-            if distance > 24 or distance > deferred_distance - 5 or not _nearby_drop_items(bb.entities, pos):
+            needed = max(2.0, float(deferred_distance) - 5.0) if float(deferred_distance) > 6.0 else max(1.5, float(deferred_distance) - 1.5)
+            if distance > 24 or (distance > 4.0 and distance > needed) or not _nearby_drop_items(bb.entities, pos):
                 return Status.FAILURE
             drop.pop("deferred_distance")
             self.task.stop(bb)
