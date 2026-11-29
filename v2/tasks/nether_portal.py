@@ -1020,6 +1020,9 @@ class EnterNetherTask(Task):
                 if convertible_planks(inv) >= planks_needed:
                     return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "diamond_pickaxe", 1))
         has_any_bucket = any(inv.get(item, 0) for item in ("bucket", "water_bucket", "lava_bucket"))
+        if (not self._portal_complete_unlit and self._portal_anchor is None
+                and inv.get("lava_bucket") and inv.get("bucket") and not inv.get("water_bucket")):
+            return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "water_bucket", 1))
         if inv.get("flint_and_steel", 0) < 1:
             # Mine and smelt the three bucket ingots and one ignition ingot in the same trip.
             if not self._portal_complete_unlit and not has_any_bucket and _has_pickaxe_tier(inv, "stone_pickaxe"):

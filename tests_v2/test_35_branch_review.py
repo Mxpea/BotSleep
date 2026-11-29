@@ -256,6 +256,23 @@ class TestBranchReview(unittest.TestCase):
         self.assertIn("bucket", crafts)
         self.assertNotIn("iron_pickaxe", crafts)
 
+    def test_carrying_lava_fills_the_spare_bucket_before_leaving_water_for_flint(self):
+        self.sim.pos = [0.5, 65, 0.5]
+        self.sim.fill(-4, 64, -4, 4, 64, 4, "grass_block")
+        self.sim.set_block(2, 64, 0, "water")
+        for item in ("bucket", "lava_bucket", "stone_pickaxe", "iron_ingot"):
+            self.sim.give(item, 1)
+        task = EnterNetherTask(self.ctx, self.cat)
+        for _ in range(8):
+            self.observe()
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.inventory_counts.get("water_bucket"):
+                break
+        self.assertEqual(self.sim.inventory_counts.get("water_bucket"), 1)
+        self.assertEqual(self.sim.inventory_counts.get("lava_bucket"), 1)
+        self.assertIsNone(task._portal_anchor)
+
     def test_portal_mines_and_smelts_iron_for_both_missing_tools_in_one_batch(self):
         self.sim.pos = [0.5, 40, 0.5]
         self.sim.fill(-6, 36, -6, 6, 39, 6, "stone")
