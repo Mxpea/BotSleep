@@ -90,12 +90,31 @@ class LocalRecoveryBranch(Node):
         self._swim_consec: int = 0
         self._swim_anchor: Optional[Tuple[float, float, float]] = None
         self._swim_cooldown_until: float = 0.0
+        self._shore_goal: Optional[Coord3] = None
+        self._shore_scan_after = 0.0
         self._open_water_bearing_idx: int = 0
         self._open_water_bearing_steps: int = 0
         self._equip_cooldown_until: Dict[str, float] = {}
         self._bed_attempts: Dict[Coord3, int] = {}
         self._shelter_craft_after = 0.0
         self._shelter_bench: Optional[Coord3] = None
+
+    def _find_open_water_bank(self, bb: Blackboard) -> Optional[Coord3]:
+        """Find dry footing at the waterline beyond the local shore search."""
+        fx, fy, fz = block_coord(bb.pos)
+        for materials in (["grass_block", "mud"], ["sand", "red_sand", "gravel"]):
+            blocks = self.gateway.scan_blocks(bb.dimension, materials, radius=32, limit=24)
+            floors = [block_coord(row["pos"]) for row in blocks if row.get("pos")]
+            floors = sorted((c for c in floors if fy - 1 <= c[1] <= fy + 1),
+                            key=lambda c: (c[0] - fx) ** 2 + (c[2] - fz) ** 2)[:8]
+            clearance = [(x, y + dy, z) for x, y, z in floors for dy in (1, 2)]
+            fetched = self.gateway.prefetch_blocks(bb.dimension, clearance)
+            for x, y, z in floors:
+                if all((e := fetched.get((x, y + dy, z))) is not None
+                       and e.name in AIR_BLOCKS | {"short_grass", "tall_grass"}
+                       and str(e.properties.get("waterlogged")).lower() != "true" for dy in (1, 2)):
+                    return x, y + 1, z
+        return None
 
     def _pick_swim_target(self, bb: Blackboard) -> Tuple[float, float, float]:
         """Prefetch 5x3x5 (+headroom) around player and BFS for the nearest reachable standable dry shore cell."""
@@ -156,7 +175,16 @@ class LocalRecoveryBranch(Node):
                     visited.add(up)
                     queue.append(up)
 
-        if bool(bb.status.get("submerged")) or bb.oxygen < 16:
+        submerged = bool(bb.status.get("submerged"))
+        if submerged and (self._shore_goal is None or bb.oxygen <= 10 or fy < self._shore_goal[1] - 2):
+            return (bb.pos[0], bb.pos[1] + 2.0, bb.pos[2])
+        if self._shore_goal is None and self._swim_consec >= 2 and time.monotonic() >= self._shore_scan_after:
+            self._shore_scan_after = time.monotonic() + 20
+            self._shore_goal = self._find_open_water_bank(bb)
+        if self._shore_goal is not None:
+            x, y, z = self._shore_goal
+            return (x + .5, float(y), z + .5)
+        if bb.oxygen < 16:
             return (bb.pos[0], bb.pos[1] + 2.0, bb.pos[2])
         if self._open_water_bearing_steps >= 12:
             self._open_water_bearing_idx = (self._open_water_bearing_idx + 2) % len(_SHORE_BEARINGS)
@@ -565,6 +593,8 @@ class LocalRecoveryBranch(Node):
 
         # 2) Water shore buoyancy: escape drowning or do a bounded shore-hop without starving AI replan
         if not in_water:
+            self._shore_goal = None
+            self._shore_scan_after = 0.0
             self._swim_consec = 0
             self._swim_anchor = None
             self._open_water_bearing_steps = 0
@@ -580,7 +610,16 @@ class LocalRecoveryBranch(Node):
                     (self._swim_consec >= 2 and dist3(bb.pos, self._swim_anchor) < 1.2)
                     or (self._swim_consec >= 5 and dist3(bb.pos, self._swim_anchor) < 2.2)
                 )
+                if self._shore_goal is not None and self._swim_consec >= 12:
+                    x, y, z = self._shore_goal
+                    bank = (x + .5, float(y), z + .5)
+                    if dist3(self._swim_anchor, bank) - dist3(bb.pos, bank) >= 2.0:
+                        self._swim_consec = 0
+                        self._swim_anchor = bb.pos
+                    else:
+                        self._shore_goal = None
                 if stalled_in_water:
+                    self._shore_goal = None
                     dig_res = self._try_dig_swim_ceiling(bb)
                     if dig_res is not None:
                         if dig_res == Status.RUNNING:
