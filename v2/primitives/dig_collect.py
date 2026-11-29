@@ -278,6 +278,11 @@ class DigCollectPrimitive:
         key = (bb.dimension, target)
 
         ore = self.ctx.gateway.peek_block(bb.dimension, target)
+        if (collect and ore is not None and ore.name.endswith("_ore") and
+                (bb.status.get("submerged") or (bb.status.get("in_water") and bb.status.get("on_ground") is False))):
+            bb.set("mining_shore_goal", (bb.dimension, bb.active_goal_name), writer="dig_collect")
+            bb.last_action_outcome = "dig:seeking_dry_footing"
+            return ActionOutcome("PROGRESSED", "dig", reason="seeking_dry_footing")
         if (
             collect and eye_dist <= 4.4 and key not in self._ore_support_attempted
             and ore is not None and ore.name.endswith(("iron_ore", "diamond_ore"))

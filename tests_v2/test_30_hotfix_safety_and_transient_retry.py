@@ -31,6 +31,72 @@ from v2.tasks.competition import CompetitionManager
 
 
 class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
+    def test_floating_miner_swims_ashore_before_digging_dry_iron(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-3, 61, -3, 4, 61, 3, "stone")
+        sim.fill(-3, 62, -3, 0, 64, 3, "water")
+        sim.fill(1, 62, -3, 4, 64, 3, "stone")
+        sim.set_block(2, 65, 0, "iron_ore")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "SwimmingMiner", "w1")
+            client = MinecraftAgentClient(srv.base_url, "SwimmingMiner", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, PendingTransactionJournal(db))
+                rt = BTRuntime(gw, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "raw_iron", 1))
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "dig:seeking_dry_footing")
+                self.assertEqual(rt.bb.writes_this_tick, 0)
+                rt.tick_once()
+                self.assertTrue(rt.bb.last_action_outcome.startswith("recovery_swim:"))
+                self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual(sim.block_name(2, 65, 0), "iron_ore")
+                for _ in range(10):
+                    rt.tick_once()
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertEqual(rt.bb.inventory_counts.get("raw_iron"), 1)
+                self.assertIsNone(rt.bb.get("mining_shore_goal"))
+            finally:
+                client.close()
+                db.close()
+
+    def test_interrupted_iron_dig_reobserves_and_keeps_the_mounted_goal(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-2, 63, -2, 3, 63, 2, "stone")
+        ore = (1, 64, 0)
+        sim.set_block(*ore, "iron_ore")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "InterruptedMiner", "w1")
+            client = MinecraftAgentClient(srv.base_url, "InterruptedMiner", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, PendingTransactionJournal(db))
+                rt = BTRuntime(gw, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "raw_iron", 1))
+                with mock.patch.object(client, "dig", side_effect=APIError("interrupted", "hurt")) as dig:
+                    rt.tick_once()
+                    self.assertEqual(dig.call_count, 1)
+                self.assertEqual(rt.bb.goal_status, "RUNNING")
+                self.assertEqual(rt.bb.writes_this_tick, 1)
+                self.assertFalse(gw.unreachable.is_blocked("overworld", ore, "dig"))
+                self.assertIsNone(db.get_active_pending_tx())
+                for _ in range(4):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertEqual(rt.bb.goal_status, "COMPLETED")
+                self.assertEqual(rt.bb.inventory_counts["raw_iron"], 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_wounded_submerged_miner_swims_to_adjacent_air_before_losing_health(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 46, 0.5))
         sim.fill(-3, 43, -3, 3, 51, 3, "deepslate")

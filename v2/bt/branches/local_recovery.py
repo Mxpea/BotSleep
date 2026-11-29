@@ -516,6 +516,16 @@ class LocalRecoveryBranch(Node):
         st = bb.status
         in_water = bool(st.get("in_water") or st.get("submerged"))
         on_ground = bool(st.get("on_ground", False))
+        mining_shore = bb.get("mining_shore_goal")
+        if mining_shore is not None and mining_shore != (bb.dimension, bb.active_goal_name):
+            bb.set("mining_shore_goal", None, writer=self.name)
+            mining_shore = None
+        if mining_shore is not None and not in_water:
+            if st.get("on_ground") is False:
+                bb.last_action_outcome = "recovery_wait_for_shore_landing"
+                return Status.RUNNING
+            bb.set("mining_shore_goal", None, writer=self.name)
+            mining_shore = None
         if in_water:
             dry_streak = 0
             bb.set("last_wet_at", time.monotonic(), writer=self.name)
@@ -563,7 +573,7 @@ class LocalRecoveryBranch(Node):
             needs_air = bool(st.get("submerged")) or bb.oxygen < 16
             critically_drowning = bb.oxygen < 8
             now = time.monotonic()
-            if critically_drowning or (now >= self._swim_cooldown_until and (needs_air or not bb.active_goal_name)):
+            if critically_drowning or (now >= self._swim_cooldown_until and (needs_air or mining_shore or not bb.active_goal_name)):
                 if self._swim_anchor is None:
                     self._swim_anchor = bb.pos
                 stalled_in_water = (
