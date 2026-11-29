@@ -141,6 +141,7 @@ class HardSafetyBranch(Node):
         # Walled-threat & aquatic-retreat exemption / stall tracking
         self._retreat_path_fails: Dict[int, int] = {}
         self._exempt_threats: Dict[int, float] = {}
+        self._walled_positions: Dict[int, Tuple[Coord3, Coord3]] = {}
         self._pending_retreat_check: Optional[Tuple[int, Tuple[float, float, float], float]] = None
         self._retreat_blocked_eid: Optional[int] = None
         self._swim_retreat_stalls: Dict[int, int] = {}
@@ -237,10 +238,12 @@ class HardSafetyBranch(Node):
 
         if hurt:
             self._exempt_threats.clear()
+            self._walled_positions.clear()
         else:
             expired = [eid for eid, exp in self._exempt_threats.items() if exp <= now_mono]
             for eid in expired:
                 self._exempt_threats.pop(eid, None)
+                self._walled_positions.pop(eid, None)
 
         candidates: List[Tuple[float, Dict[str, Any]]] = []
         for ent in bb.entities:
@@ -253,7 +256,13 @@ class HardSafetyBranch(Node):
                 continue
             eid = int(ent.get("id", -1))
             if not hurt and eid in self._exempt_threats:
-                continue
+                previous = self._walled_positions.get(eid)
+                if previous is None or previous == (block_coord(bb.pos), block_coord(epos)):
+                    continue
+                # An opaque wall only covers the line between the two original
+                # positions. Reconsider a pursuer that has rounded or climbed it.
+                self._walled_positions.pop(eid, None)
+                self._exempt_threats.pop(eid, None)
             d3 = dist3((px, py, pz), epos)
             if d3 > max_radius:
                 continue
@@ -475,6 +484,7 @@ class HardSafetyBranch(Node):
         if eid < 0 or fails < (1 if d > 3.5 else 3):
             return False
         self._exempt_threats[eid] = time.monotonic() + 45.0
+        self._walled_positions[eid] = (block_coord(bb.pos), block_coord(threat["pos"]))
         self._retreat_path_fails.pop(eid, None)
         if self._retreat_blocked_eid == eid:
             self._retreat_blocked_eid = None
@@ -1100,6 +1110,7 @@ class HardSafetyBranch(Node):
         self._prev_health = bb.health
         if recently_hurt:
             self._exempt_threats.clear()
+            self._walled_positions.clear()
             self._retreat_path_fails.clear()
             self._pending_retreat_check = None
             self._retreat_blocked_eid = None
