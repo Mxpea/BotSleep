@@ -101,6 +101,8 @@ class CompetitionSupervisor:
         self.prepared_capabilities: Optional[set[str]] = None
         self.mining_depths: Dict[Tuple[str, str], Tuple[int, int]] = {}
         self.descent_phase_used = False
+        self.highest_surface_level: Optional[int] = None
+        self.surface_levels_gained = 0
 
     def step(self, rt: BTRuntime, client: MinecraftAgentClient, *, now_mono: Optional[float] = None) -> Optional[str]:
         now = time.monotonic() if now_mono is None else float(now_mono)
@@ -115,6 +117,8 @@ class CompetitionSupervisor:
             self.prepared_capabilities = None
             self.mining_depths.clear()
             self.descent_phase_used = False
+            self.highest_surface_level = None
+            self.surface_levels_gained = 0
             if cur_id is not None and self.recorder:
                 self.recorder.record("INFO", "v2.competition", "COMPETITION_SELECT", {
                     "task_id": cur_id,
@@ -141,6 +145,22 @@ class CompetitionSupervisor:
         self.last_inv_sig = inv_sig
 
         if self.active_id is not None and not bb.get("pending_frozen"):
+            ascent = bb.get("active_surface_level")
+            if self.comp_mgr.unlimited and ascent and ascent[0] == bb.tick_index:
+                height = ascent[1]
+                if self.highest_surface_level is None:
+                    self.highest_surface_level = height
+                elif height > self.highest_surface_level:
+                    self.highest_surface_level = height
+                    self.surface_levels_gained += 1
+                    self.last_progress_mono = now
+                    if self.surface_levels_gained == 16:
+                        self.started_mono = now
+                        self.surface_levels_gained = 0
+                        if self.recorder:
+                            self.recorder.record("INFO", "v2.competition", "SURFACE_ASCENT_PHASE", {
+                                "task_id": self.active_id, "y": height,
+                            })
             level = bb.get("active_mining_level")
             if level and level[0] == bb.tick_index:
                 _, dim, item, feet_y, target_y = level

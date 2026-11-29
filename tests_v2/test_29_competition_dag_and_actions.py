@@ -674,6 +674,38 @@ class TestCompetitionDagAndActions(unittest.TestCase):
         self.assertEqual(sup.started_mono, 55)
         self.assertEqual(sup.start_mono, 0)
 
+    def test_unlimited_surface_return_counts_distinct_grounded_height_records(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from v2.app import CompetitionSupervisor
+
+        aid = "minecraft:husbandry/tactical_fishing"
+        for unlimited in (False, True):
+            with self.subTest(unlimited=unlimited):
+                mgr = CompetitionManager(TaskCatalogue(), unlimited=unlimited)
+                mgr.select_task(aid)
+                sup = CompetitionSupervisor(mgr, start_mono=0)
+                rt = SimpleNamespace(bb=Blackboard(), goal_mount=Mock())
+                rt.bb.inventory_counts = {"bucket": 1}
+                for i in range(37):
+                    rt.bb.begin_tick()
+                    rt.bb.set("active_surface_level", (rt.bb.tick_index, 4 + i), writer="surface")
+                    result = sup.step(rt, None, now_mono=i * 7.3)
+                    if result:
+                        break
+                if not unlimited:
+                    self.assertEqual(result, f"timeout:{aid}")
+                    continue
+                self.assertIsNone(result)
+                self.assertEqual(sup.started_mono, 32 * 7.3)
+                for i in range(12):
+                    rt.bb.begin_tick()
+                    rt.bb.set("active_surface_level", (rt.bb.tick_index, 39 + i % 2), writer="surface")
+                    sup.step(rt, None, now_mono=270 + i)
+                self.assertEqual(sup.last_progress_mono, 36 * 7.3)
+                rt.bb.begin_tick()
+                self.assertEqual(sup.step(rt, None, now_mono=450), f"timeout:{aid}")
+
     def test_multi_bot_runner_and_workbench_competition_summary(self) -> None:
         from scripts.multi_bot_runner import build_bot_config
         from scripts.debug_workbench import summarize_competition_scores

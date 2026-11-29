@@ -273,6 +273,8 @@ class ReturnToSurfaceTask(Task):
 
     def on_tick(self, bb: Blackboard) -> str:
         height = min(block_coord(bb.pos)[1], self.target_y)
+        if bb.dimension == "overworld" and bb.status.get("on_ground") and bb.health > 0:
+            bb.set("active_surface_level", (bb.tick_index, height), writer=self.name)
         if self._credit_ascent and (self._highest_y is None or height > self._highest_y):
             if self._highest_y is not None:
                 # A solid staircase needs up to three clearance digs and a move per level.
