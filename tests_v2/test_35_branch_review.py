@@ -570,6 +570,32 @@ class TestBranchReview(unittest.TestCase):
             self.assertEqual(task.tick(self.bb), "RUNNING")
             self.assertEqual(nav.call_args.args[1], (3.5, -40.0, 0.5))
 
+    def test_flint_descends_to_gravel_below_the_mine_through_checked_steps(self):
+        self.sim.pos = [0.5, 7, 0.5]
+        self.sim.fill(-3, -22, -5, 18, 11, 6, "deepslate")
+        self.sim.fill(0, 7, 0, 0, 9, 0, "air")
+        self.sim.set_block(15, 7, 0, "gravel")
+        self.sim.set_block(16, 7, 0, "air")
+        self.sim.set_block(4, -6, 1, "gravel")
+        self.sim.set_block(4, -6, 2, "lava")
+        self.sim.set_block(4, -5, 1, "air")
+        self.sim.set_block(9, -19, -2, "gravel")
+        self.sim.set_block(9, -18, -2, "air")
+        for item, count in {"stone_pickaxe": 2, "coal": 7, "torch": 4, "cobblestone": 35,
+                            "birch_log": 2, "stick": 6, "crafting_table": 1}.items():
+            self.sim.give(item, count)
+        task = AcquireItemTask(self.ctx, self.cat, "flint", 1)
+        for _ in range(12):
+            self.observe()
+            self.assertEqual(task.tick(self.bb), "RUNNING")
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            self.assertIsInstance(task._active_child, MineResourceTask)
+            self.assertEqual(task._active_child._survey_ore, (9, -19, -2))
+            self.assertEqual(self.bb.get("active_mining_level")[-1], -19)
+        self.assertLess(self.sim.pos[1], 7)
+        self.assertEqual(self.sim.block_name(0, 6, 0), "deepslate")
+        self.assertEqual(self.sim.block_name(4, -6, 1), "gravel")
+
     def test_finding_flint_climbs_a_checked_stair_to_high_gravel(self):
         self.sim.pos = [0.5, -53, 0.5]
         self.sim.fill(-3, -56, -3, 17, -33, 16, "deepslate")

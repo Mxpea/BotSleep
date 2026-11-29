@@ -157,6 +157,7 @@ class MineResourceTask(Task):
 
     CLOSE_ORE_RADIUS = 5
     CLOSE_ORE_MAX_DY = 2.0
+    GRAVEL_SURVEY_RADIUS = 32
     OPPORTUNISTIC_ORE_RADIUS = 5
     TORCH_INTERVAL_STEPS = 8
     PROTECTED_TRAIL_MAX = 64
@@ -566,10 +567,16 @@ class MineResourceTask(Task):
     def has_local_gravel(self, bb: Blackboard) -> bool:
         origin = block_coord(bb.pos)
         self._orient_tunnel_to_ore(bb, origin, ("gravel",))
-        if self._survey_ore is None:
-            return False
-        above = self._survey_ore[1] - origin[1] > self.CLOSE_ORE_MAX_DY
-        return dist3(origin, self._survey_ore) <= (24 if above and origin[1] < 0 else 12)
+        return self._survey_ore is not None and self._gravel_within_tunneling_range(origin, self._survey_ore)
+
+    def _gravel_within_tunneling_range(self, origin: Coord3, gravel: Coord3) -> bool:
+        dy = gravel[1] - origin[1]
+        radius = 12
+        if dy < -1:
+            radius = self.GRAVEL_SURVEY_RADIUS
+        elif dy > self.CLOSE_ORE_MAX_DY and origin[1] < 0:
+            radius = 24
+        return dist3(origin, gravel) <= radius
 
     def vein_behind_wall(self, bb: Blackboard, cell: Optional[Coord3] = None) -> bool:
         """A surveyed near vein behind rock is best reached by the active tunnel."""
@@ -596,7 +603,8 @@ class MineResourceTask(Task):
             avoided.append(skip_vein)
         candidates = []
         y = origin[1]
-        for row in self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=24, limit=32):
+        radius = self.GRAVEL_SURVEY_RADIUS if self.item == "gravel" else 24
+        for row in self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=radius, limit=32):
             raw = row.get("pos")
             if not isinstance(raw, list) or len(raw) != 3:
                 continue
@@ -604,6 +612,8 @@ class MineResourceTask(Task):
             if any(dist3(ore, other) <= 4 for other in avoided):
                 continue
             if self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
+                continue
+            if self.item == "gravel" and not self._gravel_within_tunneling_range(origin, ore):
                 continue
             level = -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY
             # Follow a distant vein in the stone layers if a one-down,
@@ -614,8 +624,9 @@ class MineResourceTask(Task):
             lower_diamond = self.item == "diamond" and max(self.target_y - 1, y - 12) <= ore[1] < y - 1
             upper_iron = self.item == "raw_iron" and y < 0 and 0 < ore[1] - y <= 10
             upper_gravel = (self.item == "gravel" and y < 0 and self.CLOSE_ORE_MAX_DY < ore[1] - y
-                            and (ore[0], ore[2]) != (origin[0], origin[2]) and dist3(origin, ore) <= 24)
-            if not (level or lower_iron or lower_diamond or upper_iron or upper_gravel):
+                            and (ore[0], ore[2]) != (origin[0], origin[2]))
+            lower_gravel = self.item == "gravel" and ore[1] < y - 1
+            if not (level or lower_iron or lower_diamond or upper_iron or upper_gravel or lower_gravel):
                 continue
             climb = ore[1] - y if upper_iron or upper_gravel else 0
             cost = dist3(origin, ore) + 0.5 * max(0, y - ore[1] - 1, climb - 1)
@@ -1039,7 +1050,10 @@ class MineResourceTask(Task):
 
         self._update_mining_anchors(bb, fx, fy, fz)
         self._record_step_and_protect(fx, fy, fz)
-        bb.set("active_mining_level", (bb.tick_index, bb.dimension, self.item, fy, self.target_y), writer=self.name)
+        progress_y = self.target_y
+        if self.item == "gravel" and self._survey_ore is not None:
+            progress_y = min(progress_y, self._survey_ore[1])
+        bb.set("active_mining_level", (bb.tick_index, bb.dimension, self.item, fy, progress_y), writer=self.name)
         self._sync_trail_to_bb_and_db(bb)
         self._scan_opportunistic_lava_cave(bb, fy)
 
@@ -1299,7 +1313,10 @@ class ApproachLavaSourceTask(MineResourceTask):
             else:
                 sz += 6 if fz >= sz else -6
             self._survey_ore = (sx, sy, sz)
-        bb.set("active_mining_level", (bb.tick_index, bb.dimension, self.item, fy, self.target_y), writer=self.name)
+        progress_y = self.target_y
+        if self.item == "gravel" and self._survey_ore is not None:
+            progress_y = min(progress_y, self._survey_ore[1])
+        bb.set("active_mining_level", (bb.tick_index, bb.dimension, self.item, fy, progress_y), writer=self.name)
         for descending in ((True, False) if fy > self.target_y else (False,)):
             step = self._advance_tunnel_step(bb, fx, fy, fz, set(), False, descending=descending, avoid_caves=False)
             if step is not None:
