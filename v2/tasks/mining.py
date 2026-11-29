@@ -973,11 +973,19 @@ class MineResourceTask(Task):
             if qual_dur < 25 or no_proper_tool:
                 craft_pick = self._select_in_place_replacement_pickaxe(bb, min_tier)
                 if craft_pick is not None:
-                    return self.run_child(
-                        bb,
-                        AcquireItemTask(self.ctx, self.catalogue, craft_pick, inv.get(craft_pick, 0) + 1),
-                    )
-                return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+                    if no_proper_tool and inv.get(craft_pick, 0) >= 2 and qual_dur >= 25:
+                        # Already hold spare healthy pickaxes; clear stale no_proper_tool without crafting more.
+                        bb.last_failure_reason = ""
+                    else:
+                        res = self.run_child(
+                            bb,
+                            AcquireItemTask(self.ctx, self.catalogue, craft_pick, inv.get(craft_pick, 0) + 1),
+                        )
+                        if res == "COMPLETED" and bb.last_failure_reason == "dig:no_proper_tool":
+                            bb.last_failure_reason = ""
+                        return res
+                elif qual_dur < 25 or no_proper_tool:
+                    return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
 
         # 1) Ensure pickaxe tier (>= min_pickaxe, never downgrade iron_pickaxe -> stone_pickaxe!)
         if gather.min_pickaxe and not _has_pickaxe_tier(inv, gather.min_pickaxe):

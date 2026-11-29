@@ -31,7 +31,7 @@ from v2.tasks.advancement_actions import CombatAndRangedAdvTask
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
 from v2.tasks.corpse import NearbyDeathDropBranch, RecoverDeathDropTask
-from v2.tasks.mining import ApproachLavaSourceTask
+from v2.tasks.mining import ApproachLavaSourceTask, MineResourceTask
 from v2.tasks.mob_gather import GatherMobDropTask
 from v2.tasks.nether_portal import EnterNetherTask
 from v2.tasks.surface import ReturnToSurfaceTask
@@ -244,6 +244,46 @@ class TestAuditP0P1Fixes(unittest.TestCase):
         with patch.object(surf, "run_child", return_value="NEEDS_AI"):
             self.assertIsNone(surf._craft_escape_pick(self.bb))
         self.assertTrue(surf._escape_pick_failed)
+
+    def test_local_recovery_declutters_inventory_when_full_or_craft_blocked(self) -> None:
+        self.sim.give("rotten_flesh", 12)
+        self.sim.give("diorite", 77)
+        self.sim.give("cobblestone", 320)
+        self.sim.give("cobbled_deepslate", 256)
+        self._sync()
+        self.bb.last_failure_reason = "craft:inventory_full"
+        rec = LocalRecoveryBranch(self.gw, self.journal, enable_auto_sleep=False)
+
+        self.assertEqual(rec.update(self.bb), Status.RUNNING)
+        self.assertEqual(self.bb.writes_this_tick, 1)
+        self.assertEqual(self.sim.write_calls[-1], ("drop", {"item": "rotten_flesh", "count": 12}))
+        self.assertEqual(self.bb.last_failure_reason, "")
+
+        # Now test >33-slot pressure with only filler rock and excess cobble/deepslate left
+        self.bb.begin_tick()
+        self.bb.inventory_counts = dict(self.sim.inventory_counts)
+        self.bb.inventory = {"items": [{"name": "cobblestone", "count": 64}] * 34}
+        self.assertEqual(rec.update(self.bb), Status.RUNNING)
+        self.assertEqual(self.sim.write_calls[-1], ("drop", {"item": "diorite", "count": 64}))
+        self.assertGreaterEqual(
+            self.sim.inventory_counts.get("cobblestone", 0) + self.sim.inventory_counts.get("cobbled_deepslate", 0),
+            128,
+        )
+
+    def test_mining_no_proper_tool_clears_reason_and_does_not_spam_stone_pickaxes(self) -> None:
+        self.sim.pos = (0.5, 20.0, 0.5)
+        self.sim.give("stone_pickaxe", 2)
+        self.sim.give("cobblestone", 6)
+        self.sim.give("oak_planks", 8)
+        self.sim.give("stick", 4)
+        self._sync()
+        self.bb.last_failure_reason = "dig:no_proper_tool"
+        mine = MineResourceTask(self.ctx, self.cat, "raw_iron", 1, target_y=20)
+        with patch.object(mine, "_advance_tunnel_step", return_value="RUNNING"):
+            res = mine.on_tick(self.bb)
+        self.assertEqual(res, "RUNNING")
+        self.assertEqual(self.bb.last_failure_reason, "")
+        self.assertIsNone(mine._active_child)
 
 
 if __name__ == "__main__":

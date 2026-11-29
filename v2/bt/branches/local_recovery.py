@@ -57,6 +57,31 @@ _CARDINAL_OFFSETS_2D: Tuple[Tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0
 _CARDINAL_OFFSETS_3D: Tuple[Coord3, ...] = (
     (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
 )
+_DECLUTTER_TRASH_ITEMS: Tuple[str, ...] = (
+    "rotten_flesh", "poisonous_potato", "spider_eye", "leaf_litter", "dead_bush",
+    "short_grass", "tall_grass", "fern", "dandelion", "poppy", "blue_orchid", "allium",
+    "azure_bluet", "oxeye_daisy", "cornflower", "lily_of_the_valley", "pink_petals",
+    "wildflowers", "lilac", "rose_bush", "peony", "sunflower", "cactus", "kelp",
+    "seagrass", "vine", "moss_carpet", "moss_block", "pointed_dripstone",
+    "snowball", "egg", "ink_sac",
+)
+_DECLUTTER_FILLER_ROCK: Tuple[str, ...] = (
+    "diorite", "granite", "andesite", "tuff", "calcite", "dripstone_block",
+    "netherrack", "basalt", "blackstone", "sandstone", "red_sandstone",
+    "clay_ball", "mud", "terracotta", "deepslate",
+)
+_DECLUTTER_BULK_RESERVES: Tuple[Tuple[str, int], ...] = (
+    ("wheat_seeds", 8),
+    ("feather", 16),
+    ("raw_copper", 16),
+    ("redstone", 16),
+    ("lapis_lazuli", 16),
+    ("flint", 8),
+    ("dirt", 32),
+    ("coarse_dirt", 16),
+    ("sand", 32),
+    ("red_sand", 16),
+)
 
 
 class LocalRecoveryBranch(Node):
@@ -95,9 +120,83 @@ class LocalRecoveryBranch(Node):
         self._open_water_bearing_idx: int = 0
         self._open_water_bearing_steps: int = 0
         self._equip_cooldown_until: Dict[str, float] = {}
+        self._drop_cooldown_until: Dict[str, float] = {}
         self._bed_attempts: Dict[Coord3, int] = {}
         self._shelter_craft_after = 0.0
         self._shelter_bench: Optional[Coord3] = None
+
+    def stop(self, bb: Blackboard) -> None:
+        self._drop_cooldown_until.clear()
+        super().stop(bb)
+
+    def _pick_declutter_drop(self, bb: Blackboard, now: float) -> Optional[Tuple[str, int]]:
+        """Choose one trash/surplus stack to drop when slots are nearly full or crafting hit inventory_full."""
+        inv = bb.inventory_counts
+        raw_items = bb.inventory.get("items") if isinstance(bb.inventory.get("items"), list) else ()
+        occupied_slots = max(
+            len(raw_items),
+            sum((int(v) + 63) // 64 for v in inv.values() if int(v) > 0),
+        )
+        inv_full_err = str(bb.last_failure_reason or "").endswith(":inventory_full")
+        if occupied_slots < 33 and not inv_full_err:
+            return None
+
+        def _ready(name: str) -> bool:
+            return inv.get(name, 0) > 0 and now >= self._drop_cooldown_until.get(name, 0.0)
+
+        for item in _DECLUTTER_TRASH_ITEMS:
+            if _ready(item):
+                return item, min(64, int(inv[item]))
+
+        for item in _DECLUTTER_FILLER_ROCK:
+            if _ready(item):
+                return item, min(64, int(inv[item]))
+
+        gravel_keep = 32 if (inv.get("flint_and_steel", 0) > 0 or inv.get("flint", 0) >= 2) else 64
+        if _ready("gravel") and inv["gravel"] > gravel_keep:
+            return "gravel", min(64, int(inv["gravel"]) - gravel_keep)
+
+        for item, keep in _DECLUTTER_BULK_RESERVES:
+            if _ready(item) and inv[item] > keep:
+                return item, min(64, int(inv[item]) - keep)
+
+        for item in sorted(inv):
+            if item.endswith("_sapling") and _ready(item) and inv[item] > 2:
+                return item, min(64, int(inv[item]) - 2)
+
+        cobble = int(inv.get("cobblestone", 0))
+        deepslate = int(inv.get("cobbled_deepslate", 0))
+        if cobble + deepslate > 192:
+            if _ready("cobbled_deepslate") and deepslate > 64:
+                return "cobbled_deepslate", min(64, deepslate - 64)
+            if _ready("cobblestone") and cobble > 128:
+                return "cobblestone", min(64, cobble - 128)
+
+        if _ready("stone_pickaxe") and inv["stone_pickaxe"] > 3:
+            return "stone_pickaxe", 1
+        if _ready("wooden_pickaxe") and any(inv.get(t, 0) >= 1 for t in ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe")):
+            return "wooden_pickaxe", 1
+        if _ready("wooden_sword") and any(inv.get(t, 0) >= 1 for t in ("stone_sword", "iron_sword", "diamond_sword")):
+            return "wooden_sword", 1
+        return None
+
+    def _try_declutter_inventory(self, bb: Blackboard) -> Optional[Status]:
+        now = time.monotonic()
+        choice = self._pick_declutter_drop(bb, now)
+        if choice is None:
+            return None
+        item, cnt = choice
+        self._drop_cooldown_until[item] = now + 15.0
+        bb.last_action_outcome = f"recovery_declutter:{item}x{cnt}"
+        res = self._write_action(
+            bb,
+            "drop",
+            {"item": item, "count": cnt},
+            lambda _i=item, _c=cnt: self.gateway.client.drop(_i, _c),
+        )
+        if res == Status.RUNNING and not bb.get("pending_frozen") and str(bb.last_failure_reason or "").endswith(":inventory_full"):
+            bb.last_failure_reason = ""
+        return res
 
     def _find_open_water_bank(self, bb: Blackboard) -> Optional[Coord3]:
         """Find dry footing at the waterline beyond the local shore search."""
@@ -589,6 +688,10 @@ class LocalRecoveryBranch(Node):
             and not bb.get("shelter_wait_credit_exhausted")
             and not bb.get("unstuck_needed")
         ):
+            if str(bb.last_failure_reason or "").endswith(":inventory_full"):
+                declutter_res = self._try_declutter_inventory(bb)
+                if declutter_res is not None:
+                    return declutter_res
             bb.last_action_outcome = "waiting_in_shelter"
             self._prepare_shelter_workbench(bb)
             return Status.RUNNING
@@ -596,6 +699,10 @@ class LocalRecoveryBranch(Node):
             self._prepare_shelter_workbench(bb, collect_only=True)
             if bb.writes_this_tick:
                 return Status.RUNNING
+        if not in_water:
+            declutter_res = self._try_declutter_inventory(bb)
+            if declutter_res is not None:
+                return declutter_res
 
         # 2) Water shore buoyancy: escape drowning or do a bounded shore-hop without starving AI replan
         if not in_water:
