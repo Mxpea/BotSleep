@@ -47,6 +47,42 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_dry_iron_ledge_only_seals_an_isolated_water_face(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 21, 0.5))
+        sim.fill(-3, 18, -3, 4, 25, 4, "stone")
+        sim.fill(0, 21, 0, 1, 22, 0, "air")
+        sim.set_block(2, 21, 0, "iron_ore")
+        sim.set_block(2, 21, 1, "water")
+        sim.give("cobblestone", 8)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "WetIron", "w1")
+            client = MinecraftAgentClient(srv.base_url, "WetIron", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                rt.tick_once()
+                bb = rt.bb
+                bb.status.update(on_ground=True, in_water=False)
+                task = MineResourceTask(PrimitiveContext(gw, journal), TaskCatalogue(), "raw_iron", 1)
+                ore = ["iron_ore"]
+                for neighbor in ("water", "lava"):
+                    sim.set_block(2, 22, 0, neighbor)
+                    gw.invalidate_unknown_radius(bb.dimension, (2, 22, 0), 1)
+                    self.assertIsNone(task._seal_ore_water_face(bb, ore))
+                sim.set_block(2, 22, 0, "stone")
+                gw.invalidate_unknown_radius(bb.dimension, (2, 22, 0), 1)
+                self.assertEqual(task._seal_ore_water_face(bb, ore), "RUNNING")
+                self.assertEqual(bb.writes_this_tick, 1)
+                self.assertEqual(sim.block_name(2, 21, 1), "cobblestone")
+                self.assertEqual(sim.block_name(2, 21, 0), "iron_ore")
+                self.assertTrue(task._is_safe_to_dig(bb, (2, 21, 0)))
+            finally:
+                client.close()
+                db.close()
+
     def test_worn_iron_pick_reaches_surveyed_diamonds_before_making_a_spare(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 0, 0.5))
         sim.fill(-4, -5, -5, 12, 5, 5, "deepslate")

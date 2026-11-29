@@ -509,6 +509,40 @@ class MineResourceTask(Task):
             return "RUNNING"
         return "FAILED_WRITE" if bb.writes_this_tick >= 1 else None
 
+    def _seal_ore_water_face(self, bb: Blackboard, block_types: Sequence[str]) -> Optional[str]:
+        """Close a single water inlet before mining an ore from a dry ledge."""
+        if (self.item != "raw_iron" or not bb.status.get("on_ground") or bb.status.get("in_water")
+                or not pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)):
+            return None
+        feet = block_coord(bb.pos)
+        eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
+        protected = self._protected_treads | set(bb.get("protected_cells") or ())
+        for row in self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=self.CLOSE_ORE_RADIUS, limit=64):
+            pos = row.get("pos")
+            if not isinstance(pos, list) or len(pos) != 3:
+                continue
+            x, y, z = ore = tuple(int(v) for v in pos)
+            if ore in protected or abs(y - feet[1]) > 1 or dist3(eye, (x + .5, y + .5, z + .5)) > 4.4:
+                continue
+            faces = [(x + dx, y, z + dz) for dx, dz in self._dirs] + [(x, y - 1, z), (x, y + 1, z)]
+            blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, [ore, *faces], max_age=2.0)
+            if not blocks.get(ore) or blocks[ore].name not in block_types:
+                continue
+            if any((b := blocks.get(c)) is None or b.name in HAZARD_BLOCKS
+                   or str(b.properties.get("waterlogged")).lower() == "true" for c in faces):
+                continue
+            if blocks[(x, y + 1, z)].name in GRAVITY_BLOCKS:
+                continue
+            wet = [c for c in faces if blocks[c].name in WATER_BLOCKS]
+            if len(wet) != 1 or wet[0] in protected or wet[0] == (x, y - 1, z):
+                continue
+            if dist3(eye, tuple(v + .5 for v in wet[0])) > 4.4:
+                continue
+            result = self._try_plug_water_cell(bb, wet[0])
+            if result is not None:
+                return "RUNNING" if result == "FAILED_WRITE" else result
+        return None
+
     def _update_mining_anchors(self, bb: Blackboard, fx: int, fy: int, fz: int) -> None:
         db = self.ctx.gateway.db
         if fy >= 58:
@@ -1077,6 +1111,10 @@ class MineResourceTask(Task):
             return "UNKNOWN"
         if bb.writes_this_tick >= 1:
             return "RUNNING"
+
+        seal = self._seal_ore_water_face(bb, gather.block_types)
+        if seal is not None:
+            return seal
 
         opp = self._mine_opportunistic_ores(bb, fy)
         if opp is not None:
