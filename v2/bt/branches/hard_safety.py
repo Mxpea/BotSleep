@@ -1059,8 +1059,14 @@ class HardSafetyBranch(Node):
             return min(dist3((x + .5 + dx, float(y), z + .5 + dz), mob) for mob in mobs)
 
         for dx, dz in sorted(directions, key=separation, reverse=True):
-            if separation((dx, dz)) <= clearance:
-                continue
+            first_clearance = separation((dx, dz))
+            length = 2 if first_clearance <= self.threat_radius else 1
+            if first_clearance <= clearance:
+                # An enclosed passage can run across the mob's bearing before it leads away.
+                projected = [separation((i * dx, i * dz)) for i in (1, 2, 3, 4)]
+                if min(projected) < max(5.0, clearance - .4) or projected[-1] <= clearance:
+                    continue
+                length = 4
             nx, nz = x + dx, z + dz
             foot, head = (nx, y, nz), (nx, y + 1, nz)
             protected = bb.get("protected_cells") or ()
@@ -1071,8 +1077,7 @@ class HardSafetyBranch(Node):
                 walls.extend(((wx, y, wz), (wx, y + 1, wz)))
             # A single pocket close to the mob can trap the miner beside unstable gravel.
             # Check that the next length of gallery can also be opened before entering it.
-            if separation((dx, dz)) <= self.threat_radius:
-                walls.extend([(cx + dx, cy, cz + dz) for cx, cy, cz in walls])
+            walls = [(cx + i * dx, cy, cz + i * dz) for cx, cy, cz in walls for i in range(length)]
             blocks = self.gateway.prefetch_blocks(bb.dimension, [foot, head, *walls], max_age=2.0)
             if not all(blocks.get(c) and blocks[c].name in STABLE_ROCK_BLOCKS for c in walls):
                 continue
