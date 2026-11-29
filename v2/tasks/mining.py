@@ -37,7 +37,7 @@ from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, convertible_pla
 from v2.tasks.base import Task
 from v2.tasks.catalogue import OVERWORLD_LOG_TYPES, TaskCatalogue
 from v2.tasks.food import HuntFoodTask, nearby_food_animals
-from v2.tasks.surface import ReturnToSurfaceTask, is_underground, load_anchor_landmark, save_anchor_landmark
+from v2.tasks.surface import ReturnToSurfaceTask, is_underground, load_anchor_landmark, nearby_surface_height, save_anchor_landmark
 
 
 _DEEP_OPPORTUNISTIC_ITEMS = frozenset({
@@ -983,20 +983,31 @@ class MineResourceTask(Task):
         if gather.min_pickaxe and not _has_pickaxe_tier(inv, gather.min_pickaxe):
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, gather.min_pickaxe, 1))
 
-        # Obtain food beside the mine entrance if a wounded player would otherwise descend empty-handed.
+        food_stock = sum(inv.get(name, 0) for name in FOOD_ITEMS if name != "rotten_flesh")
+        daylight = bb.dimension == "overworld" and int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
+        needs_surface_food = (self.item in _DEEP_OPPORTUNISTIC_ITEMS and daylight and bb.health <= 6
+                              and bb.food < 18 and food_stock == 0)
+        if needs_surface_food:
+            exit_y = max(nearby_surface_height(bb, self.ctx.gateway), fy + 2)
+            if is_underground(bb, self.ctx.gateway, min_surface_y=exit_y):
+                return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=exit_y))
+
+        # Stock two meals before a deep descent when animals are already near the entrance.
         if (
-            self.item in _DEEP_OPPORTUNISTIC_ITEMS and fy >= 58 and bb.dimension == "overworld"
-            and 0 <= int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
-            and (bb.health <= 16 or bb.food <= 14 or needs_food_to_regenerate(bb.health, bb.food))
-            and time.monotonic() >= self._next_food_check
-            and sum(inv.get(name, 0) for name in FOOD_ITEMS if name != "rotten_flesh") < 2
+            self.item in _DEEP_OPPORTUNISTIC_ITEMS and (fy >= 58 or needs_surface_food) and daylight
+            and time.monotonic() >= self._next_food_check and food_stock < 2
         ):
             recent = bb.get("last_pasture_search")
             searched_nearby = recent and recent[0] == bb.dimension and dist3(bb.pos, recent[1]) <= 32 and time.monotonic() < recent[2]
             hunting = isinstance(self._active_child, HuntFoodTask)
-            search = (bb.food <= 12 and not hunting and not searched_nearby
+            search = ((bb.food <= 12 or needs_surface_food) and not hunting and not searched_nearby
                       and not is_underground(bb, self.ctx.gateway, min_surface_y=fy + 1))
-            if hunting or search or nearby_food_animals(bb):
+            animals = nearby_food_animals(bb)
+            needs_food = bb.health <= 16 or bb.food <= 14 or needs_food_to_regenerate(bb.health, bb.food)
+            hunt_nearby = animals and (needs_food or (
+                self.target_y <= 32 and not is_underground(bb, self.ctx.gateway, min_surface_y=fy + 1)
+            ))
+            if hunting or search or hunt_nearby:
                 if search:
                     bb.set("last_pasture_search", (bb.dimension, bb.pos, time.monotonic() + 180.0), writer="mining")
                 outcome = self.run_child(bb, HuntFoodTask(self.ctx, min_food_items=2, search_pasture=bool(search)))
@@ -1006,6 +1017,10 @@ class MineResourceTask(Task):
                 self._next_food_check = time.monotonic() + 60
                 if bb.writes_this_tick:
                     return "RUNNING"
+
+        if needs_surface_food:
+            bb.last_failure_reason = "mine:critical_food_unavailable"
+            return "NEEDS_AI"
 
         # 1b) Surface descent prep (fy >= 58, target_y <= 32): >= 24 plank-eq (32 when target_y < 0) using nearest log species
         wood_eq = wood_equivalents(inv)

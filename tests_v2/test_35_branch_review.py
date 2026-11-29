@@ -752,6 +752,43 @@ class TestBranchReview(unittest.TestCase):
         self.assertGreaterEqual(self.sim.inventory_counts.get("iron_ingot", 0), 3)
         self.assertTrue(any(ep == "place" and req.get("item") == "furnace" for ep, req in self.sim.write_calls))
 
+    def test_critically_injured_daytime_miner_leaves_the_vein_for_surface_food(self):
+        self.sim.pos = [0.5, 4, 0.5]
+        self.sim.health, self.sim.food, self.sim.time_of_day = 0.5, 17, 1000
+        self.sim.fill(-4, 2, -4, 6, 12, 6, "stone")
+        self.sim.fill(0, 4, 0, 0, 5, 0, "air")
+        self.sim.set_block(1, 4, 0, "iron_ore")
+        self.sim.give("stone_pickaxe", 2)
+        self.observe()
+        miner = MineResourceTask(self.ctx, self.cat, "raw_iron", 4)
+        self.assertEqual(miner.tick(self.bb), "RUNNING")
+        self.assertEqual(miner._active_child.name, "return_to_surface")
+        self.assertEqual(self.sim.block_name(1, 4, 0), "iron_ore")
+        self.sim.pos = [0.5, 72, 0.5]
+        self.sim.set_block(0, 71, 0, "grass_block")
+        self.observe()
+        miner.tick(self.bb)
+        self.assertEqual(miner._active_child.name, "hunt_food")
+        self.assertTrue(miner._active_child.search_pasture)
+
+    def test_healthy_daytime_miner_stocks_food_at_the_open_mine_entrance(self):
+        self.sim.pos = [0.5, 76, 0.5]
+        self.sim.health, self.sim.food, self.sim.time_of_day = 20, 18, 10040
+        self.sim.fill(-3, 75, -3, 18, 75, 3, "grass_block")
+        for name, count in (("stone_pickaxe", 2), ("stone_sword", 1), ("birch_log", 8)):
+            self.sim.give(name, count)
+        self.sim.add_entity(37, "chicken", [8.5, 76, 0.5], kind="passive")
+        animal = {"id": 37, "name": "chicken", "pos": [8.5, 76, 0.5]}
+        for roof, should_hunt in (("stone", False), ("air", True)):
+            with self.subTest(roof=roof):
+                self.sim.set_block(0, 79, 0, roof)
+                self.gw.invalidate_unknown_radius("overworld", (0, 79, 0), 1)
+                self.observe()
+                self.bb.entities = [animal]
+                miner = MineResourceTask(self.ctx, self.cat, "raw_iron", 4)
+                miner.tick(self.bb)
+                self.assertEqual(getattr(miner._active_child, "name", "") == "hunt_food", should_hunt)
+
     def test_wounded_tool_maker_can_reach_seen_food_before_night(self):
         self.sim.pos = [0.5, 66, 0.5]
         self.sim.fill(-1, 65, -1, 29, 65, 1, "grass_block")
