@@ -546,6 +546,29 @@ class TestBranchReview(unittest.TestCase):
             self.assertEqual(sup.step(rt, self.client, now_mono=1300), f"timeout:{aid}")
             self.assertIn(aid, mgr.deferred_until)
 
+    def test_wounded_miner_crafts_a_shield_on_this_side_of_a_buried_workbench(self):
+        self.sim.pos = [.4, 5, .5]
+        self.sim.health = 6.5
+        self.sim.fill(-4, 4, -4, 6, 4, 4, "stone")
+        self.sim.fill(1, 5, -3, 1, 7, 3, "stone")
+        old = (3, 5, -2)
+        self.sim.set_block(*old, "crafting_table")
+        self.sim.give("birch_log", 8)
+        self.sim.give("iron_ingot", 5)
+        self.observe()
+        save_owned_station(self.bb, self.db, "crafting_table", "overworld", old, writer="test")
+        task = AcquireItemTask(self.ctx, self.cat, "shield", 1)
+        for _ in range(20):
+            self.observe()
+            task.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.inventory_counts.get("shield"):
+                break
+        self.assertEqual(self.sim.inventory_counts.get("shield"), 1)
+        self.assertEqual(self.sim.block_name(*old), "crafting_table")
+        self.assertEqual(self.sim.block_name(1, 6, 0), "stone")
+        self.assertLess(self.sim.pos[0], 1)
+
     def test_acquisition_children_recover_workbench_after_output_or_target_disappears(self):
         pos = (1, 46, 0)
         for parent_type, item in (("adv", "shield"), ("mob", "stone_sword")):

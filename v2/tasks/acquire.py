@@ -1254,6 +1254,7 @@ class AcquireItemTask(Task):
             if (
                 owned_table is not None
                 and dist3(bb.pos, (owned_table[0] + 0.5, owned_table[1] + 0.5, owned_table[2] + 0.5)) <= _PORTABLE_STATION_PICKUP_RANGE
+                and not self._craft.avoid_buried_table(bb, owned_table)
             ):
                 rec_reentry = self.catalogue.get_best_recipe(self.item, bb.inventory_counts)
                 ready_for_table_craft = False

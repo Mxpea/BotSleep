@@ -20,15 +20,30 @@ class CraftPrimitive:
         self._nav = NavigatePrimitive(ctx)
         self._place = PlaceBuildPrimitive(ctx)
 
+    @staticmethod
+    def can_supply_table(bb: Blackboard) -> bool:
+        inv = bb.inventory_counts
+        return bool(inv.get("crafting_table") or any(inv.get(log) for log in LOG_BLOCKS)
+                    or any(inv.get(plank, 0) >= 4 for plank in PLANK_ITEMS))
+
+    def avoid_buried_table(self, bb: Blackboard, coord: Coord3) -> bool:
+        """Let a wounded miner use local wood when a solid wall separates the old workbench."""
+        if bb.dimension != "overworld" or bb.pos[1] >= 58:
+            return False
+        carried_on_another_level = bb.inventory_counts.get("crafting_table") and abs(bb.pos[1] - coord[1]) >= 5
+        if not carried_on_another_level and not (bb.health <= 8 and self.can_supply_table(bb)):
+            return False
+        px, py, pz = bb.pos
+        center = (coord[0] + .5, coord[1] + .5, coord[2] + .5)
+        cells = [c for c in ray_cells((px, py + 1.62, pz), center)[1:-1] if c != block_coord(bb.pos)]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells)
+        return any(e is not None and e.name not in NON_SOLID_BLOCKS for e in blocks.values())
+
     def find_nearby_table(self, bb: Blackboard) -> Optional[Coord3]:
         rows = self.ctx.gateway.scan_blocks(bb.dimension, ["crafting_table"], radius=self.TABLE_REUSE_RADIUS, limit=8)
         if not rows:
             return None
-        inv = bb.inventory_counts
-        can_supply_table = inv.get("crafting_table") or any(inv.get(log) for log in LOG_BLOCKS) or any(
-            inv.get(plank, 0) >= 4 for plank in PLANK_ITEMS
-        )
-        exposed = can_supply_table and bb.health < 20 and any(
+        exposed = self.can_supply_table(bb) and bb.health < 20 and any(
             ent.get("name") in HOSTILE_MOBS and isinstance(pos := ent.get("pos"), (list, tuple))
             and len(pos) == 3 and abs(pos[1] - bb.pos[1]) <= 6 and dist3(bb.pos, pos) <= 16
             for ent in bb.entities
@@ -43,13 +58,8 @@ class CraftPrimitive:
                 center = (coord[0] + 0.5, coord[1] + 0.5, coord[2] + 0.5)
                 if exposed and dist3(bb.pos, center) > 8:
                     continue
-                if (bb.inventory_counts.get("crafting_table") and bb.dimension == "overworld" and bb.pos[1] < 58
-                        and abs(bb.pos[1] - coord[1]) >= 5):
-                    px, py, pz = bb.pos
-                    cells = [c for c in ray_cells((px, py + 1.62, pz), center)[1:-1] if c != block_coord(bb.pos)]
-                    blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells)
-                    if any(e is not None and e.name not in NON_SOLID_BLOCKS for e in blocks.values()):
-                        continue
+                if self.avoid_buried_table(bb, coord):
+                    continue
                 return coord
         return None
 
