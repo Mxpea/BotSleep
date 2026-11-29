@@ -289,6 +289,24 @@ class SmeltItemTask(Task):
         info = win.get("info") if isinstance(win.get("info"), dict) else {}
         return bool(info.get("burning", False)) or _section_count(win, "fuel") > 0
 
+    def _can_use_furnace(self, bb: Blackboard, pos: Coord3) -> bool:
+        cache = self.ctx.gateway.unreachable
+        return not (cache.is_blocked(bb.dimension, pos, "window", min_failures=1)
+                    or cache.is_blocked(bb.dimension, pos, "furnace", min_failures=1))
+
+    def _nearby_furnaces(self, bb: Blackboard, radius: int) -> List[Dict[str, Any]]:
+        rows = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=radius, limit=6)
+        return [row for row in rows if isinstance(row.get("pos"), (list, tuple)) and len(row["pos"]) == 3
+                and self._can_use_furnace(bb, tuple(row["pos"]))]
+
+    def _inspect_furnace(self, bb: Blackboard, pos: Coord3) -> ActionOutcome:
+        view = self._container.inspect_window(bb, pos)
+        if view.status == "FAILED_LOCAL" and (view.action == "navigate" or view.reason == "blacklisted_unreachable"):
+            # inspect_window already records failed approaches. Re-select a usable station on the next tick.
+            bb.last_action_outcome = "smelt_unreachable_furnace"
+            return ActionOutcome("PROGRESSED", "window/view", reason=view.reason)
+        return view
+
     def on_tick(self, bb: Blackboard) -> str:
         smelt = self.catalogue.smelting.get(self.output_item)
         if smelt is None:
@@ -319,7 +337,7 @@ class SmeltItemTask(Task):
             empty = bb.get("last_empty_furnace")
             known_empty = empty is not None and empty[:2] == (bb.dimension, owned) and time.monotonic() < empty[2]
             scan_radius = 16 if owned is not None and not known_empty and dist3(bb.pos, owned) <= 16 else 5
-            near_f = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=scan_radius, limit=6)
+            near_f = self._nearby_furnaces(bb, scan_radius)
             near_f.sort(key=lambda row: tuple(row.get("pos") or ()) != owned)
             near_coord: Optional[Coord3] = None
             for r in near_f:
@@ -332,7 +350,7 @@ class SmeltItemTask(Task):
             if near_coord is None:
                 self._initial_near_check_done = True
             else:
-                view = self._container.inspect_window(bb, near_coord)
+                view = self._inspect_furnace(bb, near_coord)
                 if view.status == "OK":
                     self._initial_near_check_done = True
                     snap = self._extract_window(view.details)
@@ -358,6 +376,8 @@ class SmeltItemTask(Task):
                 self._initial_near_check_done = True
                 if view.status == "UNKNOWN":
                     return "UNKNOWN"
+                if bb.writes_this_tick:
+                    return "RUNNING"
 
         # 0.5) Ensure raw material & fuel BEFORE walking to or window/viewing any distant furnace!
         if not self._furnace_has_active_batch:
@@ -402,7 +422,7 @@ class SmeltItemTask(Task):
             self._clear_child(bb)
 
         # 1) Check placed furnaces within 16m (reuse 24m landmark or place/craft) ONLY once ready or active batch exists
-        furnaces = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=16, limit=6)
+        furnaces = self._nearby_furnaces(bb, 16)
         if not furnaces:
             if (
                 self._placed_furnace_pos is not None
@@ -422,7 +442,7 @@ class SmeltItemTask(Task):
                 if (
                     anchor is not None
                     and dist3(bb.pos, (anchor[0] + 0.5, anchor[1] + 0.5, anchor[2] + 0.5)) <= 24.0
-                    and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, anchor, "furnace")
+                    and self._can_use_furnace(bb, anchor)
                 ):
                     center = (anchor[0] + 0.5, anchor[1] + 0.5, anchor[2] + 0.5)
                     if dist3(bb.pos, center) <= 12.0:
@@ -501,7 +521,7 @@ class SmeltItemTask(Task):
                 if now < self._next_inspect_at:
                     bb.last_action_outcome = "smelt_waiting_furnace"
                     return "RUNNING"
-                view = self._container.inspect_window(bb, fpos)
+                view = self._inspect_furnace(bb, fpos)
                 if view.status == "OK":
                     self._last_window = self._extract_window(view.details)
                     self._last_window_pos = fpos
@@ -513,7 +533,7 @@ class SmeltItemTask(Task):
                 return "RUNNING" if view.status == "PROGRESSED" else view.status
         else:
             # First time seeing this furnace -> inspect before assuming it's empty!
-            view = self._container.inspect_window(bb, fpos)
+            view = self._inspect_furnace(bb, fpos)
             if view.status == "OK":
                 self._last_window = self._extract_window(view.details)
                 self._last_window_pos = fpos

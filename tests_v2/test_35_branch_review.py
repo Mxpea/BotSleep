@@ -26,7 +26,7 @@ from v2.planner.intent_compiler import IntentCompiler
 from v2.primitives import PrimitiveContext
 from v2.primitives.base import ActionOutcome
 from v2.primitives.fluid import FluidPrimitive
-from v2.tasks.acquire import AcquireItemTask
+from v2.tasks.acquire import AcquireItemTask, SmeltItemTask
 from v2.tasks.advancement_actions import CombatAndRangedAdvTask
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
@@ -58,6 +58,36 @@ class TestBranchReview(unittest.TestCase):
         self.bb.begin_tick()
         self.bb.status = self.client.get_status()["result"]
         self.bb.inventory_counts = dict(self.sim.inventory_counts)
+
+    def test_unreachable_lower_furnace_replaced_locally_without_losing_smelt_goal(self):
+        self.sim.pos = [0.5, 40, 0.5]
+        self.sim.fill(-3, 39, -3, 3, 39, 3, "stone")
+        lower = (-6, 31, 9)
+        self.sim.set_block(*lower, "furnace")
+        self.sim.set_block(2, 40, 0, "crafting_table")
+        self.sim.smelt_ticks_required = 1
+        for item, count in {"raw_iron": 3, "coal": 1, "cobblestone": 16, "stone_pickaxe": 1, "stick": 2}.items():
+            self.sim.give(item, count)
+        task = SmeltItemTask(self.ctx, self.cat, "iron_ingot", 3, poll_interval_seconds=0)
+        normal = task._container._nav.step_to
+        rejected = []
+        def blocked_by_rock(bb, point, **options):
+            if block_coord(point) == lower:
+                rejected.append(lower)
+                return ActionOutcome("FAILED_LOCAL", "navigate", "no_3d_path")
+            return normal(bb, point, **options)
+        with patch.object(task._container._nav, "step_to", side_effect=blocked_by_rock):
+            for _ in range(32):
+                self.observe()
+                result = task.tick(self.bb)
+                self.assertIn(result, {"RUNNING", "COMPLETED"})
+                self.assertLessEqual(self.bb.writes_this_tick, 1)
+                if result == "COMPLETED":
+                    break
+        self.assertEqual(rejected, [lower])
+        self.assertEqual(self.sim.block_name(*lower), "furnace")
+        self.assertGreaterEqual(self.sim.inventory_counts.get("iron_ingot", 0), 3)
+        self.assertTrue(any(ep == "place" and req.get("item") == "furnace" for ep, req in self.sim.write_calls))
 
     def test_wounded_tool_maker_can_reach_seen_food_before_night(self):
         self.sim.pos = [0.5, 66, 0.5]
