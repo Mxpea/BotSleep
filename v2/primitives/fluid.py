@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Sequence
 
 from v2.bt.blackboard import Blackboard
 from v2.domain import (
     AIR_BLOCKS, GRAVITY_BLOCKS, HAZARD_BLOCKS, LAVA_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS,
     PASS_THROUGH_BLOCKS, PICKAXE_TIERS, STABLE_ROCK_BLOCKS, Coord3, block_coord, dist3,
 )
-from v2.gateway.world_proxy import ray_cells
+from v2.gateway.world_proxy import VoxelEntry, ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.navigate import NavigatePrimitive
+
+
+def _inflow_faces(cell: Coord3) -> tuple[Coord3, ...]:
+    x, y, z = cell
+    return ((x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1), (x, y + 1, z))
+
+
+def _safe_roof_neighbor(block: Optional[VoxelEntry]) -> bool:
+    return (block is not None and block.name not in LIQUID_BLOCKS | HAZARD_BLOCKS | GRAVITY_BLOCKS
+            and str(block.properties.get("waterlogged")).lower() != "true")
 
 
 class FluidPrimitive:
@@ -40,6 +50,38 @@ class FluidPrimitive:
             if any((e := blocks.get((x, y + dy, z))) is None or e.name not in dry_space for dy in (0, 1)):
                 return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="no_dry_bank_path")
         return self._nav.step_to(bb, target, tolerance=0.45, avoid_block_breaking=lambda _: True)
+
+    def choose_lava_source(self, bb: Blackboard, sources: Sequence[Coord3]) -> Coord3:
+        """Prefer an exposed surface or dry pool roof among nearby, distance-sorted sources."""
+        nearby = [s for s in sources if dist3(bb.pos, (s[0] + .5, s[1] + .5, s[2] + .5)) <= 8][:16]
+        if len(nearby) < 2:
+            return sources[0]
+        roofs = {s: (s[0], s[1] + 1, s[2]) for s in nearby}
+        faces = {s: _inflow_faces(roof) for s, roof in roofs.items()}
+        eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
+        direct_rays = {}
+        cells = set(roofs.values())
+        for s, neighbors in faces.items():
+            cells.update(neighbors)
+            x, y, z = s
+            aim = (x + .5, y + .85, z + .5)
+            if dist3(bb.pos, (x + .5, y + .5, z + .5)) <= 3.6 and dist3(eye, aim) <= 4.45:
+                direct_rays[s] = ray_cells(eye, aim)[1:-1]
+                cells.update(direct_rays[s])
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells)
+        for source, ray in direct_rays.items():
+            if all((b := blocks.get(c)) is not None and b.name in AIR_BLOCKS for c in ray):
+                return source
+        dry_roof = None
+        for source in nearby:
+            top = blocks.get(roofs[source])
+            if top is not None and top.name in AIR_BLOCKS:
+                return source
+            if dry_roof is None and top is not None and top.name in STABLE_ROCK_BLOCKS and all(
+                _safe_roof_neighbor(blocks.get(c)) for c in faces[source]
+            ):
+                dry_roof = source
+        return dry_roof or sources[0]
 
     def _open_lava_bank(self, bb: Blackboard, source: Coord3) -> Optional[ActionOutcome]:
         """Approach from solid ground a block above the pool, then open its roof from the side."""
@@ -75,11 +117,9 @@ class FluidPrimitive:
                 continue
             # Lava below the pool roof stays below. Fluids to the side or above
             # would enter the opening, as would an unsupported falling block.
-            around = {(cx + dx, cy + dy, cz + dz) for cx, cy, cz in rock
-                      for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0))}
+            around = {c for obstacle in rock for c in _inflow_faces(obstacle)}
             adjacent = gw.prefetch_blocks(dim, around, max_age=2.0)
-            if any(not (entry := adjacent.get(c)) or entry.name in LIQUID_BLOCKS | HAZARD_BLOCKS | GRAVITY_BLOCKS
-                   or str(entry.properties.get("waterlogged")).lower() == "true" for c in around):
+            if not all(_safe_roof_neighbor(adjacent.get(c)) for c in around):
                 continue
             if here == stand:
                 out = self._dig.dig_block(bb, rock[0], collect=False)

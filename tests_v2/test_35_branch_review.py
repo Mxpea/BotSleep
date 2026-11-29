@@ -501,6 +501,22 @@ class TestBranchReview(unittest.TestCase):
         self.sim.give("stone_pickaxe", 1)
         self.sim.give("bucket", 1)
 
+    def test_bucket_picks_a_dry_pool_roof_before_a_buried_source(self):
+        self.sim.fill(-3, -31, -3, 8, -23, 3, "deepslate")
+        self.sim.pos = [0.5, -28, 0.5]
+        self.sim.fill(0, -28, 0, 0, -27, 0, "air")
+        buried, bank = (2, -29, 0), (4, -28, 0)
+        self.sim.set_block(*buried, "lava")
+        self.sim.set_block(2, -28, 0, "lava")
+        self.sim.set_block(*bank, "lava")
+        self.observe()
+        fluid = FluidPrimitive(self.ctx)
+        self.assertEqual(fluid.choose_lava_source(self.bb, [buried, bank]), bank)
+        self.sim.fill(1, -28, 0, 2, -27, 0, "air")
+        self.gw.invalidate_unknown_radius("overworld", buried, radius=4)
+        self.assertEqual(fluid.choose_lava_source(self.bb, [buried, bank]), buried)
+        self.assertEqual(self.sim.write_calls, [])
+
     def test_bucket_opens_a_dry_shaft_above_a_covered_lava_source(self):
         self._covered_lava_pool()
         fluid = FluidPrimitive(self.ctx)

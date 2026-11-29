@@ -1288,7 +1288,8 @@ class EnterNetherTask(Task):
             if not lava_sources:
                 bb.last_failure_reason = "lava_pool_exhausted"
                 return "NEEDS_AI"
-            out = self._fluid.pickup_liquid(bb, lava_sources[0])
+            source = self._fluid.choose_lava_source(bb, lava_sources)
+            out = self._fluid.pickup_liquid(bb, source)
             if out.status == "FAILED_LOCAL":
                 # Unreachable tracker blacklisted lava_sources[0]; yield RUNNING next tick to try next lava source!
                 if len(lava_sources) > 1:

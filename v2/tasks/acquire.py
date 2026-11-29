@@ -808,7 +808,8 @@ class AcquireItemTask(Task):
                 and _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe")):
             save_anchor_landmark(self.ctx.gateway.db, bb, "last_lava_cave_anchor", "lava_cave", sources[0], writer=self.name)
             return self.run_child(bb, ApproachLavaSourceTask(self.ctx, self.catalogue, sources[0]))
-        out = self._fluid.pickup_liquid(bb, sources[0])
+        source = self._fluid.choose_lava_source(bb, sources) if liquid_name == "lava" else sources[0]
+        out = self._fluid.pickup_liquid(bb, source)
         if out.status in {"OK", "PROGRESSED"}:
             return "RUNNING"
         # sources[0] was blacklisted on FAILED_LOCAL -> try next candidate source on next tick if any remain!
