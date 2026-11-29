@@ -6,7 +6,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import AIR_BLOCKS, Coord3, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3, pick_best_item
+from v2.domain import AIR_BLOCKS, Coord3, GRAVITY_BLOCKS, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3, pick_best_item
 from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
@@ -104,7 +104,9 @@ class DigCollectPrimitive:
             if stalled < 6 and total < 14:
                 self._requested_drop_attempts[key] = (best, stalled + 1, total + 1)
                 if stalled and distance <= 4.4 and abs(bb.pos[1] - pos[1]) <= 2:
-                    opening = self._clear_thin_drop_wall(bb, pos)
+                    opening = self._approach_drop_through_soil(bb, pos)
+                    if opening is None:
+                        opening = self._clear_thin_drop_wall(bb, pos)
                     if opening is not None:
                         return opening
                 return self._nav.step_to(bb, pos, tolerance=0.8, allow_floor_opening=True)
@@ -143,6 +145,45 @@ class DigCollectPrimitive:
             (nb := fetched.get(n)) is not None and nb.name not in (HAZARD_BLOCKS | LIQUID_BLOCKS)
             for n in probe[1:]
         )
+
+    def _approach_drop_through_soil(self, bb: Blackboard, pos: Sequence[float]) -> Optional[ActionOutcome]:
+        """Reach a nearby drop under a low overhang from the last standable cell beside it."""
+        fx, fy, fz = block_coord(bb.pos)
+        tx, ty, tz = block_coord(pos)
+        dx, dz = tx - fx, tz - fz
+        length = abs(dx) + abs(dz)
+        if (bb.dimension != "overworld" or fy < 58 or not bb.status.get("on_ground")
+                or bb.status.get("in_water") or dx * dz != 0 or not 2 <= length <= 4 or ty - fy not in (0, 1)):
+            return None
+        sx, sz = dx // length, dz // length
+        cols = [(fx + sx * i, fz + sz * i) for i in range(1, length)]
+        cells = [(x, ty + dy, z) for x, z in cols for dy in (-1, 0, 1)]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+        obstacles = []
+        for x, z in cols:
+            floor = blocks.get((x, ty - 1, z))
+            if floor is None or floor.name in NON_SOLID_BLOCKS | HAZARD_BLOCKS:
+                return None
+            for y in (ty + 1, ty):
+                cell = (x, y, z)
+                tile = blocks.get(cell)
+                if tile is None:
+                    return None
+                if tile.name in {"dirt", "grass_block", "coarse_dirt", "rooted_dirt"}:
+                    obstacles.append(cell)
+                elif tile.name not in AIR_BLOCKS:
+                    return None
+        if obstacles:
+            cell = obstacles[0]
+            above = self.ctx.gateway.get_block(bb.dimension, (cell[0], cell[1] + 1, cell[2]), max_age=2)
+            if above is not None and above.name not in GRAVITY_BLOCKS and self._can_dig_thin_drop_wall(bb, cell):
+                return self.dig_block(bb, cell, collect=False)
+            return None
+        x, z = cols[-1]
+        stand = (x + .5 + .25 * sx, float(ty), z + .5 + .25 * sz)
+        if dist3(bb.pos, stand) <= .4:
+            return None
+        return self._nav.step_to(bb, stand, tolerance=.35, prefer_3d=True, avoid_block_breaking=lambda _: True)
 
     def _clear_thin_drop_wall(self, bb: Blackboard, drop_pos: Sequence[float]) -> Optional[ActionOutcome]:
         fx, fy, fz = block_coord(bb.pos)

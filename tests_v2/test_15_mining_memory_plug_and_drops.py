@@ -67,6 +67,37 @@ class TestMiningMemoryPlugAndDrops(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_birch_drop_under_a_low_trunk_has_a_supported_approach_through_soil(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(.5, 72, .5))
+        sim.fill(-1, 71, -1, 1, 71, 4, "stone")
+        sim.fill(0, 72, 1, 0, 73, 1, "dirt")
+        sim.set_block(0, 74, 1, "grass_block")
+        sim.fill(0, 72, 2, 0, 73, 2, "dirt")
+        sim.set_block(0, 72, 3, "dirt")
+        sim.set_block(0, 74, 3, "birch_log")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "SoilDrop", "w1")
+            self.addCleanup(db.close)
+            client = MinecraftAgentClient(srv.base_url, "SoilDrop", "pass")
+            self.addCleanup(client.close)
+            client.login()
+            primitive = DigCollectPrimitive(PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db)))
+            bb = Blackboard()
+            pos = (.8, 73.0, 3.7)
+            for _ in range(3):
+                _sync_bb(bb, sim)
+                primitive._approach_drop_through_soil(bb, pos)
+                self.assertLessEqual(bb.writes_this_tick, 1)
+            self.assertEqual(sim.block_name(0, 73, 2), "air")
+            self.assertEqual(sim.block_name(0, 72, 1), "dirt")
+            self.assertEqual(sim.block_name(0, 72, 2), "dirt")
+            self.assertEqual(sim.block_name(0, 74, 3), "birch_log")
+            sim.set_block(0, 72, 1, "lava")
+            primitive.ctx.gateway.invalidate_unknown_radius("overworld", (0, 72, 1))
+            _sync_bb(bb, sim)
+            self.assertIsNone(primitive._approach_drop_through_soil(bb, pos))
+            self.assertEqual(bb.writes_this_tick, 0)
+
     def test_requested_iron_behind_a_dry_diagonal_wall(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(2.5, 28, 0.5))
         sim.fill(0, 26, -1, 3, 26, 3, "stone")
