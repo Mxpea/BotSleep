@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tempfile
 import unittest
 
@@ -390,6 +391,15 @@ class TestAntiDeadlockAndHysteresis(unittest.TestCase):
             self.assertEqual(rt.bb.last_action_outcome, "unstuck_l3_canopy_lateral_to_trunk")
             self.assertLessEqual(rt.bb.writes_this_tick, 1)
             self.assertEqual(rt.bb.status["health"], 14)
+            # Two unsuccessful moves to the same ledge switch to a short control pulse.
+            sim.pos = [.5, 76, .5]
+            rt.unstuck._canopy_stall_count = 1
+            rt.tick_once()
+            controls = [body for ep, body in sim.write_calls if ep == "control"]
+            self.assertAlmostEqual(controls[-1]["yaw"], -math.pi / 2)
+            self.assertTrue(controls[-1]["forward"])
+            self.assertEqual(controls[-1]["ms"], 180)
+
 
     def test_tall_canopy_leaf_roof_moves_to_trunk_not_corner_and_steps_down(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 72.0, 0.5))

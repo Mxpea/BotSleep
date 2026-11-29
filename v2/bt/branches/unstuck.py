@@ -344,12 +344,13 @@ class PhysicalUnstuckBranch(Node):
             self.gateway.unreachable.record_failure(bb.dimension, target_cell, "move_to", "canopy_stall")
             dx_t = (target_cell[0] + 0.5) - bb.pos[0]
             dz_t = (target_cell[2] + 0.5) - bb.pos[2]
-            yaw = math.degrees(math.atan2(-dx_t, -dz_t))
+            yaw = math.atan2(-dx_t, -dz_t)
+            ms = max(100, min(350, round(180 * math.hypot(dx_t, dz_t))))
             status, _ = self._write_action(
                 bb,
                 "control",
-                {"forward": True, "yaw": yaw, "ms": 350, "wait": True},
-                lambda y=yaw: self.gateway.client.control(forward=True, yaw=y, ms=350, wait=True),
+                {"forward": True, "yaw": yaw, "ms": ms, "wait": True},
+                lambda y=yaw: self.gateway.client.control(forward=True, yaw=y, ms=ms, wait=True),
                 outcome_label="unstuck_l3_canopy_lateral_to_trunk",
             )
             return status
