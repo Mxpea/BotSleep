@@ -170,6 +170,7 @@ class VirtualMcApiServer:
         self.blocking: bool = False
         self.in_vehicle: Optional[Dict[str, Any]] = None
         self.time_of_day: int = 1000
+        self.smelt_items_per_cycle: Optional[int] = None
         self.smelt_ticks_required: int = 0  # configurable smelting latency for real-time furnace tests
         self.inventory_counts: Dict[str, int] = {}
         self.held_item: Optional[str] = None
@@ -927,10 +928,13 @@ class VirtualMcApiServer:
                             "potato": "baked_potato",
                         }.get(in_name, in_name)
                         out = c.get("output") or {"name": smelt_out, "count": 0}
-                        out["count"] += in_cnt
+                        produced = min(in_cnt, self.smelt_items_per_cycle or in_cnt)
+                        out["count"] += produced
                         c["output"] = out
-                        c["input"] = None
-                        c["remaining_ticks"] = 0
+                        c["input"]["count"] -= produced
+                        if c["input"]["count"] == 0:
+                            c["input"] = None
+                        c["remaining_ticks"] = self.smelt_ticks_required if c["input"] else 0
                     else:
                         c["remaining_ticks"] = rem - 1
                 burning = bool(c.get("input") and c.get("fuel"))

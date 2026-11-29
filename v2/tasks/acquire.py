@@ -149,7 +149,7 @@ class SmeltItemTask(Task):
     Lifecycle per tick (<= 1 write):
     1. Ensure a placed furnace exists within 16m (or place/craft one).
     2. Inspect furnace window via `window/view` (or reuse fresh window snapshot from last `window/act`).
-    3. If `output` has smelted items -> harvest with `{op: take, from: output}`.
+    3. Harvest finished output, waiting briefly for extra iron deliberately loaded into the same burning furnace.
     4. If `input` already holds enough raw ore and furnace is burning/fueled -> wait cleanly without re-mining.
     5. Otherwise gather any remaining missing raw ore / fuel, then load with `{op: put, to: input|fuel}`.
     """
@@ -190,6 +190,8 @@ class SmeltItemTask(Task):
         self._furnace_nav_last_pos: Optional[Tuple[float, float, float]] = None
         self._furnace_has_active_batch: bool = False
         self._initial_near_check_done: bool = False
+        self._surplus_batch_pos: Optional[Coord3] = None
+        self._surplus_batch_until = 0.0
 
     def _should_pickup_placed_furnace(self, bb: Blackboard) -> bool:
         if self._furnace_pickup_attempted:
@@ -288,6 +290,11 @@ class SmeltItemTask(Task):
             return False
         info = win.get("info") if isinstance(win.get("info"), dict) else {}
         return bool(info.get("burning", False)) or _section_count(win, "fuel") > 0
+
+    @property
+    def observed_output_count(self) -> int:
+        """Number of finished items actually seen in the last inspected furnace."""
+        return _section_count(self._last_window, "output", self.output_item) if self._last_window else 0
 
     def _can_use_furnace(self, bb: Blackboard, pos: Coord3) -> bool:
         cache = self.ctx.gateway.unreachable
@@ -502,8 +509,10 @@ class SmeltItemTask(Task):
             info = win.get("info") if isinstance(win.get("info"), dict) else {}
             burning = bool(info.get("burning", False))
 
-            # 2a) Output ready -> harvest immediately!
-            if out_cnt > 0:
+            # Keep an intentionally loaded ore batch together while the same furnace is burning.
+            wait_for_surplus = (self._surplus_batch_pos == fpos and now < self._surplus_batch_until
+                                and in_cnt > 0 and burning)
+            if out_cnt > 0 and not wait_for_surplus:
                 res = self._container.harvest_furnace(bb, fpos)
                 if res.status == "OK":
                     self._last_window = self._extract_window(res.details)
@@ -609,6 +618,9 @@ class SmeltItemTask(Task):
             self._last_window_at = time.monotonic()
             self._next_inspect_at = self._last_window_at + self.poll_interval_seconds
             self._furnace_has_active_batch = True
+            if self.output_item == "iron_ingot" and load_input_count > missing:
+                self._surplus_batch_pos = fpos
+                self._surplus_batch_until = self._last_window_at + 15.0 * min(load_input_count, 8)
             return "RUNNING"
         return "RUNNING" if load_out.status == "PROGRESSED" else load_out.status
 
@@ -627,6 +639,8 @@ class SmeltItemTask(Task):
         self._furnace_nav_last_pos = None
         self._furnace_has_active_batch = False
         self._initial_near_check_done = False
+        self._surplus_batch_pos = None
+        self._surplus_batch_until = 0.0
         super().stop(bb)
 
 

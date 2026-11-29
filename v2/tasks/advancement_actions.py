@@ -13,7 +13,7 @@ from v2.primitives.combat import CombatPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
-from v2.tasks.acquire import AcquireItemTask
+from v2.tasks.acquire import AcquireItemTask, SmeltItemTask
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition.graph import can_prepare_sniper_duel
@@ -64,6 +64,12 @@ class _AdvPluginBase(Task):
                 count = min(child.count, bb.inventory_counts.get(child.item, 0))
                 if count > self._ingredient_highs.get(child.item, 0):
                     self._ingredient_highs[child.item] = count
+                    self._steps = 0
+            elif isinstance(child, SmeltItemTask):
+                key = f"smelt:{child.output_item}"
+                count = child.observed_output_count
+                if count > self._ingredient_highs.get(key, 0):
+                    self._ingredient_highs[key] = count
                     self._steps = 0
             elif isinstance(child, (MineResourceTask, ReturnToSurfaceTask)):
                 height = math.floor(bb.pos[1])

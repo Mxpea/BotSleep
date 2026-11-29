@@ -59,6 +59,58 @@ class TestBranchReview(unittest.TestCase):
         self.bb.status = self.client.get_status()["result"]
         self.bb.inventory_counts = dict(self.sim.inventory_counts)
 
+    def test_small_iron_order_collects_the_six_individually_finished_ingots(self):
+        self.sim.fill(-3, 45, -3, 3, 45, 3, "stone")
+        self.sim.set_block(1, 46, 0, "furnace")
+        self.sim.smelt_items_per_cycle = 1
+        self.sim.smelt_ticks_required = 1
+        for item, count in {"raw_iron": 6, "coal": 1, "stick": 2}.items():
+            self.sim.give(item, count)
+        parent = AcquireItemTask(self.ctx, self.cat, "iron_ingot", 1)
+        output_seen = set()
+        for _ in range(48):
+            self.observe()
+            result = parent.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if isinstance(parent._active_child, SmeltItemTask):
+                parent._active_child.poll_interval_seconds = 0
+                parent._active_child._next_inspect_at = 0
+                output_seen.add(parent._active_child.observed_output_count)
+            if result == "COMPLETED":
+                break
+        self.assertTrue({1, 2, 3, 4, 5}.issubset(output_seen))
+        self.assertEqual(self.sim.inventory_counts.get("iron_ingot"), 6)
+        takes = [op for ep, args in self.sim.write_calls if ep == "window/act"
+                 for op in args["ops"] if op.get("from") == "output"]
+        self.assertEqual(len(takes), 1)
+
+    def _check_partial_batch_harvest(self, *, burning, timeout):
+        pos = (1, 46, 0)
+        self.sim.fill(-2, 45, -2, 2, 45, 2, "stone")
+        self.sim.set_block(*pos, "furnace")
+        self.sim.containers[pos] = {
+            "type": "furnace", "input": {"name": "raw_iron", "count": 5},
+            "output": {"name": "iron_ingot", "count": 1}, "remaining_ticks": 20,
+            "fuel": {"name": "coal", "count": 1} if burning else None,
+        }
+        task = SmeltItemTask(self.ctx, self.cat, "iron_ingot", 1)
+        task._surplus_batch_pos = pos
+        task._surplus_batch_until = time.monotonic() + timeout
+        for _ in range(4):
+            self.observe()
+            task.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.inventory_counts.get("iron_ingot") == 1:
+                break
+        self.assertEqual(self.sim.inventory_counts.get("iron_ingot"), 1)
+        self.assertEqual(self.sim.containers[pos]["input"]["count"], 5)
+
+    def test_extinguished_furnace_releases_finished_iron(self):
+        self._check_partial_batch_harvest(burning=False, timeout=60)
+
+    def test_still_burning_furnace_releases_finished_iron_after_deadline(self):
+        self._check_partial_batch_harvest(burning=True, timeout=-1)
+
     def test_unreachable_lower_furnace_replaced_locally_without_losing_smelt_goal(self):
         self.sim.pos = [0.5, 40, 0.5]
         self.sim.fill(-3, 39, -3, 3, 39, 3, "stone")
