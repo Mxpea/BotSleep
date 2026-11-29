@@ -25,6 +25,7 @@ from v2.planner.horizon_selector import HorizonSelector
 from v2.planner.intent_compiler import IntentCompiler
 from v2.primitives import PrimitiveContext
 from v2.primitives.base import ActionOutcome
+from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.fluid import FluidPrimitive
 from v2.tasks.acquire import AcquireItemTask, SmeltItemTask
 from v2.tasks.advancement_actions import CombatAndRangedAdvTask
@@ -104,6 +105,25 @@ class TestBranchReview(unittest.TestCase):
                 break
         self.assertEqual(self.sim.inventory_counts.get("iron_ingot"), 1)
         self.assertEqual(self.sim.containers[pos]["input"]["count"], 5)
+
+    def test_nested_miners_share_a_failed_drop_route_until_the_approach_changes(self):
+        pos = (3.9, 46.0, 2.4)
+        self.bb.entities = [{"name": "item", "item": "raw_iron", "id": 71, "pos": list(pos)}]
+        parent, child = DigCollectPrimitive(self.ctx), DigCollectPrimitive(self.ctx)
+        with (patch.object(parent._nav, "step_to", return_value=ActionOutcome("FAILED_LOCAL", "navigate", reason="no_3d_path")) as first,
+              patch.object(child._nav, "step_to", return_value=ActionOutcome("PROGRESSED", "navigate")) as retry):
+            parent._record_post_dig_drop_hint(self.bb, (1, 46, 0))
+            parent.pickup_pending_drop(self.bb)
+            first.assert_called_once()
+            self.observe()
+            child._record_post_dig_drop_hint(self.bb, (1, 46, 0))
+            self.assertIsNone(child.pickup_pending_drop(self.bb))
+            retry.assert_not_called()
+            self.sim.pos = [1.5, 46, 0.5]
+            self.observe()
+            child._record_post_dig_drop_hint(self.bb, (2, 46, 0))
+            self.assertEqual(child.pickup_pending_drop(self.bb).status, "PROGRESSED")
+            retry.assert_called_once()
 
     def test_extinguished_furnace_releases_finished_iron(self):
         self._check_partial_batch_harvest(burning=False, timeout=60)

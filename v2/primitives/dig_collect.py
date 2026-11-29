@@ -80,8 +80,11 @@ class DigCollectPrimitive:
             d = dist3(bb.pos, epos)
             if requested is not None and d > 24:
                 continue
-            if requested is None and not (self.DROP_PICKUP_MIN_DIST < d <= self.DROP_PICKUP_MAX_DIST):
-                continue
+            if requested is None:
+                if not (self.DROP_PICKUP_MIN_DIST < d <= self.DROP_PICKUP_MAX_DIST):
+                    continue
+                if self.ctx.gateway.unreachable.is_edge_blocked(bb.dimension, block_coord(bb.pos), block_coord(epos)):
+                    continue
             eid = ent.get("id")
             dkey = f"{bb.dimension}:{eid if eid is not None else (round(epos[0], 1), round(epos[1], 1), round(epos[2], 1))}"
             if dkey in self._ignored_drop_keys:
@@ -224,9 +227,13 @@ class DigCollectPrimitive:
             return nav_out
         if nav_out.status == "FAILED_LOCAL":
             bb.set("pending_drop_pickup", None, writer="dig_collect")
-            if len(self._ignored_drop_keys) > 64:
-                self._ignored_drop_keys.clear()
-            self._ignored_drop_keys.add(drop_key)
+            if nav_out.reason in {"no_3d_path", "path_not_found"}:
+                # Parent and child miners share this route. A new approach has a different origin.
+                self.ctx.gateway.unreachable.record_blocked_edge(bb.dimension, block_coord(bb.pos), block_coord(drop_pos))
+            elif nav_out.reason not in {"interrupted", "not_ready", "dead"}:
+                if len(self._ignored_drop_keys) > 64:
+                    self._ignored_drop_keys.clear()
+                self._ignored_drop_keys.add(drop_key)
             if bb.writes_this_tick >= 1:
                 return ActionOutcome("PROGRESSED", "navigate", reason="drop_pickup_abandoned")
             return None
