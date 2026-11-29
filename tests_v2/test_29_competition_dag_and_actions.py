@@ -605,6 +605,28 @@ class TestCompetitionDagAndActions(unittest.TestCase):
         self.assertEqual(sup.step(rt, None, now_mono=1400), f"timeout:{target}")
         self.assertEqual(sup.start_mono, 0)
 
+    def test_crafting_a_bucket_extends_lava_search_once(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from v2.app import CompetitionSupervisor
+
+        mgr = CompetitionManager(TaskCatalogue())
+        mgr.select_task("minecraft:story/lava_bucket")
+        sup = CompetitionSupervisor(mgr, start_mono=0)
+        rt = SimpleNamespace(bb=Blackboard(), goal_mount=Mock())
+        rt.bb.inventory_counts = {"stone_pickaxe": 1}
+        sup.step(rt, None, now_mono=0)
+        rt.bb.inventory_counts["raw_iron"] = 3
+        sup.step(rt, None, now_mono=240)
+        rt.bb.inventory_counts["bucket"] = 1
+        sup.step(rt, None, now_mono=330)
+        self.assertIsNone(sup.step(rt, None, now_mono=450))
+        del rt.bb.inventory_counts["bucket"]
+        sup.step(rt, None, now_mono=460)
+        rt.bb.inventory_counts["bucket"] = 1
+        sup.step(rt, None, now_mono=490)
+        self.assertEqual(sup.started_mono, 330)
+
     def test_rebuilding_required_pick_after_death_extends_only_one_task_phase(self) -> None:
         from types import SimpleNamespace
         from v2.app import CompetitionSupervisor

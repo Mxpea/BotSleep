@@ -793,8 +793,9 @@ class AcquireItemTask(Task):
             return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=surface_y))
         if not sources and liquid_name == "lava" and bb.dimension == "overworld" and bb.pos[1] < 54:
             known = load_anchor_landmark(self.ctx.gateway.db, bb, "last_lava_cave_anchor", "lava_cave", writer=self.name)
-            if known and dist3(bb.pos, known) <= 64 and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, known, "fluid_pickup"):
-                block = self.ctx.gateway.get_block(bb.dimension, known, allow_fetch=True)
+            # Loaded chunks span the full height. A deep source can be far in 3D while still nearby on the map.
+            if known and dist2_xz(bb.pos, known) <= 96 and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, known, "fluid_pickup"):
+                block = self.ctx.gateway.get_block(bb.dimension, known, max_age=2.0, allow_fetch=True)
                 if block and block.name == "lava" and str(block.properties.get("level", "0")) == "0":
                     sources.append(known)
         if not sources:

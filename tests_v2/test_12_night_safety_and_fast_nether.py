@@ -364,6 +364,39 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_lava_bucket_rechecks_a_deep_remembered_source_before_returning_to_surface(self) -> None:
+        from v2.tasks.mining import ApproachLavaSourceTask
+
+        source = (27, -20, 70)
+        for name in ("lava", "stone"):
+            with self.subTest(source=name), tempfile.TemporaryDirectory() as td:
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 48, 0.5))
+                sim.fill(-3, 42, -3, 3, 52, 3, "stone")
+                sim.fill(0, 48, 0, 0, 49, 0, "air")
+                sim.set_block(*source, name, {"level": "0"} if name == "lava" else {})
+                sim.give("bucket", 1)
+                sim.give("stone_pickaxe", 1)
+                with VirtualMcHttpServer(sim) as srv:
+                    db = UnifiedWorldDB.for_scope(td, srv.base_url, "DeepLavaMemory", "w1")
+                    client = MinecraftAgentClient(srv.base_url, "DeepLavaMemory", "pass")
+                    try:
+                        client.login()
+                        db.save_landmark("overworld", "lava_cave", "latest", source)
+                        journal = PendingTransactionJournal(db)
+                        ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                        rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                        task = AcquireItemTask(ctx, TaskCatalogue(), "lava_bucket", 1)
+                        rt.mount_goal(task)
+                        rt.tick_once()
+                        self.assertEqual(isinstance(task._active_child, ApproachLavaSourceTask), name == "lava")
+                        if name == "lava":
+                            self.assertEqual(task._active_child.source, source)
+                            self.assertEqual(sim.write_calls[-1][0], "dig")
+                        self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    finally:
+                        client.close()
+                        db.close()
+
     def test_lava_bucket_miner_descends_from_above_a_surveyed_pool(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 21.0, 0.5))
         sim.fill(-16, -33, -16, 16, 24, 16, "stone")
