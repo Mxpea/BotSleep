@@ -745,14 +745,15 @@ class AcquireItemTask(Task):
 
         if bb.inventory_counts.get("bucket", 0) < 1:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "bucket", 1, _depth=self._depth + 1))
-        if isinstance(self._active_child, ApproachLavaSourceTask):
-            return self.run_child(bb, self._active_child)
+        approach = self._active_child if isinstance(self._active_child, ApproachLavaSourceTask) else None
+        if approach is not None and dist3(bb.pos, approach.source) > 12:
+            return self.run_child(bb, approach)
         surface_y = nearby_surface_height(bb, self.ctx.gateway) if liquid_name == "water" else 62
         underground_water = liquid_name == "water" and is_underground(bb, self.ctx.gateway, min_surface_y=surface_y)
         rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
             [liquid_name],
-            radius=16 if underground_water else 48,
+            radius=5 if approach else (16 if underground_water else 48),
             limit=24,
             properties={"level": 0},
         )
@@ -764,6 +765,21 @@ class AcquireItemTask(Task):
                 c = (int(pos[0]), int(pos[1]), int(pos[2]))
                 if not self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "fluid_pickup"):
                     sources.append(c)
+        if approach is not None:
+            # A staircase can reach another edge of the same pool first.
+            nearby = sorted(
+                (s for s in sources if abs(s[1] + 1 - bb.pos[1]) <= 2
+                 and dist3(bb.pos, (s[0] + .5, s[1] + .5, s[2] + .5)) <= 5),
+                key=lambda s: dist3(bb.pos, (s[0] + .5, s[1] + .5, s[2] + .5)),
+            )
+            if nearby:
+                source = self._fluid.choose_lava_source(bb, nearby)
+                outcome = self._fluid.pickup_liquid(bb, source)
+                if outcome.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if outcome.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                    return "RUNNING"
+            return self.run_child(bb, approach)
         if underground_water:
             for source in sorted(sources, key=lambda pos: dist3(bb.pos, pos))[:3]:
                 out = self._fluid.pickup_liquid(bb, source, from_current_stance=True)

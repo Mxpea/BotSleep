@@ -535,6 +535,27 @@ class TestBranchReview(unittest.TestCase):
         self.sim.give("stone_pickaxe", 1)
         self.sim.give("bucket", 1)
 
+    def test_lava_staircase_uses_another_source_at_the_reached_bank(self):
+        self.sim.pos = [0.5, -54, 0.5]
+        self.sim.fill(-4, -59, -4, 4, -49, 8, "bedrock")
+        self.sim.fill(0, -54, 0, 1, -53, 3, "air")
+        self.sim.set_block(1, -55, 3, "air")
+        self.sim.set_block(1, -56, 3, "lava")
+        original = (-1, -55, 6)
+        self.sim.set_block(*original, "lava")
+        self.sim.give("stone_pickaxe", 1)
+        self.sim.give("bucket", 1)
+        task = AcquireItemTask(self.ctx, self.cat, "lava_bucket", 1)
+        task._active_child = ApproachLavaSourceTask(self.ctx, self.cat, original)
+        for _ in range(12):
+            self.observe()
+            status = task.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if status == "COMPLETED":
+                break
+        self.assertEqual(self.sim.inventory_counts.get("lava_bucket"), 1)
+        self.assertEqual(self.sim.block_name(*original), "lava")
+
     def test_bucket_picks_a_dry_pool_roof_before_a_buried_source(self):
         self.sim.fill(-3, -31, -3, 8, -23, 3, "deepslate")
         self.sim.pos = [0.5, -28, 0.5]
