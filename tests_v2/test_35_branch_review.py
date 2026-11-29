@@ -201,6 +201,46 @@ class TestBranchReview(unittest.TestCase):
         self.assertIn("bucket", crafts)
         self.assertNotIn("iron_pickaxe", crafts)
 
+    def test_ascending_miner_keeps_the_roof_under_gravel_or_lava(self):
+        self.sim.pos = [0.5, -26, 0.5]
+        self.sim.fill(-3, -29, -3, 3, -19, 3, "deepslate")
+        self.sim.fill(0, -26, 0, 0, -25, 0, "air")
+        self.sim.give("stone_pickaxe", 1)
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 1)
+        task._survey_ore = (6, -18, 0)
+        for hazard in ("gravel", "lava"):
+            self.sim.set_block(0, -23, 0, hazard)
+            self.gw.write_through_place("overworld", (0, -23, 0), hazard)
+            self.observe()
+            step = task._advance_tunnel_step(self.bb, 0, -26, 0, {"deepslate_iron_ore"}, False,
+                                             descending=False, ascending=True, avoid_caves=False)
+            self.assertIsNone(step)
+            self.assertEqual(self.bb.writes_this_tick, 0)
+            self.assertEqual(self.sim.block_name(0, -24, 0), "deepslate")
+
+    def test_deep_miner_climbs_to_surveyed_iron_eight_blocks_above(self):
+        self.sim.pos = [0.5, -26, 0.5]
+        self.sim.fill(-4, -29, -4, 13, -12, 4, "deepslate")
+        self.sim.fill(0, -26, 0, 0, -25, 0, "air")
+        self.sim.set_block(8, -18, 0, "deepslate_iron_ore")
+        self.sim.set_block(8, -18, 1, "cave_air")
+        for item, n in {"stone_pickaxe": 2, "coal": 4, "torch": 4, "cobblestone": 30,
+                        "oak_log": 6, "stick": 4, "crafting_table": 1}.items():
+            self.sim.give(item, n)
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 1)
+        heights = []
+        for _ in range(80):
+            self.observe()
+            status = task.tick(self.bb)
+            heights.append(self.bb.pos[1])
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            self.assertIn(status, ("RUNNING", "COMPLETED"))
+            if self.sim.inventory_counts.get("raw_iron"):
+                break
+        self.assertGreaterEqual(max(heights) - min(heights), 4)
+        self.assertEqual(self.sim.inventory_counts.get("raw_iron"), 1)
+        self.assertEqual(self.sim.block_name(0, -27, 0), "deepslate")
+
     def test_extinguished_furnace_releases_finished_iron(self):
         self._check_partial_batch_harvest(burning=False, timeout=60)
 

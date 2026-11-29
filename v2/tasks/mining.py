@@ -11,6 +11,7 @@ from v2.domain import (
     AIR_BLOCKS,
     Coord3,
     FOOD_ITEMS,
+    GRAVITY_BLOCKS,
     needs_food_to_regenerate,
     HAZARD_BLOCKS,
     LIQUID_BLOCKS,
@@ -596,9 +597,11 @@ class MineResourceTask(Task):
             level = -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY
             lower_iron = self.item == "raw_iron" and max(-53, y - 10) <= ore[1] < y - 1
             lower_diamond = self.item == "diamond" and max(self.target_y - 1, y - 12) <= ore[1] < y - 1
-            if not (level or lower_iron or lower_diamond):
+            upper_iron = self.item == "raw_iron" and y < 0 and 0 < ore[1] - y <= 10
+            if not (level or lower_iron or lower_diamond or upper_iron):
                 continue
-            cost = dist3(origin, ore) + 0.5 * max(0, y - ore[1] - 1)
+            climb = ore[1] - y if upper_iron else 0
+            cost = dist3(origin, ore) + 0.5 * max(0, y - ore[1] - 1, climb - 1)
             if ore == self._survey_ore:
                 cost -= 2.0
             candidates.append((cost, ore))
@@ -724,8 +727,9 @@ class MineResourceTask(Task):
         *,
         descending: bool,
         avoid_caves: bool,
+        ascending: bool = False,
     ) -> Optional[str]:
-        """Try all 4 cardinal directions in 1 tick for staircase descent or 1x2 horizontal tunneling."""
+        """Try cardinal directions for a checked staircase step or a level mining tunnel."""
         directions = [(self._dir_idx + n) % len(self._dirs) for n in range(len(self._dirs))]
         if self._survey_ore is not None:
             ox, _, oz = self._survey_ore
@@ -733,7 +737,8 @@ class MineResourceTask(Task):
         for index in directions:
             self._dir_idx = index
             dx, dz = self._dirs[index]
-            next_cell = (fx + dx, fy - int(descending), fz + dz)
+            next_y = fy + int(ascending) - int(descending)
+            next_cell = (fx + dx, next_y, fz + dz)
             if next_cell in self._blocked_approaches:
                 self._dir_idx += 1
                 continue
@@ -742,18 +747,20 @@ class MineResourceTask(Task):
             ):
                 self._dir_idx += 1
                 continue
-            if avoid_caves and self._direction_opens_into_cave(bb, fx, fy, fz, dx, dz, descending=descending):
+            if avoid_caves and self._direction_opens_into_cave(bb, fx, fy + int(ascending), fz, dx, dz, descending=descending):
                 self._dir_idx += 1
                 continue
+            check_cells = [(fx + dx, next_y + 1, fz + dz), next_cell]
             if descending:
-                check_cells = [(fx + dx, fy + 1, fz + dz), (fx + dx, fy, fz + dz), (fx + dx, fy - 1, fz + dz)]
-                floor_cell = (fx + dx, fy - 2, fz + dz)
-                step_y = float(fy - 1)
-            else:
-                check_cells = [(fx + dx, fy + 1, fz + dz), (fx + dx, fy, fz + dz)]
-                floor_cell = (fx + dx, fy - 1, fz + dz)
-                step_y = float(fy)
-            fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, check_cells + [floor_cell], max_age=3.0)
+                check_cells.insert(0, (fx + dx, fy + 1, fz + dz))
+            elif ascending:
+                check_cells.insert(0, (fx, fy + 2, fz))
+            floor_cell = (fx + dx, next_y - 1, fz + dz)
+            ceiling = [(fx, fy + 3, fz), (fx + dx, fy + 3, fz + dz)] if ascending else []
+            fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, check_cells + [floor_cell] + ceiling, max_age=3.0)
+            if ascending and any(not fetched.get(c) or fetched[c].name in GRAVITY_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS
+                                 for c in ceiling):
+                continue
             floor_ent = fetched.get(floor_cell)
             if floor_ent is not None and floor_ent.name in WATER_BLOCKS:
                 plug_res = self._try_plug_water_cell(bb, floor_cell)
@@ -763,7 +770,7 @@ class MineResourceTask(Task):
                 if plug_res == "FAILED_WRITE":
                     return "RUNNING"
                 continue
-            if not descending and not avoid_caves and floor_ent is not None and floor_ent.name in AIR_BLOCKS:
+            if next_y == fy and not avoid_caves and floor_ent is not None and floor_ent.name in AIR_BLOCKS:
                 fill = self._fill_level_gap(bb, (fx, fy, fz), dx, dz)
                 if fill is not None:
                     return fill
@@ -799,7 +806,7 @@ class MineResourceTask(Task):
             if blocked_by_hazard:
                 self._dir_idx += 1
                 continue
-            n_out = self._nav.step_to(bb, (fx + dx + 0.5, step_y, fz + dz + 0.5), tolerance=0.35)
+            n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(next_y), fz + dz + 0.5), tolerance=0.35)
             if n_out.status != "FAILED_LOCAL":
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
             if n_out.reason not in {"interrupted", "not_ready", "dead"}:
@@ -1110,7 +1117,9 @@ class MineResourceTask(Task):
         if self._survey_ore is not None:
             vein_landing = self._survey_ore[1] + 1
             depth = max(self.target_y, vein_landing) if diamond_descent or iron_descent else min(self.target_y, vein_landing)
-        if fy > depth:
+        climb_to_iron = (self.item == "raw_iron" and self._survey_ore is not None
+                         and self._survey_ore[1] - fy > self.CLOSE_ORE_MAX_DY)
+        if fy > depth or climb_to_iron:
             for avoid_caves in cave_passes:
                 step_res = self._advance_tunnel_step(
                     bb,
@@ -1119,7 +1128,8 @@ class MineResourceTask(Task):
                     fz,
                     gather_types,
                     clear_collect,
-                    descending=True,
+                    descending=not climb_to_iron,
+                    ascending=climb_to_iron,
                     avoid_caves=avoid_caves,
                 )
                 if step_res is not None:
