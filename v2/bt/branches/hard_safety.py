@@ -30,6 +30,7 @@ from v2.domain import (
     PASS_THROUGH_BLOCKS,
     RANGED_MOBS,
     SCAFFOLD_BLOCKS,
+    STABLE_ROCK_BLOCKS,
     WATER_BLOCKS,
     Coord3,
     block_coord,
@@ -168,6 +169,32 @@ class HardSafetyBranch(Node):
             return True
         return bb.last_hurt_at > 0.0 and (time.time() - bb.last_hurt_at) <= 6.0
 
+    def _cave_spider_behind_rock(self, bb: Blackboard, pos: Sequence[float]) -> bool:
+        """Check for a thick rock barrier across both body heights in a deep mineshaft."""
+        px, py, pz = bb.pos
+        dx, dy, dz = pos[0] - px, pos[1] - py, pos[2] - pz
+        span = math.hypot(dx, dz)
+        if span < 4:
+            return False
+        columns = []
+        for distance in range(1, min(7, math.ceil(span))):
+            t = distance / span
+            x, z = math.floor(px + dx * t), math.floor(pz + dz * t)
+            feet = math.floor(py + dy * t + 0.35)
+            head = math.floor(py + dy * t + 1.62 * (1 - t) + 0.5 * t)
+            columns.append(((x, feet, z), (x, head, z)))
+        blocks = self.gateway.prefetch_blocks(bb.dimension, [c for pair in columns for c in pair], max_age=4.0)
+        first = None
+        for foot, head in columns:
+            if not all(blocks.get(c) and blocks[c].name in STABLE_ROCK_BLOCKS for c in (foot, head)):
+                first = None
+                continue
+            if first is None:
+                first = foot
+            elif math.hypot(first[0] - foot[0], first[2] - foot[2]) >= 2:
+                return True
+        return False
+
     def _collect_actionable_threats(
         self,
         bb: Blackboard,
@@ -209,6 +236,8 @@ class HardSafetyBranch(Node):
             if in_burrow and not hurt:
                 continue
             if not is_ranged and dy >= 3.0 and not hurt:
+                continue
+            if name == "cave_spider" and py < 0 and bb.dimension == "overworld" and not hurt and self._cave_spider_behind_rock(bb, epos):
                 continue
             candidates.append((d3, ent))
 

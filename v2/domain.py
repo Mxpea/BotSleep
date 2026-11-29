@@ -54,6 +54,10 @@ NON_SOLID_BLOCKS: FrozenSet[str] = PASS_THROUGH_BLOCKS | LIQUID_BLOCKS
 HAZARD_BLOCKS: FrozenSet[str] = LAVA_BLOCKS | frozenset({
     "fire", "soul_fire", "campfire", "soul_campfire", "magma_block", "cactus", "sweet_berry_bush", "wither_rose",
 })
+STABLE_ROCK_BLOCKS: FrozenSet[str] = frozenset({
+    "stone", "deepslate", "cobblestone", "cobbled_deepslate",
+    "andesite", "diorite", "granite", "tuff", "sandstone",
+})
 SOFT_OCCLUDERS: FrozenSet[str] = frozenset({
     "short_grass", "tall_grass", "fern", "large_fern", "bush", "dead_bush", "snow",
     "dandelion", "poppy", "sugar_cane", "vine", "leaf_litter", "dirt", "grass_block",

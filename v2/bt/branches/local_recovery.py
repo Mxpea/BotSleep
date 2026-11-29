@@ -29,6 +29,7 @@ from v2.domain import (
     RANGED_MOBS,
     SCAFFOLD_BLOCKS,
     SOFT_OCCLUDERS,
+    STABLE_ROCK_BLOCKS,
     WATER_BLOCKS,
     block_coord,
     dist3,
@@ -51,10 +52,6 @@ _SHORE_BEARINGS: Tuple[Tuple[float, float], ...] = (
 )
 _WATER_BANK_DIG_BLOCKS = SOFT_OCCLUDERS | LEAF_BLOCKS | frozenset({
     "sand", "red_sand", "gravel", "clay", "mud", "snow_block",
-})
-_STABLE_ROCK_BLOCKS = frozenset({
-    "stone", "deepslate", "cobblestone", "cobbled_deepslate",
-    "andesite", "diorite", "granite", "tuff", "sandstone",
 })
 _CARDINAL_OFFSETS_2D: Tuple[Tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 _CARDINAL_OFFSETS_3D: Tuple[Coord3, ...] = (
@@ -244,7 +241,7 @@ class LocalRecoveryBranch(Node):
                     ent = bank_fetched.get(c)
                     if (
                         ent is None
-                        or ent.name not in _STABLE_ROCK_BLOCKS
+                        or ent.name not in STABLE_ROCK_BLOCKS
                         or ent.name in HAZARD_BLOCKS
                         or ent.name in {"bedrock", "obsidian"}
                         or self.gateway.unreachable.is_blocked(bb.dimension, c, "dig")
@@ -428,12 +425,12 @@ class LocalRecoveryBranch(Node):
             shell = [(cx, y - 1, cz), (cx, y + 1, cz), (cx + dx, y, cz + dz),
                      (cx + dz, y, cz - dx), (cx - dz, y, cz + dx)]
             blocks = self.gateway.prefetch_blocks(bb.dimension, [pos, *shell], max_age=2.0)
-            if any((entry := blocks.get(c)) is None or entry.name not in _STABLE_ROCK_BLOCKS for c in shell):
+            if any((entry := blocks.get(c)) is None or entry.name not in STABLE_ROCK_BLOCKS for c in shell):
                 continue
             target = blocks.get(pos)
             if target is None:
                 continue
-            if target.name in _STABLE_ROCK_BLOCKS:
+            if target.name in STABLE_ROCK_BLOCKS:
                 if not any(bb.inventory_counts.get(pick) for pick in PICKAXE_TIERS):
                     continue
                 bb.last_action_outcome = "shelter_cut_workbench_space"

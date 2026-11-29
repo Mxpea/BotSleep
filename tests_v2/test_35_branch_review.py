@@ -154,6 +154,26 @@ class TestBranchReview(unittest.TestCase):
         self.assertEqual(len(set(attempts)), 4)
         self.assertEqual(self.sim.inventory_counts.get("furnace"), 1)
 
+    def test_mineshaft_spiders_behind_thick_rock_do_not_preempt_open_or_contact_threats(self):
+        self.sim.pos = [0.5, -21, 0.5]
+        self.sim.fill(1, -22, -1, 4, -19, 1, "deepslate")
+        self.observe()
+        safety = HardSafetyBranch(self.gw, self.ctx.journal)
+        spider = {"id": 8, "name": "cave_spider", "pos": [6.5, -21, 0.5]}
+        open_spider = {"id": 9, "name": "cave_spider", "pos": [0.5, -21, 6.5]}
+        self.bb.entities = [spider, open_spider]
+        threats = safety._collect_actionable_threats(self.bb, 12, recently_hurt=False)
+        self.assertEqual([e["id"] for _, e in threats], [9])
+        self.assertEqual(len(safety._collect_actionable_threats(self.bb, 12, recently_hurt=True)), 2)
+        self.bb.entities = [dict(spider, pos=[2.5, -21, 0.5])]
+        self.assertTrue(safety._collect_actionable_threats(self.bb, 12, recently_hurt=False))
+        self.bb.entities = [spider]
+        for x in range(1, 5):
+            self.sim.set_block(x, -21, 0, "air")
+            self.gw.write_through_dig("overworld", (x, -21, 0))
+        self.assertTrue(safety._collect_actionable_threats(self.bb, 12, recently_hurt=False))
+        self.assertEqual(self.bb.writes_this_tick, 0)
+
     def test_extinguished_furnace_releases_finished_iron(self):
         self._check_partial_batch_harvest(burning=False, timeout=60)
 
