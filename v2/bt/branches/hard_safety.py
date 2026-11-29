@@ -195,6 +195,16 @@ class HardSafetyBranch(Node):
                 return True
         return False
 
+    def _burning_with_land_threat(self, bb: Blackboard, recently_hurt: bool) -> bool:
+        """Let normal combat or retreat take over after leaving a fire source."""
+        if bb.status.get("in_lava") or not self._collect_actionable_threats(bb, self.threat_radius, recently_hurt=recently_hurt):
+            return False
+        x, y, z = block_coord(bb.pos)
+        feet, floor = (x, y, z), (x, y - 1, z)
+        blocks = self.gateway.prefetch_blocks(bb.dimension, (feet, floor), max_age=1.0)
+        return bool(blocks.get(feet) and blocks[feet].name in AIR_BLOCKS
+                    and blocks.get(floor) and blocks[floor].name not in NON_SOLID_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS)
+
     def _collect_actionable_threats(
         self,
         bb: Blackboard,
@@ -1100,12 +1110,13 @@ class HardSafetyBranch(Node):
                 if not ok or (res is not None and res.get("changed") is False and not res.get("used")):
                     self._douse_cooldown_until = now_mono + 4.0
                 return status_ret
-            bb.last_action_outcome = "safety_escape_lava"
-            status_ret, _, _ = self._write_action(
-                bb, "control", {"forward": True, "jump": True, "ms": 400, "stop_on": ["death"]},
-                lambda: self.gateway.client.control(forward=True, jump=True, ms=400, stop_on=["death"]),
-            )
-            return status_ret
+            if not self._burning_with_land_threat(bb, recently_hurt):
+                bb.last_action_outcome = "safety_escape_lava"
+                status_ret, _, _ = self._write_action(
+                    bb, "control", {"forward": True, "jump": True, "ms": 400, "stop_on": ["death"]},
+                    lambda: self.gateway.client.control(forward=True, jump=True, ms=400, stop_on=["death"]),
+                )
+                return status_ret
 
         # 2) Low oxygen / drowning -> dig ceiling if trapped, else surface buoyancy pulse
         wounded_in_mine = bb.health <= 6 and bb.pos[1] < 54 and bb.oxygen <= 15

@@ -241,6 +241,25 @@ class TestBranchReview(unittest.TestCase):
         self.assertEqual(self.sim.inventory_counts.get("raw_iron"), 1)
         self.assertEqual(self.sim.block_name(0, -27, 0), "deepslate")
 
+    def test_burning_on_dry_ground_does_not_preempt_contact_defense(self):
+        self.sim.pos = [0.5, 72, 0.5]
+        self.sim.fill(-3, 71, -3, 3, 71, 3, "grass_block")
+        self.sim.on_fire = True
+        self.sim.health, self.sim.food = 3, 17
+        self.sim.add_entity(9, "zombie", [1.5, 72, 0.5], kind="hostile")
+        self.observe()
+        self.bb.entities = [{"id": 9, "name": "zombie", "type": "hostile", "pos": [1.5, 72, 0.5]}]
+        self.bb.recent_events = [{"type": "hurt", "source": "mob_attack", "source_entity": {"id": 9}}]
+        safety = HardSafetyBranch(self.gw, self.ctx.journal)
+        self.assertEqual(safety.update(self.bb), Status.RUNNING)
+        self.assertEqual(self.sim.write_calls[-1][0], "attack")
+        self.assertEqual(self.bb.writes_this_tick, 1)
+        self.sim.set_block(0, 72, 0, "lava")
+        self.observe()
+        self.assertEqual(safety.update(self.bb), Status.RUNNING)
+        self.assertEqual(self.sim.write_calls[-1][0], "control")
+        self.assertEqual(self.bb.writes_this_tick, 1)
+
     def test_extinguished_furnace_releases_finished_iron(self):
         self._check_partial_batch_harvest(burning=False, timeout=60)
 
