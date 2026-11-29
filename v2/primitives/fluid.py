@@ -36,6 +36,9 @@ class FluidPrimitive:
         plan = self.ctx.gateway.plan_liquid_interaction(bb.dimension, source, bb.pos, mode="pickup")
         y = block_coord(bb.pos)[1]
         if plan.status != "READY" or plan.stand_pos is None or plan.stand_pos[1] != y:
+            opening = self._expose_water_from_bank(bb, source)
+            if opening is not None:
+                return opening
             return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="no_level_bank")
         sx, _, sz = plan.stand_pos
         target = (sx + 0.5, float(y), sz + 0.5)
@@ -50,6 +53,40 @@ class FluidPrimitive:
             if any((e := blocks.get((x, y + dy, z))) is None or e.name not in dry_space for dy in (0, 1)):
                 return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="no_dry_bank_path")
         return self._nav.step_to(bb, target, tolerance=0.45, avoid_block_breaking=lambda _: True)
+
+    def _expose_water_from_bank(self, bb: Blackboard, source: Coord3) -> Optional[ActionOutcome]:
+        """Clear a thin, dry rock lid above reachable water while keeping the current footing."""
+        if (not bb.status.get("on_ground") or bb.status.get("in_water") or bb.status.get("in_lava")
+                or not any(bb.inventory_counts.get(p) for p in PICKAXE_TIERS)):
+            return None
+        x, y, z = block_coord(bb.pos)
+        sx, sy, sz = source
+        eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
+        aim = (sx + .5, sy + .85, sz + .5)
+        if sy != y - 1 or dist3(eye, aim) > 4.45:
+            return None
+        floor = (x, y - 1, z)
+        ray = [c for c in ray_cells(eye, aim) if c not in ((x, y, z), (x, y + 1, z), source)]
+        gw = self.ctx.gateway
+        blocks = gw.prefetch_blocks(bb.dimension, [floor, source, *ray], max_age=2.0)
+        water = blocks.get(source)
+        support = blocks.get(floor)
+        if (water is None or water.name != "water" or str(water.properties.get("level", 0)) != "0"
+                or support is None or not (support.name in STABLE_ROCK_BLOCKS or support.name.endswith("_ore"))):
+            return None
+        if any(not blocks.get(c) or blocks[c].name not in AIR_BLOCKS | STABLE_ROCK_BLOCKS for c in ray):
+            return None
+        rock = [c for c in ray if blocks[c].name in STABLE_ROCK_BLOCKS]
+        if not 1 <= len(rock) <= 2 or any(c[1] <= sy or c in (bb.get("protected_cells") or ()) for c in rock):
+            return None
+        faces = {c for obstacle in rock for c in _inflow_faces(obstacle)}
+        around = gw.prefetch_blocks(bb.dimension, faces, max_age=2.0)
+        if not all(_safe_roof_neighbor(around.get(c)) for c in faces):
+            return None
+        out = self._dig.dig_block(bb, rock[0], collect=False)
+        if out.status == "OK":
+            return ActionOutcome("PROGRESSED", "dig", reason="cleared_water_bank", details=out.details)
+        return out
 
     def choose_lava_source(self, bb: Blackboard, sources: Sequence[Coord3]) -> Coord3:
         """Prefer an exposed surface or dry pool roof among nearby, distance-sorted sources."""

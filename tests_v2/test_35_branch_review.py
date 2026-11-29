@@ -924,6 +924,44 @@ class TestBranchReview(unittest.TestCase):
         self.assertEqual((safety._knockback_after, safety._drown_stalls), (0, 0))
         self.assertFalse(self.sim.write_calls)
 
+    def test_reachable_covered_water_is_opened_from_the_dry_bank(self):
+        self.sim.pos = [3.6, 53, 2.5]
+        self.sim.fill(-2, 49, -2, 9, 57, 9, "stone")
+        self.sim.fill(3, 53, 2, 3, 54, 3, "air")
+        source = (4, 52, 4)
+        self.sim.set_block(*source, "water", {"level": 0})
+        self.sim.set_block(5, 52, 4, "air")
+        self.sim.set_block(3, 52, 2, "coal_ore")
+        self.sim.give("stone_pickaxe", 1)
+        self.sim.give("bucket", 1)
+        task = AcquireItemTask(self.ctx, self.cat, "water_bucket", 1)
+        for _ in range(6):
+            self.observe()
+            task.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.inventory_counts.get("water_bucket"):
+                break
+        self.assertEqual(self.sim.inventory_counts.get("water_bucket"), 1)
+        self.assertEqual(self.sim.pos, [3.6, 53, 2.5])
+        self.assertEqual(self.sim.block_name(3, 52, 2), "coal_ore")
+
+    def test_water_bank_leaves_cover_intact_above_a_wet_side_or_under_gravel(self):
+        self.sim.pos = [3.6, 53, 2.5]
+        self.sim.fill(-2, 49, -2, 9, 57, 9, "stone")
+        self.sim.fill(3, 53, 2, 3, 54, 3, "air")
+        source = (4, 52, 4)
+        self.sim.set_block(*source, "water")
+        self.sim.give("stone_pickaxe", 1)
+        fluid = FluidPrimitive(self.ctx)
+        for pos, obstacle in [((5, 53, 3), "water"), ((4, 54, 3), "gravel")]:
+            self.sim.set_block(*pos, obstacle)
+            self.gw.invalidate_unknown_radius("overworld", pos, radius=1)
+            self.observe()
+            self.assertIsNone(fluid._expose_water_from_bank(self.bb, source))
+            self.assertEqual(self.bb.writes_this_tick, 0)
+            self.sim.set_block(*pos, "stone")
+            self.gw.invalidate_unknown_radius("overworld", pos, radius=1)
+
     def test_dry_bank_torch_grass_and_liquid_fire_blockers(self):
         fluid = FluidPrimitive(self.ctx)
         source = (4, 45, 1)
