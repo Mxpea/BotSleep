@@ -170,6 +170,32 @@ class TestCombatSafetyAndEating(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_unarmed_spawn_uses_a_lower_stone_ledge_to_break_arrow_sight(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 67, 0.5))
+        sim.fill(-8, 64, -5, 8, 66, 5, "stone")
+        sim.set_block(-2, 66, 0, "air")
+        sim.set_block(-3, 67, 0, "stone")
+        sim.time_of_day, sim.health, sim.food = 17500, 8, 20
+        sim.add_entity(360, "skeleton", (-4.3, 67, 0.3), kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "SpawnLedge", "w1")
+            client = MinecraftAgentClient(srv.base_url, "SpawnLedge", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                gw.prefetch_blocks("overworld", [(x, y, z) for x in range(-4, 2)
+                                                for y in range(65, 70) for z in range(-1, 2)])
+                rt = BTRuntime(gw, PendingTransactionJournal(db), enable_auto_sleep=False)
+                sim.push_event("hurt", source="arrow", source_entity={"id": 360, "name": "skeleton"})
+                rt.tick_once()
+                self.assertEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual(sim.write_calls[-1][0], "move_to")
+                self.assertEqual(sim.pos, [-1.5, 66.0, 0.5])
+                self.assertTrue(gw.entity_sight_blocked("overworld", sim.pos, (-4.3, 67, 0.3)))
+            finally:
+                client.close()
+                db.close()
+
     def test_equips_highest_damage_weapon_before_striking_excluding_tools(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-8, 63, -8, 8, 63, 8, "stone")

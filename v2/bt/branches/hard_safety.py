@@ -668,6 +668,28 @@ class HardSafetyBranch(Node):
 
         return round(px + ux * retreat_step, 1), None, round(pz + uz * retreat_step, 1), False
 
+    def _nearby_rock_cover(self, bb: Blackboard, shooter: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
+        """Use observed terrain within two steps when a close archer has a clear shot."""
+        if (not bb.status.get("on_ground", True) or bb.status.get("in_water")
+                or self._is_los_occluded(bb, shooter["pos"], prefetch=False)):
+            return None
+        x, y, z = block_coord(bb.pos)
+        offsets = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1),
+                   (2, 0), (-2, 0), (0, 2), (0, -2))
+        for dx, dz in offsets:
+            for dy in (0, -1, 1):
+                cell = (x + dx, y + dy, z + dz)
+                if not self._is_dry_ground_cell(bb.dimension, cell, allow_fetch=False):
+                    continue
+                dest = (cell[0] + 0.5, float(cell[1]), cell[2] + 0.5)
+                if any(dist3(dest, mob["pos"]) < (5 if mob.get("name") == "creeper" else 2.5)
+                       for _, mob in self._last_all_near):
+                    continue
+                if (not self.gateway.unreachable.is_blocked(bb.dimension, cell, "arrow_cover")
+                        and self.gateway.entity_sight_blocked(bb.dimension, dest, shooter["pos"], prefetch=False)):
+                    return dest
+        return None
+
     def _find_tree_cover(self, bb: Blackboard, shooter: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
         """Use a nearby trunk to interrupt the archer's line of fire."""
         now = time.monotonic()
@@ -1115,8 +1137,8 @@ class HardSafetyBranch(Node):
         # 4) Actionable nearby hostile threat (hysteresis + night burrow + safe eating + shield + combat/retreat)
         threat = self._find_actionable_threat(bb, recently_hurt=recently_hurt)
 
-        if (threat is not None and bb.health <= 10 and bb.shield_equipped
-                and threat.get("name") in {"skeleton", "stray", "bogged", "pillager"}
+        archer = threat is not None and threat.get("name") in {"skeleton", "stray", "bogged", "pillager"}
+        if (archer and bb.health <= 10 and bb.shield_equipped
                 and dist3(bb.pos, threat["pos"]) <= 3 and not self._is_los_occluded(bb, threat["pos"])):
             # A shooter sharing the shaft follows each downward dig into the player's cell.
             self._burrow_origin = None
@@ -1136,6 +1158,13 @@ class HardSafetyBranch(Node):
                 return result
             return self._strike_with_best_weapon(bb, threat, name, max_hits=1)
 
+        shot_without_shield = (archer and bb.health <= 14 and recently_hurt and not self._has_shield(bb)
+                               and bb.last_hurt_source.rsplit(":", 1)[-1] == "arrow")
+        if shot_without_shield and dist3(bb.pos, threat["pos"]) <= 8:
+            cover = self._nearby_rock_cover(bb, threat)
+            if cover is not None:
+                return self._retreat_on_land(bb, threat, cover, precise_cover=True)
+
         if (threat is not None and recently_hurt and bb.health <= 12 and self._burrow_origin is None
                 and not st.get("in_water") and st.get("on_ground", True) and self._last_all_near[0][0] <= 6
                 and not self._has_shield(bb) and not self._has_melee_weapon(bb.inventory_counts)):
@@ -1143,9 +1172,7 @@ class HardSafetyBranch(Node):
             if escape is not None:
                 return self._retreat_on_land(bb, threat, escape)
 
-        if (threat is not None and threat.get("name") in {"skeleton", "stray", "bogged", "pillager"}
-                and bb.health <= 14 and recently_hurt and bb.last_hurt_source.rsplit(":", 1)[-1] == "arrow"
-                and not self._has_shield(bb)):
+        if shot_without_shield:
             tree = self._find_tree_cover(bb, threat)
             if tree is not None:
                 return self._retreat_on_land(bb, threat, tree, precise_cover=True)
