@@ -776,6 +776,8 @@ class VirtualMcApiServer:
                     if cell == (tx, ty, tz):
                         break
                     cname = self.block_name(*cell)
+                    if cname == "water" and str(self.block_props(*cell).get("level", "0")) != "0":
+                        continue
                     if cname not in AIR_BLOCKS:
                         raise SimAPIError("target_occluded", f"ray to {aim} blocked by {cname} at {cell}", {"blocker": list(cell), "blocker_name": cname})
                 self.consume("bucket", 1)

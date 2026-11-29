@@ -156,11 +156,10 @@ class FluidPrimitive:
                 return ActionOutcome("FAILED_LOCAL", "fluid_pour", reason="pour_no_change", details=out.details)
             # Invalidate 3x3x3 neighborhood because poured fluid flows and may cast obsidian on neighbors
             self.ctx.gateway.invalidate_unknown_radius(bb.dimension, target, radius=1)
-            self.ctx.gateway.write_through_place(
-                bb.dimension,
-                target,
-                "lava" if bucket_item == "lava_bucket" else "water",
-            )
+            # Lava can already be obsidian when the remote write returns. Liquid
+            # reports omit the level, so leave those cells invalidated for a fresh read.
+            if out.details.get("after") == "obsidian" and out.details.get("target") == list(target):
+                self.ctx.gateway.write_through_place(bb.dimension, target, "obsidian")
         return out
 
     def ignite(self, bb: Blackboard, target_pos: Coord3) -> ActionOutcome:
