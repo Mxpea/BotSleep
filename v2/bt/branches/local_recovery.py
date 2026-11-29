@@ -615,24 +615,13 @@ class LocalRecoveryBranch(Node):
                 bb.last_action_outcome = f"recovery_swim:{res.status.lower()}"
                 return Status.RUNNING
 
-        # 3) Canopy descent: safe drop (<= 4m, no lava) -> dig leaf; unsafe tall canopy -> lateral-to-trunk descent!
+        # 3) Descend from leaves without damaging a wounded player.
         fx, fy, fz = block_coord(bb.pos)
         below = self.gateway.get_block(bb.dimension, (fx, fy - 1, fz), allow_fetch=True)
         if below is not None and below.name in LEAF_BLOCKS:
             column = [(fx, fy - d, fz) for d in range(2, 7)]
             fetched = self.gateway.prefetch_blocks(bb.dimension, column)
-            safe_drop = False
-            for d in range(2, 7):
-                ent = fetched.get((fx, fy - d, fz))
-                if ent is None:
-                    break
-                if ent.name in HAZARD_BLOCKS:
-                    safe_drop = False
-                    break
-                if ent.name == "water" or ent.name not in NON_SOLID_BLOCKS:
-                    safe_drop = (d - 1) <= 4 or ent.name == "water"
-                    break
-            if safe_drop:
+            if self._unstuck.canopy_drop_depth(bb, (fx, fy, fz), fetched, start_d=2) is not None:
                 bb.last_action_outcome = "recovery_canopy_descend"
                 res_status = self._write_action(
                     bb, "dig", {"pos": [fx, fy - 1, fz]},
@@ -641,7 +630,7 @@ class LocalRecoveryBranch(Node):
                 if res_status == Status.RUNNING and not bb.get("pending_frozen"):
                     self.gateway.write_through_dig(bb.dimension, (fx, fy - 1, fz))
                 return res_status
-            # Tall canopy (> 4m lethal drop): step laterally toward trunk or safe-drop neighbor without digging underfoot!
+            # Move toward a trunk or a lower ledge instead of breaking the leaf underfoot.
             lateral_res = self._unstuck.try_canopy_lateral_to_trunk(bb)
             if lateral_res is not None:
                 return lateral_res

@@ -372,6 +372,25 @@ class TestAntiDeadlockAndHysteresis(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_wounded_player_leaves_a_four_block_canopy_drop_by_a_lower_ledge(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
+        sim.fill(-3, 71, -3, 3, 71, 3, "stone")
+        sim.set_block(0, 75, 0, "birch_leaves")
+        sim.set_block(1, 72, 0, "stone")
+        sim.health = 14
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "CanopyLedge", "w1")
+            self.addCleanup(db.close)
+            client = MinecraftAgentClient(srv.base_url, "CanopyLedge", "pass")
+            self.addCleanup(client.close)
+            client.login()
+            rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+            rt.tick_once()
+            self.assertEqual(sim.block_name(0, 75, 0), "birch_leaves")
+            self.assertEqual(rt.bb.last_action_outcome, "unstuck_l3_canopy_lateral_to_trunk")
+            self.assertLessEqual(rt.bb.writes_this_tick, 1)
+            self.assertEqual(rt.bb.status["health"], 14)
+
     def test_tall_canopy_leaf_roof_moves_to_trunk_not_corner_and_steps_down(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 72.0, 0.5))
         sim.fill(-4, 63, -4, 8, 63, 4, "stone")
