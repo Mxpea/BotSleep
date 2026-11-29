@@ -115,6 +115,12 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                         if sealed:
                             self.assertEqual(sim.block_name(0, 64, 0), "dirt")
                             self.assertEqual(sim.pos[1], 62)
+                            sim.entities.clear()
+                            sim.time_of_day = 500
+                            rt.tick_once()
+                            self.assertFalse(rt.bb.get("in_sealed_burrow"))
+                            self.assertEqual(sim.block_name(0, 64, 0), "air")
+                            self.assertLessEqual(rt.bb.writes_this_tick, 1)
                         else:
                             self.assertEqual(sim.block_name(0, 63, 0), "stone")
                     finally:

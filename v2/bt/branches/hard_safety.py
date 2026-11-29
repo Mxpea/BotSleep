@@ -869,6 +869,7 @@ class HardSafetyBranch(Node):
         if cap_ent is not None and cap_ent.name not in NON_SOLID_BLOCKS:
             bb.set("in_sealed_burrow", True, writer=self.name)
             bb.set("sealed_burrow_cap", (bb.dimension, cap_cell), writer=self.name)
+            bb.set("placed_burrow_roof", None, writer=self.name)
             bb.last_action_outcome = "safety_burrow_sealed"
             self._burrow_origin = None
             self._burrow_deep = False
@@ -892,6 +893,7 @@ class HardSafetyBranch(Node):
             self.gateway.write_through_place(bb.dimension, cap_cell, scaffold)
             bb.set("in_sealed_burrow", True, writer=self.name)
             bb.set("sealed_burrow_cap", (bb.dimension, cap_cell), writer=self.name)
+            bb.set("placed_burrow_roof", (bb.dimension, cap_cell, scaffold), writer=self.name)
             bb.last_action_outcome = "safety_burrow_sealed"
             self._burrow_origin = None
             self._burrow_deep = False
@@ -912,6 +914,28 @@ class HardSafetyBranch(Node):
             self._burrow_origin = None
             self._burrow_deep = False
         return status_ret
+
+    def _reopen_burrow(self, bb: Blackboard) -> Optional[Status]:
+        owned = bb.get("placed_burrow_roof")
+        if not owned:
+            return None
+        dim, cell, material = owned
+        x, y, z = cell
+        if (dim, cell) != bb.get("sealed_burrow_cap") or block_coord(bb.pos) != (x, y - 2, z):
+            return None
+        sides = [(x + dx, y, z + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+        above = (x, y + 1, z)
+        blocks = self.gateway.prefetch_blocks(dim, [cell, above] + sides, max_age=1.0)
+        if not (blocks.get(cell) and blocks[cell].name == material and blocks.get(above) and blocks[above].name in AIR_BLOCKS):
+            return None
+        if any((block := blocks.get(c)) is None or block.name in LIQUID_BLOCKS | HAZARD_BLOCKS for c in sides):
+            return None
+        bb.last_action_outcome = "safety_reopen_burrow"
+        status, _, ok = self._write_action(bb, "dig", {"pos": list(cell), "collect": True},
+                                           lambda: self.gateway.client.dig(list(cell), collect=True))
+        if ok:
+            self.gateway.write_through_dig(dim, cell)
+        return status
 
     def _swim_to_adjacent_air(self, bb: Blackboard) -> Optional[Status]:
         origin = x, y, z = block_coord(bb.pos)
@@ -1125,10 +1149,14 @@ class HardSafetyBranch(Node):
                 and dist3(bb.pos, ent["pos"]) <= self.threat_radius
             ]
             if exposed or (not is_night and not close_hostiles) or (bb.health >= 14.0 and not recently_hurt and not close_hostiles):
+                reopened = None if exposed else self._reopen_burrow(bb)
                 bb.set("in_sealed_burrow", False, writer=self.name)
                 bb.set("sealed_burrow_cap", None, writer=self.name)
+                bb.set("placed_burrow_roof", None, writer=self.name)
                 self._burrow_origin = None
                 self._burrow_deep = False
+                if reopened is not None:
+                    return reopened
 
         if self._burrow_origin is not None and (not is_night and not self._last_retreat_failed) and bb.health >= 14.0:
             self._burrow_origin = None
