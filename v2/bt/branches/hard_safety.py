@@ -743,7 +743,8 @@ class HardSafetyBranch(Node):
         return status
 
     def _can_safe_burrow(self, bb: Blackboard) -> bool:
-        if pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is None:
+        needs_soil = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is None
+        if needs_soil and (not self._last_all_near or self._last_all_near[0][0] < 6):
             return False
         fx, fy, fz = block_coord(bb.pos)
         column = [(fx, fy - dy, fz) for dy in (1, 2, 3)]
@@ -756,6 +757,12 @@ class HardSafetyBranch(Node):
             return False
         if floor is None or floor.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS):
             return False
+        if needs_soil:
+            # Digging these blocks by hand supplies the dirt needed to close the roof.
+            if any(block.name not in {"grass_block", "dirt"} for block in (d1, d2)):
+                return False
+            if any((nb := blocks.get(cell)) is None or nb.name in NON_SOLID_BLOCKS for cell in sides):
+                return False
         return all((nb := blocks.get(cell)) is not None and nb.name not in (LIQUID_BLOCKS | HAZARD_BLOCKS) for cell in sides)
 
     def _step_emergency_burrow(self, bb: Blackboard) -> Optional[Status]:
@@ -1143,7 +1150,6 @@ class HardSafetyBranch(Node):
             and is_night
             and not st.get("in_water")
             and not st.get("submerged")
-            and (self._burrow_origin is not None or pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is not None)
         ):
             # At a shaft mouth a wounded, hungry miner can still dig while a group is approaching.
             # Once a pursuer is within striking distance, leave the immediate response to combat.

@@ -92,6 +92,35 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_empty_handed_night_shelter_uses_its_excavated_soil(self) -> None:
+        for ground, sealed in (("grass_block", True), ("stone", False)):
+            with self.subTest(ground=ground), tempfile.TemporaryDirectory() as td:
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+                sim.fill(-12, 60, -12, 12, 63, 12, "dirt" if sealed else "stone")
+                sim.set_block(0, 63, 0, ground)
+                sim.time_of_day, sim.health, sim.food = 19000, 7, 15
+                sim.add_entity(211, "zombie", [7.5, 64, 0.5], kind="hostile")
+                with VirtualMcHttpServer(sim) as srv:
+                    db = UnifiedWorldDB.for_scope(td, srv.base_url, "SoilShelterBot", "w1")
+                    client = MinecraftAgentClient(srv.base_url, "SoilShelterBot", "pass")
+                    try:
+                        client.login()
+                        rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                        for _ in range(5 if sealed else 1):
+                            rt.tick_once()
+                            self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                            if rt.bb.get("in_sealed_burrow"):
+                                break
+                        self.assertEqual(bool(rt.bb.get("in_sealed_burrow")), sealed)
+                        if sealed:
+                            self.assertEqual(sim.block_name(0, 64, 0), "dirt")
+                            self.assertEqual(sim.pos[1], 62)
+                        else:
+                            self.assertEqual(sim.block_name(0, 63, 0), "stone")
+                    finally:
+                        client.close()
+                        db.close()
+
     def test_night_low_hp_emergency_burrow_shelter_and_exit_rules(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         # Thick 4-layer solid ground y=60..63 so digging 2 blocks down leaves safe floor y=61 and y=60
