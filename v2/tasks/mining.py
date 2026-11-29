@@ -33,7 +33,7 @@ from v2.primitives.craft import CraftPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
-from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, nearest_overworld_log, wood_equivalents
+from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, convertible_planks, nearest_overworld_log, wood_equivalents
 from v2.tasks.base import Task
 from v2.tasks.catalogue import OVERWORLD_LOG_TYPES, TaskCatalogue
 from v2.tasks.food import HuntFoodTask, nearby_food_animals
@@ -1033,13 +1033,15 @@ class MineResourceTask(Task):
 
         # 1c) Deep deepslate gate (target_y < 0 and fy >= 0)
         if self.target_y < 0 and fy >= 0:
+            plank_potential = convertible_planks(inv)
+            # Four loose planks can supply the bench while sixteen remain for the descent.
+            bench_available = inv.get("crafting_table", 0) > 0 or plank_potential >= 20
             equipped_at_depth = (
-                inv.get("crafting_table", 0) > 0 and inv.get("stone_pickaxe", 0) > 0
+                bench_available and inv.get("stone_pickaxe", 0) > 0
                 and (inv.get("coal", 0) + inv.get("charcoal", 0) > 0 or inv.get("torch", 0) >= 4)
                 and (fy <= 16 or (fy < 54 and inv.get("stick", 0) >= 2
                                   and is_underground(bb, self.ctx.gateway)))
             )
-            plank_potential = 4 * sum(inv.get(l, 0) for l in OVERWORLD_LOG_TYPES) + sum(inv.get(p, 0) for p in PLANK_ITEMS)
             required_wood = 16 if equipped_at_depth else 32
             # Six logs cover a replacement bench, handles and fuel while the second pick works.
             if (not equipped_at_depth and 24 <= plank_potential < 32 and inv.get("stone_pickaxe", 0)

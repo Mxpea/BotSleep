@@ -83,6 +83,34 @@ class TestDeepY53MiningAndDeepslate(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_deep_descent_can_budget_a_bench_from_wood_but_not_from_sticks(self) -> None:
+        for logs, needs_spare in ((5, False), (4, True)):
+            with self.subTest(logs=logs), tempfile.TemporaryDirectory() as td:
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 5.0, 0.5))
+                sim.fill(-3, -3, -3, 7, 8, 5, "stone")
+                sim.fill(0, 5, 0, 0, 6, 0, "air")
+                for item, count in (("iron_pickaxe", 1), ("stone_pickaxe", 2), ("birch_log", logs),
+                                    ("stick", 40), ("coal", 4), ("cobblestone", 32)):
+                    sim.give(item, count)
+                with VirtualMcHttpServer(sim) as srv:
+                    db = UnifiedWorldDB.for_scope(td, srv.base_url, "BenchStock", "w1")
+                    client = MinecraftAgentClient(srv.base_url, "BenchStock", "pass")
+                    try:
+                        client.login()
+                        journal = PendingTransactionJournal(db)
+                        gw = VirtualWorldGateway(client, db=db)
+                        rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                        task = MineResourceTask(PrimitiveContext(gw, journal), TaskCatalogue(), "diamond", 3)
+                        rt.mount_goal(task)
+                        with patch("v2.tasks.mining._pickaxe_effective_durability", return_value=218):
+                            rt.tick_once()
+                        self.assertEqual(getattr(task._active_child, "name", "") == "acquire:iron_pickaxex2", needs_spare)
+                        if not needs_spare:
+                            self.assertEqual(sim.write_calls[-1][0], "dig")
+                    finally:
+                        client.close()
+                        db.close()
+
     def test_worn_iron_pick_reaches_surveyed_diamonds_before_making_a_spare(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 0, 0.5))
         sim.fill(-4, -5, -5, 12, 5, 5, "deepslate")
