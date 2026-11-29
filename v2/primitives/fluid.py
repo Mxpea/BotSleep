@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from v2.bt.blackboard import Blackboard
-from v2.domain import AIR_BLOCKS, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, PASS_THROUGH_BLOCKS, Coord3, block_coord, dist3
+from v2.domain import (
+    AIR_BLOCKS, GRAVITY_BLOCKS, HAZARD_BLOCKS, LAVA_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS,
+    PASS_THROUGH_BLOCKS, PICKAXE_TIERS, STABLE_ROCK_BLOCKS, Coord3, block_coord, dist3,
+)
 from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.dig_collect import DigCollectPrimitive
@@ -36,6 +41,64 @@ class FluidPrimitive:
                 return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="no_dry_bank_path")
         return self._nav.step_to(bb, target, tolerance=0.45, avoid_block_breaking=lambda _: True)
 
+    def _open_lava_bank(self, bb: Blackboard, source: Coord3) -> Optional[ActionOutcome]:
+        """Approach from solid ground a block above the pool, then open its roof from the side."""
+        gw = self.ctx.gateway
+        dim = bb.dimension
+        liquid = gw.peek_block(dim, source)
+        if liquid is None or liquid.name not in LAVA_BLOCKS or str(liquid.properties.get("level", 0)) != "0":
+            return None
+        if bb.status.get("in_water") or bb.status.get("in_lava") or not any(bb.inventory_counts.get(p) for p in PICKAXE_TIERS):
+            return None
+        tx, ty, tz = source
+        here = block_coord(bb.pos)
+        floor = (here[0], here[1] - 1, here[2])
+        aim = (tx + 0.5, ty + 0.85, tz + 0.5)
+        stances = [(tx + dx, ty + 1, tz + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+        stances.sort(key=lambda c: dist3(bb.pos, (c[0] + .5, c[1], c[2] + .5)))
+        for stand in stances:
+            if gw.unreachable.is_edge_blocked(dim, here, stand):
+                continue
+            x, y, z = stand
+            head = (x, y + 1, z)
+            base = (x, y - 1, z)
+            eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2]) if here == stand else (x + .5, y + 1.62, z + .5)
+            sight = [c for c in ray_cells(eye, aim) if c not in (stand, head, source)]
+            cells = [stand, head, *sight]
+            blocks = gw.prefetch_blocks(dim, [base, *cells], max_age=2.0)
+            if not blocks.get(base) or blocks[base].name not in STABLE_ROCK_BLOCKS:
+                continue
+            if any(not blocks.get(c) or blocks[c].name not in AIR_BLOCKS | STABLE_ROCK_BLOCKS for c in cells):
+                continue
+            rock = [c for c in cells if blocks[c].name in STABLE_ROCK_BLOCKS]
+            if not rock or any(c[1] <= ty or c == floor or c in (bb.get("protected_cells") or ()) for c in rock):
+                continue
+            # Lava below the pool roof stays below. Fluids to the side or above
+            # would enter the opening, as would an unsupported falling block.
+            around = {(cx + dx, cy + dy, cz + dz) for cx, cy, cz in rock
+                      for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0))}
+            adjacent = gw.prefetch_blocks(dim, around, max_age=2.0)
+            if any(not (entry := adjacent.get(c)) or entry.name in LIQUID_BLOCKS | HAZARD_BLOCKS | GRAVITY_BLOCKS
+                   or str(entry.properties.get("waterlogged")).lower() == "true" for c in around):
+                continue
+            if here == stand:
+                out = self._dig.dig_block(bb, rock[0], collect=False)
+                if out.status == "OK":
+                    return ActionOutcome("PROGRESSED", "dig", reason="cleared_lava_roof", details=out.details)
+                return out
+            out = self._nav.step_to(bb, (x + .5, float(y), z + .5), tolerance=.45, prefer_3d=True,
+                                    avoid_block_breaking=lambda c: c[1] <= ty, allow_floor_opening=True)
+            if out.status == "OK":
+                return ActionOutcome("PROGRESSED", "navigate", reason="reached_lava_bank")
+            if out.status == "FAILED_LOCAL":
+                if out.reason in {"no_3d_path", "path_not_found"}:
+                    gw.unreachable.record_blocked_edge(dim, here, stand)
+                if bb.writes_this_tick:
+                    return ActionOutcome("PROGRESSED", out.action, reason=out.reason)
+                continue
+            return out
+        return None
+
     def pickup_liquid(self, bb: Blackboard, source_pos: Coord3, *, from_current_stance: bool = False) -> ActionOutcome:
         """Pick up a water/lava source block using exact upstream y+0.85 LOS planning (<= 1 write)."""
         if bb.inventory_counts.get("bucket", 0) < 1:
@@ -63,6 +126,10 @@ class FluidPrimitive:
             return ActionOutcome("PROGRESSED" if out.status == "OK" else out.status, "fluid_clear_occluder", reason=plan.reason, details={"occluder": list(plan.occluder_pos)})
 
         if plan.status != "READY" or plan.stand_pos is None:
+            if plan.reason == "no_clear_or_clearable_stance":
+                opening = self._open_lava_bank(bb, target)
+                if opening is not None:
+                    return opening
             self.ctx.gateway.unreachable.record_failure(bb.dimension, target, "fluid_pickup", plan.reason)
             return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason=plan.reason)
 

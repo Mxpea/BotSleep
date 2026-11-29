@@ -491,6 +491,40 @@ class TestBranchReview(unittest.TestCase):
                 self.assertEqual(self.sim.block_name(*pos), "air")
                 self.assertEqual(self.bb.writes_this_tick, 1)
 
+    def _covered_lava_pool(self):
+        self.sim.pos = [0.5, -27, 0.5]
+        self.sim.fill(-4, -30, -4, 5, -23, 4, "bedrock")
+        self.sim.set_block(0, -28, 0, "deepslate")
+        self.sim.fill(0, -27, 0, 0, -26, 0, "air")
+        self.sim.fill(1, -27, 0, 1, -26, 0, "deepslate")
+        self.sim.set_block(1, -28, 0, "lava")
+        self.sim.give("stone_pickaxe", 1)
+        self.sim.give("bucket", 1)
+
+    def test_bucket_opens_a_dry_shaft_above_a_covered_lava_source(self):
+        self._covered_lava_pool()
+        fluid = FluidPrimitive(self.ctx)
+        for _ in range(5):
+            self.observe()
+            out = fluid.pickup_liquid(self.bb, (1, -28, 0))
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if out.action == "dig":
+                self.assertEqual(out.status, "PROGRESSED")
+            if self.sim.inventory_counts.get("lava_bucket"):
+                break
+        self.assertEqual(self.sim.inventory_counts.get("lava_bucket"), 1)
+        self.assertEqual(self.sim.block_name(0, -28, 0), "deepslate")
+        self.assertEqual(self.sim.block_name(1, -28, 0), "air")
+
+    def test_bucket_preserves_a_lava_roof_with_water_against_its_side(self):
+        self._covered_lava_pool()
+        self.sim.set_block(1, -27, 1, "water")
+        self.observe()
+        result = FluidPrimitive(self.ctx).pickup_liquid(self.bb, (1, -28, 0))
+        self.assertEqual(result.status, "FAILED_LOCAL")
+        self.assertEqual(self.sim.write_calls, [])
+        self.assertEqual(self.sim.block_name(1, -27, 0), "deepslate")
+
     def test_miner_places_treads_before_opening_rock_over_a_gap(self):
         self.sim.pos = [0.5, 8.0, 0.5]
         self.sim.set_block(0, 7, 0, "cobblestone")
