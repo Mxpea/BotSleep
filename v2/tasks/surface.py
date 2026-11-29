@@ -137,6 +137,33 @@ class ReturnToSurfaceTask(Task):
         self._open_pillar_last_y = None
         super().stop(bb)
 
+    def _craft_escape_pick(self, bb: Blackboard) -> Optional[str]:
+        from v2.primitives.craft import CraftPrimitive
+        from v2.tasks.acquire import AcquireItemTask, convertible_planks
+        from v2.tasks.catalogue import TaskCatalogue
+
+        inv = bb.inventory_counts
+        stone = any(inv.get(item, 0) >= 3 for item in ("cobblestone", "cobbled_deepslate", "blackstone"))
+        planks = convertible_planks(inv)
+        if not stone and inv.get("iron_ingot", 0) < 3 and planks < 3:
+            return None
+        handles = 0 if inv.get("stick", 0) >= 2 else 2
+        if planks < handles:
+            return None
+        has_table = inv.get("crafting_table") or CraftPrimitive(self.ctx).find_nearby_table(bb) is not None
+        spare_planks = planks - handles - (0 if has_table else 4)
+        if spare_planks < 0:
+            return None
+        if stone:
+            pick = "stone_pickaxe"
+        elif inv.get("iron_ingot", 0) >= 3:
+            pick = "iron_pickaxe"
+        elif spare_planks >= 3:
+            pick = "wooden_pickaxe"
+        else:
+            return None
+        return self.run_child(bb, AcquireItemTask(self.ctx, TaskCatalogue(), pick, 1))
+
     def _try_plug_water_cell(self, bb: Blackboard, cell: Coord3) -> Optional[str]:
         scaffold = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
         if scaffold is None or self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "place"):
@@ -284,6 +311,9 @@ class ReturnToSurfaceTask(Task):
         if self._steps > self.max_steps:
             bb.last_failure_reason = "surface_escape_budget_exhausted"
             return "NEEDS_AI"
+
+        if self._active_child is not None:
+            return self.run_child(bb, self._active_child)
 
         # 1) Fast-path return via remembered surface_entry within 160m (bounded to max 8 stalled/blocked ticks)
         if not self._surface_route_exhausted:
@@ -453,10 +483,14 @@ class ReturnToSurfaceTask(Task):
                         )
                         has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
                         hard_digs = max(self._no_pick_hard_digs, int(bb.get("surface_no_pick_hard_digs", 0) or 0))
-                        if not is_soft_or_wood and not has_pick and hard_digs >= 2:
-                            bb.set("surface_no_pick_origin", bb.pos, writer="surface")
-                            bb.last_failure_reason = "surface_escape:no_pickaxe"
-                            return "NEEDS_AI"
+                        if not is_soft_or_wood and not has_pick:
+                            replacement = self._craft_escape_pick(bb)
+                            if replacement is not None:
+                                return replacement
+                            if hard_digs >= 2:
+                                bb.set("surface_no_pick_origin", bb.pos, writer="surface")
+                                bb.last_failure_reason = "surface_escape:no_pickaxe"
+                                return "NEEDS_AI"
                         d_out = self._dig.dig_block(bb, cell, collect=False)
                         if (
                             not is_soft_or_wood

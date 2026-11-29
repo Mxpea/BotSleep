@@ -370,6 +370,38 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_return_to_surface_replaces_a_broken_pickaxe_without_spending_the_bucket_iron(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 26, 0.5))
+        sim.fill(-4, 23, -4, 12, 31, 4, "stone")
+        sim.fill(-2, 26, 0, 0, 27, 0, "air")
+        for item, count in {"cobblestone": 24, "birch_planks": 6, "birch_log": 2,
+                            "stick": 5, "iron_ingot": 3, "bucket": 1}.items():
+            sim.give(item, count)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ExitPick", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ExitPick", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(ReturnToSurfaceTask(ctx, target_y=32))
+                for _ in range(60):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    self.assertIn(rt.bb.goal_status, ("RUNNING", "COMPLETED"))
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertEqual(rt.bb.goal_status, "COMPLETED")
+                self.assertGreater(sim.pos[1], 26)
+                self.assertEqual(sim.inventory_counts.get("stone_pickaxe"), 1)
+                self.assertEqual(sim.inventory_counts.get("crafting_table"), 1)
+                self.assertEqual(sim.inventory_counts.get("iron_ingot"), 3)
+                self.assertEqual(sim.inventory_counts.get("bucket"), 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_underground_flint_opens_a_gallery_to_gravel(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 48, 0.5))
         sim.fill(-3, 44, -3, 12, 52, 3, "diorite")
