@@ -74,6 +74,7 @@ class EnterNetherTask(Task):
         self._portal_axis: str = "x"
         self._portal_complete_unlit: bool = False
         self._weapon_prep_steps = 0
+        self._shield_prep_failed = False
         self._parked_water_pos: Optional[Coord3] = None
         self._quench_water_pos: Optional[Coord3] = None
         self._water_pit_pos: Optional[Coord3] = None
@@ -974,6 +975,21 @@ class EnterNetherTask(Task):
 
         # 2) Ensure speedrun portal kit: flint_and_steel always; pickaxe/bucket only if casting needed
         inv = bb.inventory_counts
+        preparing_shield = isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "shield"
+        spare_iron = inv.get("iron_ingot", 0) or (
+            inv.get("raw_iron", 0) and (inv.get("coal", 0) or inv.get("charcoal", 0))
+            and (inv.get("furnace", 0) or inv.get("cobblestone", 0) >= 8)
+        )
+        if (not self._portal_complete_unlit and not self._shield_prep_failed and not bb.shield_equipped
+                and (preparing_shield or (bb.health <= 8 and inv.get("water_bucket") and inv.get("flint_and_steel")
+                     and not inv.get("shield") and inv.get("crafting_table") and spare_iron and convertible_planks(inv) >= 6))):
+            result = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "shield", 1))
+            if result in {"RUNNING", "UNKNOWN"}:
+                return result
+            self._shield_prep_failed = True
+            self._clear_child(bb)
+            if bb.writes_this_tick:
+                return "RUNNING"
         preparing_sword = isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "stone_sword"
         if (
             not self._portal_complete_unlit and bb.pos[1] < 54 and self._weapon_prep_steps < 6

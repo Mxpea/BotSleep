@@ -647,6 +647,36 @@ class TestMiningDurabilityAndTrail(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_injured_water_carrier_uses_spare_raw_iron_to_make_a_shield(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(.5, 64, .5))
+        sim.fill(-8, 63, -8, 8, 63, 8, "stone")
+        sim.health, sim.food = 6.5, 15
+        for item, qty in {"water_bucket": 1, "flint_and_steel": 1, "stone_pickaxe": 1,
+                          "raw_iron": 1, "coal": 7, "cobblestone": 32, "birch_log": 2,
+                          "crafting_table": 1}.items():
+            sim.give(item, qty)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ShieldCarrier", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ShieldCarrier", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                portal = EnterNetherTask(ctx, TaskCatalogue())
+                rt.mount_goal(portal)
+                rt.tick_once()
+                self.assertEqual(getattr(portal._active_child, "item", None), "shield")
+                for _ in range(90):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.inventory_counts.get("shield") or rt.bb.shield_equipped:
+                        break
+                self.assertTrue(sim.inventory_counts.get("shield") or rt.bb.shield_equipped)
+                self.assertEqual(sim.inventory_counts.get("water_bucket"), 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_injured_portal_carrier_approaches_a_distant_mine_entrance_in_short_hops(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(.5, 75, .5))
         sim.fill(-3, 74, -3, 40, 74, 3, "grass_block")
