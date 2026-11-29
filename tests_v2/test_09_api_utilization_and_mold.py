@@ -395,6 +395,49 @@ class TestApiUtilizationAndMold(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_lower_upright_protects_doorway_and_existing_obstruction_requires_a_pick(self) -> None:
+        anchor = (0, 64, 0)
+        sim = VirtualMcApiServer(spawn_pos=(1.5, 64.0, 2.5))
+        sim.fill(-4, 63, -4, 4, 63, 4, "stone")
+        sim.give("flint_and_steel", 1)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DoorwayBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DoorwayBot", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                task = EnterNetherTask(PrimitiveContext(gw, PendingTransactionJournal(db)), TaskCatalogue())
+                task._portal_anchor = anchor
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                for axis, target, quench, doorway in (
+                    ("x", (2, 64, 0), (2, 64, 1), (1, 64, 0)),
+                    ("z", (0, 64, 2), (1, 64, 2), (0, 64, 1)),
+                ):
+                    with self.subTest(axis=axis):
+                        task._portal_axis = axis
+                        self.assertEqual(task._next_mold_cell(bb, anchor, target, quench), doorway)
+                        self.assertIn(doorway, task._quench_exclusions())
+                        self.assertNotIn(quench, task._quench_exclusions())
+                task._portal_axis = "x"
+                for cell in task._frame_cells(anchor) + [(1, 64, 0)]:
+                    sim.set_block(*cell, "obsidian")
+                gw.invalidate_unknown_radius("overworld", anchor, 8)
+                task._portal_complete_unlit = True
+                with patch.object(task._dig, "dig_block") as dig:
+                    self.assertEqual(task.tick(bb), "RUNNING")
+                    self.assertEqual(task._active_child.name, "acquire:diamond_pickaxex1")
+                    dig.assert_not_called()
+                    # The miner can leave the worksite to collect the pick.
+                    bb.status["pos"] = [60.5, 12, 0.5]
+                    with patch.object(task._active_child, "tick", return_value="RUNNING") as gather:
+                        task.tick(bb)
+                        gather.assert_called_once_with(bb)
+            finally:
+                client.close()
+                db.close()
+
     def test_pick_quench_cell_clears_blocking_mold_and_handles_distant_player(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(-8.5, 64.0, 0.5))
         sim.fill(-12, 63, -4, 6, 63, 4, "stone")

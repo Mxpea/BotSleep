@@ -335,7 +335,7 @@ class EnterNetherTask(Task):
         return (mx, base_y, mz)
 
     def _next_mold_cell(self, bb: Blackboard, anchor: Coord3, target_cell: Coord3, quench_cell: Coord3) -> Optional[Coord3]:
-        """Return ONE missing cobblestone side-mold containment block for upper layers (y>=ay+1) or uneven drop-offs."""
+        """Find a missing mold block that protects the doorway or contains an exposed edge."""
         tx, ty, tz = target_cell
         _ax, ay, _az = anchor
         qx, qy, qz = quench_cell
@@ -361,9 +361,9 @@ class EnterNetherTask(Task):
         if qsup is None or qsup.name in NON_SOLID_BLOCKS:
             return self._lowest_unfilled_in_column(bb, quench_support, ay - 1)
 
-        # 2) Ensure containment walls on all upper layers (y >= ay+1) OR anywhere a side has a drop-off on uneven terrain!
         is_upper = ty >= ay + 1
-        frame_set = set(self._frame_cells(anchor))
+        frame_set = set(self._frame_cells(anchor, self._portal_axis))
+        doorway = set(self._interior_cells(anchor, self._portal_axis))
         for s in side_cells:
             if s == quench_cell or s == target_cell or s in frame_set:
                 continue
@@ -372,15 +372,21 @@ class EnterNetherTask(Task):
                 continue  # already solid (obsidian, cobblestone, terrain)
             s_below = fetched.get((s[0], s[1] - 1, s[2]))
             has_dropoff = s_below is None or s_below.name in NON_SOLID_BLOCKS
-            if is_upper or has_dropoff:
+            if is_upper or has_dropoff or s in doorway:
                 return self._lowest_unfilled_in_column(bb, s, ay - 1)
 
         return None
 
+    def _quench_exclusions(self) -> Set[Coord3]:
+        if self._portal_anchor is None:
+            return set()
+        return set(self._frame_cells(self._portal_anchor, self._portal_axis)
+                   + self._interior_cells(self._portal_anchor, self._portal_axis))
+
     def _pick_quench_cell(self, bb: Blackboard, target: Coord3) -> Tuple[Optional[Coord3], Optional[Coord3]]:
         """Choose an adjacent air/water/lava cell (preferring active quench or +Z outside frame) with clear pour LOS."""
         tx, ty, tz = target
-        reserved = set(self._frame_cells(self._portal_anchor)) if self._portal_anchor else set()
+        reserved = self._quench_exclusions()
         candidates: List[Coord3] = [
             c for c in (
                 (tx, ty, tz + 1),
@@ -429,7 +435,7 @@ class EnterNetherTask(Task):
     def _find_removable_quench_blocker(self, bb: Blackboard, target: Coord3) -> Optional[Coord3]:
         """If all non-frame sides around target are solid (e.g. old mold cobblestone), pick one safe block to dig open."""
         tx, ty, tz = target
-        reserved = set(self._frame_cells(self._portal_anchor)) if self._portal_anchor else set()
+        reserved = self._quench_exclusions()
         candidates: List[Coord3] = [
             c for c in ((tx, ty, tz + 1), (tx - 1, ty, tz), (tx + 1, ty, tz), (tx, ty, tz - 1))
             if c not in reserved
@@ -872,7 +878,7 @@ class EnterNetherTask(Task):
 
     def _approach_work_stair(self, bb: Blackboard, anchor: Coord3, target: Coord3, *, returning: bool = False) -> Optional[str]:
         """Return through the gallery to a dry, reachable work step before casting or placing a mold."""
-        if self._excavated_worksite != anchor:
+        if self._excavated_worksite != anchor and (returning or dist3(bb.pos, target) <= 4.5):
             return None
         ax, ay, az = anchor
         fx, fy, fz = block_coord(bb.pos)
@@ -983,8 +989,11 @@ class EnterNetherTask(Task):
         if bb.dimension == "the_nether":
             return "COMPLETED"
 
-        # If currently running a cobblestone batch acquisition child, finish the batch cleanly and clear it once done!
-        if self._active_child is not None and self._active_child.name.startswith("acquire:cobblestone"):
+        # A material trip may travel well beyond the portal's work radius.
+        if isinstance(self._active_child, AcquireItemTask) and (
+            self._active_child.item == "cobblestone" or
+            (self._portal_complete_unlit and self._active_child.item == "diamond_pickaxe")
+        ):
             if self._active_child.is_finished(bb):
                 self._clear_child(bb)
             else:
@@ -1211,6 +1220,9 @@ class EnterNetherTask(Task):
             for ic in interior:
                 ient = fetched.get(ic)
                 if ient is not None and ient.name not in (AIR_BLOCKS | {"fire", "nether_portal"}):
+                    if ient.name == "obsidian" and not _has_pickaxe_tier(inv, "diamond_pickaxe"):
+                        self._portal_complete_unlit = True
+                        return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "diamond_pickaxe", 1))
                     out = self._dig.dig_block(bb, ic, collect=self._excavated_worksite != anchor)
                     return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
             # Frame complete & interior clear! Ignite bottom obsidian with flint_and_steel!
@@ -1353,7 +1365,7 @@ class EnterNetherTask(Task):
         if sup is None or sup.name in NON_SOLID_BLOCKS:
             return self._place_cobble_safe(bb, anchor, self._lowest_unfilled_in_column(bb, support_cell, anchor[1] - 1))
 
-        # 6e) Ensure cobblestone side-mold containment walls (y >= ay+1 or uneven drop-offs) before pouring lava!
+        # Protect the doorway and contain the lava before emptying the bucket.
         preferred_quench = self._quench_water_pos if is_adj_quench and self._quench_water_pos is not None else (target_cell[0], target_cell[1], target_cell[2] + 1)
         mold_cell = self._next_mold_cell(bb, anchor, target_cell, preferred_quench)
         if mold_cell is not None:

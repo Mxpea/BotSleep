@@ -43,10 +43,12 @@ class PlaceBuildPrimitive:
             bb.last_failure_reason = f"place:missing_{item}"
             return ActionOutcome("FAILED_LOCAL", "place", reason=f"missing_{item}")
         t = (int(target[0]), int(target[1]), int(target[2]))
-        fx, fy, fz = block_coord(bb.pos)
-        if t in {(fx, fy, fz), (fx, fy + 1, fz)}:
+        px, py, pz = bb.pos
+        # Position is rounded by the API. Check the player's width at block seams.
+        if (abs(px - (t[0] + .5)) < .8 and abs(pz - (t[2] + .5)) < .8
+                and t[1] < py + 1.8 and t[1] + 1 > py):
             # Step 2.5 blocks away laterally with tight tolerance so place_block never fails with blocked_by_self
-            return self._nav.step_to(bb, (t[0] + 0.5, float(fy), t[2] + 2.5), tolerance=0.5, xz_only=True)
+            return self._nav.step_to(bb, (t[0] + 0.5, py, t[2] + 2.5), tolerance=0.5, xz_only=True)
         center = (t[0] + 0.5, t[1] + 0.5, t[2] + 0.5)
         if dist3(bb.pos, center) > 4.5:
             return self._nav.step_to(bb, center, tolerance=3.2)
