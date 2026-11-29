@@ -776,6 +776,12 @@ class AcquireItemTask(Task):
                 c = (int(pos[0]), int(pos[1]), int(pos[2]))
                 if not self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "fluid_pickup"):
                     sources.append(c)
+        if sources and liquid_name == "water" and not underground_water:
+            closest = min(sources, key=lambda c: dist3(bb.pos, (c[0] + .5, c[1] + .5, c[2] + .5)))
+            if closest[1] > bb.pos[1] and dist2_xz(bb.pos, closest) <= 16:
+                # A hillside pond also gives us an exit elevation when the old shaft mouth is unknown.
+                surface_y = max(surface_y, closest[1] + 1)
+                underground_water = is_underground(bb, self.ctx.gateway, min_surface_y=surface_y)
         if approach is not None:
             # A staircase can reach another edge of the same pool first.
             nearby = sorted(

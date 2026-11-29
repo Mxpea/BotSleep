@@ -530,6 +530,31 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                         client.close()
                         db.close()
 
+    def test_water_above_a_covered_mountain_shaft_sets_the_exit_height_without_a_landmark(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 68, 0.5))
+        sim.fill(-5, 66, -5, 16, 74, 5, "stone")
+        sim.fill(0, 68, 0, 0, 70, 0, "air")
+        sim.set_block(4, 75, 0, "water", {"level": "0"})
+        sim.give("stone_pickaxe", 1)
+        sim.give("bucket", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HighPond", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HighPond", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                goal = AcquireItemTask(PrimitiveContext(gw, journal), TaskCatalogue(), "water_bucket", 1)
+                rt.mount_goal(goal)
+                rt.tick_once()
+                self.assertEqual(goal._active_child.name, "return_to_surface")
+                self.assertEqual(goal._active_child.target_y, 76)
+                self.assertEqual(sim.write_calls[-1][0], "dig")
+            finally:
+                client.close()
+                db.close()
+
     def test_water_seeker_finishes_the_shaft_below_a_hillside_pond(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 58, 0.5))
         sim.fill(-3, 56, -3, 15, 62, 4, "stone")
