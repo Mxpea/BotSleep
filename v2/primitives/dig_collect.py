@@ -221,7 +221,7 @@ class DigCollectPrimitive:
         if opening is not None:
             return opening
 
-        nav_out = self._nav.step_to(bb, drop_pos, tolerance=1.0)
+        nav_out = self._nav.step_to(bb, drop_pos, tolerance=1.0, allow_floor_opening=True)
         if nav_out.status == "OK":
             bb.set("pending_drop_pickup", None, writer="dig_collect")
             return nav_out

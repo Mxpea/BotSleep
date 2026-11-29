@@ -107,6 +107,26 @@ class TestBranchReview(unittest.TestCase):
         self.assertEqual(self.sim.inventory_counts.get("iron_ingot"), 1)
         self.assertEqual(self.sim.containers[pos]["input"]["count"], 5)
 
+    def test_mined_drop_beyond_a_diorite_lintel_keeps_its_pickup_route(self):
+        self.sim.fill(0, 46, -2, 10, 54, 2, "bedrock")
+        self.sim.fill(4, 50, 0, 8, 51, 0, "air")
+        self.sim.set_block(6, 51, 0, "diorite")
+        self.sim.pos = [5.45, 50, 0.5]
+        self.sim.give("stone_pickaxe", 1)
+        self.observe()
+        self.bb.entities = [{"id": 7, "name": "item", "item": "raw_ironx1", "pos": [7.5, 50, 0.5]}]
+        prim = DigCollectPrimitive(self.ctx)
+        prim._record_post_dig_drop_hint(self.bb, (7, 50, 0))
+        with patch.object(self.client, "move_to", side_effect=APIError("path_not_found", "blocked by lintel")):
+            for _ in range(3):
+                self.observe()
+                prim.pickup_pending_drop(self.bb)
+                self.assertLessEqual(self.bb.writes_this_tick, 1)
+                if self.sim.block_name(6, 51, 0) == "air":
+                    break
+        self.assertEqual(self.sim.block_name(6, 51, 0), "air")
+        self.assertEqual(self.sim.block_name(6, 49, 0), "bedrock")
+
     def test_nested_miners_share_a_failed_drop_route_until_the_approach_changes(self):
         pos = (3.9, 46.0, 2.4)
         self.bb.entities = [{"name": "item", "item": "raw_iron", "id": 71, "pos": list(pos)}]
