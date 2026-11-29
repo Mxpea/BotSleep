@@ -35,6 +35,7 @@ from v2.tasks.corpse import RecoverDeathDropTask
 from v2.tasks.food import nearby_food_animals
 from v2.tasks.mining import ApproachLavaSourceTask, MineResourceTask
 from v2.tasks.mob_gather import GatherMobDropTask
+from v2.tasks.nether_portal import EnterNetherTask
 from v2.tasks.surface import ReturnToSurfaceTask
 
 
@@ -173,6 +174,32 @@ class TestBranchReview(unittest.TestCase):
             self.gw.write_through_dig("overworld", (x, -21, 0))
         self.assertTrue(safety._collect_actionable_threats(self.bb, 12, recently_hurt=False))
         self.assertEqual(self.bb.writes_this_tick, 0)
+
+    def test_portal_makes_bucket_with_stone_spares_after_iron_pick_breaks(self):
+        self.sim.pos = [0.5, 65, 0.5]
+        self.sim.fill(-4, 64, -4, 4, 64, 4, "grass_block")
+        self.sim.set_block(1, 65, 1, "furnace")
+        self.sim.set_block(-1, 65, 0, "crafting_table")
+        self.sim.set_block(2, 64, 0, "water")
+        for item, count in {"iron_pickaxe": 1, "stone_pickaxe": 2, "iron_ingot": 2, "raw_iron": 1,
+                            "coal": 1, "stick": 2, "flint_and_steel": 1}.items():
+            self.sim.give(item, count)
+        task = EnterNetherTask(self.ctx, self.cat)
+        self.observe()
+        self.assertEqual(task.tick(self.bb), "RUNNING")
+        self.assertEqual(task._active_child.item, "water_bucket")
+        self.sim.consume("iron_pickaxe", 1)
+        for _ in range(25):
+            self.observe()
+            task.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.inventory_counts.get("water_bucket"):
+                break
+        self.assertEqual(self.sim.inventory_counts.get("water_bucket"), 1)
+        self.assertFalse(self.sim.inventory_counts.get("iron_ingot"))
+        crafts = [args.get("item") for ep, args in self.sim.write_calls if ep == "craft"]
+        self.assertIn("bucket", crafts)
+        self.assertNotIn("iron_pickaxe", crafts)
 
     def test_extinguished_furnace_releases_finished_iron(self):
         self._check_partial_batch_harvest(burning=False, timeout=60)
