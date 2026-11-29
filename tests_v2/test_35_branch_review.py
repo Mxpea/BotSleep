@@ -454,6 +454,46 @@ class TestBranchReview(unittest.TestCase):
                 self.assertEqual(self.sim.block_name(*pos), "air")
                 self.assertEqual(self.bb.writes_this_tick, 1)
 
+    def test_miner_places_treads_before_opening_rock_over_a_gap(self):
+        self.sim.pos = [0.5, 8.0, 0.5]
+        self.sim.set_block(0, 7, 0, "cobblestone")
+        self.sim.fill(1, 8, -1, 7, 10, 1, "stone")
+        self.sim.fill(3, 6, -1, 7, 7, 1, "stone")
+        self.sim.set_block(7, 8, 0, "iron_ore")
+        for item, count in {"stone_pickaxe": 2, "cobblestone": 16, "coal": 4, "stick": 8}.items():
+            self.sim.give(item, count)
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 1)
+        for _ in range(45):
+            self.observe()
+            status = task.tick(self.bb)
+            self.assertIn(status, {"RUNNING", "COMPLETED"}, self.bb.last_failure_reason)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if status == "COMPLETED":
+                break
+        self.assertEqual(self.sim.inventory_counts.get("raw_iron"), 1)
+        writes = [(ep, (args["x"], args["y"], args["z"])) for ep, args in self.sim.write_calls if ep in {"dig", "place"}]
+        for x in (1, 2):
+            support = writes.index(("place", (x, 7, 0)))
+            self.assertLess(support, writes.index(("dig", (x, 8, 0))))
+            self.assertEqual(self.sim.block_name(x, 7, 0), "cobblestone")
+
+    def test_miner_does_not_extend_into_open_void_or_past_lava(self):
+        self.sim.pos = [0.5, 8.0, 0.5]
+        self.sim.set_block(0, 7, 0, "stone")
+        self.sim.give("cobblestone", 16)
+        self.observe()
+        task = MineResourceTask(self.ctx, self.cat, "raw_iron", 1)
+        task._survey_ore = (7, 8, 0)
+        for head, side in (("air", "air"), ("gravel", "air"), ("stone", "lava")):
+            with self.subTest(head=head, side=side):
+                self.sim.set_block(1, 8, 0, "stone")
+                self.sim.set_block(1, 9, 0, head)
+                self.sim.set_block(1, 7, 1, side)
+                self.gw.invalidate_unknown_radius("overworld", (1, 8, 0), radius=2)
+                for require_rock in (True, False):
+                    self.assertIsNone(task._fill_level_gap(self.bb, (0, 8, 0), 1, 0, require_rock_face=require_rock))
+                self.assertFalse(self.sim.write_calls)
+
     def test_detour_crosses_grid_boundary_and_failed_direction_keeps_task(self):
         task = MineResourceTask(self.ctx, self.cat, "raw_iron", 2)
         self.sim.fill(-3, 45, -3, 3, 45, 3, "stone")

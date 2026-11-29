@@ -20,6 +20,7 @@ from v2.domain import (
     PICKAXE_TIERS,
     PLANK_ITEMS,
     SCAFFOLD_BLOCKS,
+    STABLE_ROCK_BLOCKS,
     WATER_BLOCKS,
     block_coord,
     dist2_xz,
@@ -688,7 +689,7 @@ class MineResourceTask(Task):
             return "RUNNING" if bb.writes_this_tick else None
         return "UNKNOWN" if out.status == "UNKNOWN" else "RUNNING"
 
-    def _fill_level_gap(self, bb: Blackboard, origin: Coord3, dx: int, dz: int) -> Optional[str]:
+    def _fill_level_gap(self, bb: Blackboard, origin: Coord3, dx: int, dz: int, *, require_rock_face: bool) -> Optional[str]:
         ore = self._survey_ore
         x, y, z = origin
         if ore is None or dx * (ore[0] - x) + dz * (ore[2] - z) <= 0:
@@ -709,7 +710,11 @@ class MineResourceTask(Task):
             return None
         if entries[anchor].name in NON_SOLID_BLOCKS:
             return None
-        if entries[beneath].name in NON_SOLID_BLOCKS and entries[landing].name in NON_SOLID_BLOCKS:
+        # A two-block rock face can support the new tread from above. The
+        # miner stays on the old floor until placement has been confirmed.
+        rock_face = entries[feet].name in STABLE_ROCK_BLOCKS and entries[head].name in STABLE_ROCK_BLOCKS
+        no_landing = entries[beneath].name in NON_SOLID_BLOCKS and entries[landing].name in NON_SOLID_BLOCKS
+        if not rock_face and (require_rock_face or no_landing):
             return None
         out = self._place.place_at(bb, material, floor)
         if out.status == "UNKNOWN":
@@ -747,9 +752,6 @@ class MineResourceTask(Task):
             ):
                 self._dir_idx += 1
                 continue
-            if avoid_caves and self._direction_opens_into_cave(bb, fx, fy + int(ascending), fz, dx, dz, descending=descending):
-                self._dir_idx += 1
-                continue
             check_cells = [(fx + dx, next_y + 1, fz + dz), next_cell]
             if descending:
                 check_cells.insert(0, (fx + dx, fy + 1, fz + dz))
@@ -762,6 +764,15 @@ class MineResourceTask(Task):
                                  for c in ceiling):
                 continue
             floor_ent = fetched.get(floor_cell)
+            if next_y == fy and floor_ent is not None and floor_ent.name in AIR_BLOCKS:
+                fill = self._fill_level_gap(bb, (fx, fy, fz), dx, dz, require_rock_face=avoid_caves)
+                if fill is not None:
+                    return fill
+                self._dir_idx += 1
+                continue
+            if avoid_caves and self._direction_opens_into_cave(bb, fx, fy + int(ascending), fz, dx, dz, descending=descending):
+                self._dir_idx += 1
+                continue
             if floor_ent is not None and floor_ent.name in WATER_BLOCKS:
                 plug_res = self._try_plug_water_cell(bb, floor_cell)
                 if plug_res in {"RUNNING", "UNKNOWN"}:
@@ -770,10 +781,6 @@ class MineResourceTask(Task):
                 if plug_res == "FAILED_WRITE":
                     return "RUNNING"
                 continue
-            if next_y == fy and not avoid_caves and floor_ent is not None and floor_ent.name in AIR_BLOCKS:
-                fill = self._fill_level_gap(bb, (fx, fy, fz), dx, dz)
-                if fill is not None:
-                    return fill
             if floor_ent is None or floor_ent.name in NON_SOLID_BLOCKS or floor_ent.name in HAZARD_BLOCKS:
                 self._dir_idx += 1
                 continue
