@@ -76,6 +76,7 @@ class HorizonSelector:
         drop = bb.get("active_corpse_drop")
         if (
             isinstance(drop, dict)
+            and drop.get("deferred_distance") is None
             and isinstance(drop.get("pos"), (list, tuple))
             and len(drop["pos"]) == 3
             and float(drop.get("loaded_elapsed", 0.0) or 0.0) < 300.0

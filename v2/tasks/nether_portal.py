@@ -26,6 +26,7 @@ from v2.domain import (
     WATER_BLOCKS,
     block_coord,
     dist2_xz,
+    surface_waypoint,
     dist3,
 )
 from v2.primitives.base import PrimitiveContext
@@ -739,7 +740,14 @@ class EnterNetherTask(Task):
             return None
 
         tol = 3.0 if entering_mouth else 16.0
-        n_out = self._nav.step_to(bb, (target[0] + 0.5, float(target[1]), target[2] + 0.5), tolerance=tol)
+        destination = (target[0] + 0.5, float(target[1]), target[2] + 0.5)
+        surface_hop = fy >= 58 and bb.health <= 10 and dist2_xz(bb.pos, destination) > 16
+        if surface_hop:
+            destination = surface_waypoint(bb.pos, destination, 8)
+            tol = 1.5
+        n_out = self._nav.step_to(bb, destination, tolerance=tol, xz_only=surface_hop)
+        if surface_hop and n_out.status == "OK":
+            return "RUNNING"
         if n_out.status == "UNKNOWN":
             return "UNKNOWN"
         if n_out.status == "OK":

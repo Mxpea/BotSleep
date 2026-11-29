@@ -647,6 +647,32 @@ class TestMiningDurabilityAndTrail(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_injured_portal_carrier_approaches_a_distant_mine_entrance_in_short_hops(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(.5, 75, .5))
+        sim.fill(-3, 74, -3, 40, 74, 3, "grass_block")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "PortalHillside", "w1")
+            client = MinecraftAgentClient(srv.base_url, "PortalHillside", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                task = EnterNetherTask(ctx, TaskCatalogue())
+                bb = Blackboard()
+                bb.begin_tick()
+                bb.status = dict(client.get_status()["result"], health=6.5, food=15)
+                bb.inventory_counts = {"water_bucket": 1, "stone_pickaxe": 1}
+                bb.set("last_lava_cave_anchor", (66, -20, 40), writer="test")
+                bb.set("last_surface_anchor", (38, 79, 0), writer="test")
+                self.assertEqual(task._try_navigate_lava_cave_landmark(bb), "RUNNING")
+                move = next(body for ep,body in sim.write_calls if ep == "move_to")
+                self.assertLessEqual(move["x"] - .5, 8.01)
+                self.assertGreater(move["x"], .5)
+                self.assertIsNone(move.get("y"))
+                self.assertFalse(task._lava_cave_entry_reached)
+            finally:
+                client.close()
+                db.close()
+
     def test_opportunistic_lava_cave_landmark_saved_and_used_by_enter_nether(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16.0, 0.5))
         sim.fill(-4, 12, -4, 24, 20, 4, "stone")

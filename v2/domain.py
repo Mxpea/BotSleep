@@ -23,6 +23,16 @@ def dist2_xz(a: Sequence[float], b: Sequence[float]) -> float:
     return math.hypot(float(a[0]) - float(b[0]), float(a[2]) - float(b[2]))
 
 
+def surface_waypoint(start: Sequence[float], target: Sequence[float], step: float) -> Tuple[float, float, float]:
+    """Bound a surface leg horizontally; the navigator follows the local terrain."""
+    x, y, z = start
+    distance = dist2_xz(start, target)
+    if distance <= step:
+        return (float(target[0]), float(y), float(target[2]))
+    return (x + (target[0] - x) * step / distance, y, z + (target[2] - z) * step / distance)
+
+
+
 AIR_BLOCKS: FrozenSet[str] = frozenset({"air", "cave_air", "void_air"})
 LIQUID_BLOCKS: FrozenSet[str] = frozenset({"water", "lava", "flowing_water", "flowing_lava"})
 WATER_BLOCKS: FrozenSet[str] = frozenset({"water", "flowing_water"})

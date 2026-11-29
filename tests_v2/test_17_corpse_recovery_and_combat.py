@@ -5,11 +5,13 @@ from __future__ import annotations
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
 from v2.bt import BTRuntime, Blackboard
 from v2.gateway import VirtualWorldGateway
 from v2.kernel import MinecraftAgentClient, PendingTransactionJournal, UnifiedWorldDB
+from v2.planner.horizon_selector import HorizonSelector
 from v2.primitives.base import PrimitiveContext
 from v2.tasks.acquire import AcquireItemTask
 from v2.tasks.catalogue import TaskCatalogue
@@ -73,6 +75,46 @@ class TestCorpseRecoveryAndCombat(unittest.TestCase):
                 self.assertGreater(move["x"], 9)
                 self.assertLess(move["x"], 13)
                 self.assertIsNone(move.get("y"))
+                # A loaded hillside drop can also be tens of blocks away after respawn.
+                sim.pos = [0.5, 76, 0.5]
+                sim.write_calls.clear()
+                rt.bb.set("active_corpse_drop", {"id": "slope", "dim": "overworld",
+                          "pos": [50.5, 75, 20.5], "loaded_elapsed": 20}, writer="test")
+                rt.tick_once()
+                move = next(body for ep, body in sim.write_calls if ep == "move_to")
+                self.assertLessEqual(((move["x"]-.5)**2 + (move["z"]-.5)**2)**.5, 12.01)
+                self.assertIsNone(move.get("y"))
+            finally:
+                client.close()
+                db.close()
+
+    def test_stalled_recovery_resumes_only_after_approaching_visible_drops(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 75, 0.5))
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "SightedCorpse", "w1")
+            client = MinecraftAgentClient(srv.base_url, "SightedCorpse", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                branch = NearbyDeathDropBranch(ctx, TaskCatalogue())
+                bb = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False).bb
+                bb.status = client.get_status()["result"]
+                drop = {"id": "lost-kit", "dim": "overworld", "pos": [48.5, 75, .5], "loaded_elapsed": 45}
+                bb.set("active_corpse_drop", drop, writer="test")
+                bb.last_failure_reason = "corpse_nav_stalled:no_3d_path"
+                with mock.patch.object(branch.task, "tick", return_value="NEEDS_AI") as tick:
+                    branch.update(bb)
+                    branch.update(bb)
+                    self.assertEqual(tick.call_count, 1)
+                    self.assertIsNone(HorizonSelector._active_corpse_candidate(bb))
+                    bb.status["pos"] = [34.5, 76, .5]
+                    branch.update(bb)
+                    self.assertEqual(tick.call_count, 1)
+                    bb.entities = [{"name": "item", "type": "item", "pos": [49, 75, 1], "item": "water_bucketx1"}]
+                    branch.update(bb)
+                    self.assertEqual(tick.call_count, 2)
+                    branch.update(bb)
+                    self.assertEqual(tick.call_count, 2)
             finally:
                 client.close()
                 db.close()

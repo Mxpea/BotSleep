@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.bt.kernel import Node, Status
-from v2.domain import Coord3, block_coord, dist2_xz, dist3
+from v2.domain import Coord3, block_coord, dist2_xz, dist3, surface_waypoint
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
 from v2.tasks.acquire import AcquireItemTask
@@ -204,10 +204,9 @@ class RecoverDeathDropTask(Task):
         prev_pos = self._last_pos
         self._last_pos = bb.pos
         horizontal = dist2_xz(bb.pos, nav_target)
-        surface_hop = bb.pos[1] >= 58 and nav_target[1] < 55 and horizontal > 32
+        surface_hop = bb.dimension == "overworld" and bb.pos[1] >= 58 and horizontal > 32
         if surface_hop:
-            x, y, z = bb.pos
-            nav_target = (x + (nav_target[0] - x) * 12 / horizontal, y, z + (nav_target[2] - z) * 12 / horizontal)
+            nav_target = surface_waypoint(bb.pos, nav_target, 12)
         out = self._nav.step_to(bb, nav_target, tolerance=1.0 if tread else 2.0, xz_only=surface_hop)
         if out.status == "UNKNOWN":
             return "UNKNOWN"
@@ -244,11 +243,23 @@ class NearbyDeathDropBranch(Node):
         if drop.get("id") != self.drop_id:
             self.task.stop(bb)
             self.drop_id = drop.get("id")
+        deferred_distance = drop.get("deferred_distance")
+        if deferred_distance is not None:
+            distance = dist3(bb.pos, pos)
+            if distance > 24 or distance > deferred_distance - 5 or not _nearby_drop_items(bb.entities, pos):
+                return Status.FAILURE
+            drop.pop("deferred_distance")
+            self.task.stop(bb)
         outcome = self.task.tick(bb)
         if outcome == "UNKNOWN":
             bb.set("pending_frozen", True, writer=self.name)
             return Status.RUNNING
         if outcome in {"FAILED_LOCAL", "NEEDS_AI"}:
+            if bb.last_failure_reason.startswith("corpse_nav_stalled:"):
+                drop["deferred_distance"] = dist3(bb.pos, pos)
+                bb.log_event(self.name, "drop_deferred", bb.last_failure_reason)
+                bb.last_action_outcome = "corpse_deferred"
+                return Status.SUCCESS
             bb.log_event(self.name, "drop_abandoned", bb.last_failure_reason or outcome)
             bb.set("active_corpse_drop", None, writer=self.name)
             bb.last_action_outcome = "corpse_abandoned"
