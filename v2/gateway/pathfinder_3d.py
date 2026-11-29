@@ -166,10 +166,16 @@ class Pathfinder3D:
             nm = block_name(c)
             if nm is None or nm not in diggable:
                 return False
-            # Never dig directly under lava or liquid
-            above = block_name((c[0], c[1] + 1, c[2]))
-            if above in LIQUID_BLOCKS:
+            x, y, z = c
+            above = block_name((x, y + 1, z))
+            if above is None or above in LIQUID_BLOCKS:
                 return False
+            # Keep water out of a dry passage. A swimmer can still clear a bank
+            # beside the water it already occupies. Lava is unsafe on either route.
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                side = block_name((x + dx, y, z + dz))
+                if side is None or side in HAZARD_BLOCKS or (side in WATER_BLOCKS and not start_in_water):
+                    return False
             return True
 
         def heuristic(c: Coord3) -> float:

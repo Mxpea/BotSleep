@@ -155,6 +155,23 @@ class TestBranchReview(unittest.TestCase):
         self.assertEqual(len(set(attempts)), 4)
         self.assertEqual(self.sim.inventory_counts.get("furnace"), 1)
 
+    def test_critically_wounded_miner_seeks_air_on_first_submerged_sample(self):
+        self.sim.fill(-2, 5, -2, 2, 5, 2, "stone")
+        self.sim.set_block(0, 7, 0, "water")
+        self.sim.health = 2
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                self.sim.pos = [0.5, 6, 0.5]
+                self.observe()
+                if missing:
+                    self.bb.status.pop("oxygen", None)
+                else:
+                    self.bb.status["oxygen"] = 20
+                safety = HardSafetyBranch(self.gw, self.ctx.journal)
+                self.assertEqual(safety.update(self.bb), Status.RUNNING)
+                self.assertEqual(self.bb.last_action_outcome, "safety_swim_to_air")
+                self.assertEqual(self.bb.writes_this_tick, 1)
+
     def test_mineshaft_spiders_behind_thick_rock_do_not_preempt_open_or_contact_threats(self):
         self.sim.pos = [0.5, -21, 0.5]
         self.sim.fill(1, -22, -1, 4, -19, 1, "deepslate")

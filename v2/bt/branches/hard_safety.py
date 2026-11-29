@@ -1138,7 +1138,8 @@ class HardSafetyBranch(Node):
                 return status_ret
 
         # 2) Low oxygen / drowning -> dig ceiling if trapped, else surface buoyancy pulse
-        wounded_in_mine = bb.health <= 6 and bb.pos[1] < 54 and bb.oxygen <= 15
+        # The first submerged status can precede the server breath counter.
+        wounded_in_mine = bb.health <= 6 and bb.pos[1] < 54
         if st.get("submerged") and (bb.oxygen <= self.low_oxygen_threshold or wounded_in_mine):
             if self._drown_last_pos is not None and (bb.pos[1] - self._drown_last_pos[1]) < 0.35:
                 self._drown_stalls += 1

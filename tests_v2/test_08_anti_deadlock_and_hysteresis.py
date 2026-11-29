@@ -59,6 +59,18 @@ class TestAntiDeadlockAndHysteresis(unittest.TestCase):
                 self.assertFalse(sim.write_calls)
                 self.assertFalse(gw.unreachable.is_blocked("overworld", (7, 64, 0), "navigate"))
 
+                dry_status = client.get_status()["result"]
+                def flood_while_reading(dim, cells, **kwargs):
+                    sim.set_block(0, 65, 0, "water")
+                    return prefetch(dim, cells, **kwargs)
+
+                with (patch.object(gw, "prefetch_blocks", side_effect=flood_while_reading),
+                      patch.object(nav, "ROUTE_HEALTH_RECHECK_SECONDS", 0.0)):
+                    out = nav.step_toward((7.5, 64, 0.5), dry_status, prefer_3d=True)
+                self.assertEqual((out.reason, out.action_taken), ("submerged_during_route_probe", "none"))
+                self.assertFalse(sim.write_calls)
+                sim.set_block(0, 65, 0, "air")
+
                 wounded_status = client.get_status()["result"]
                 def respawn_while_reading(dim, cells, **kwargs):
                     sim.health = 15.0
@@ -73,6 +85,28 @@ class TestAntiDeadlockAndHysteresis(unittest.TestCase):
             finally:
                 client.close()
                 db.close()
+
+    def test_dry_route_keeps_a_liquid_backed_wall_intact(self) -> None:
+        for backing in ("stone", "water", "lava"):
+            with self.subTest(backing=backing):
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 6, 0.5))
+                sim.fill(-3, 3, -3, 7, 10, 3, "bedrock")
+                sim.fill(0, 6, 0, 4, 7, 0, "air")
+                sim.set_block(1, 7, 0, "stone")
+                sim.set_block(1, 7, 1, backing)
+                with VirtualMcHttpServer(sim) as srv:
+                    client = MinecraftAgentClient(srv.base_url, "WetWall", "pass")
+                    try:
+                        client.login()
+                        route = Pathfinder3D(VirtualWorldGateway(client)).plan(
+                            "overworld", (0, 6, 0), (4, 6, 0), tolerance=0.5,
+                        )
+                        if backing == "stone":
+                            self.assertEqual((route[0].action, route[0].target), ("dig", (1, 7, 0)))
+                        else:
+                            self.assertIsNone(route)
+                    finally:
+                        client.close()
 
     def test_lower_drop_behind_mine_floor_uses_adjacent_dry_landing(self) -> None:
         start, goal = (0, 13, 0), (2, 10, 0)

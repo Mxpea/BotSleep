@@ -634,6 +634,7 @@ class MultiHopNavigator:
         # A remote terrain survey can take longer than a fight. Let the next BT tick
         # observe damage before taking a step planned for the previous health/position.
         initial_health = status.get("health")
+        initial_oxygen = status.get("oxygen")
         last_health = initial_health
         next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
         interruption = ""
@@ -647,10 +648,16 @@ class MultiHopNavigator:
                     interruption = "status_unavailable_during_route_probe"
                     return True
                 hp = current.get("health") if isinstance(current, dict) else None
+                oxygen = current.get("oxygen") if isinstance(current, dict) else None
                 if not isinstance(hp, (int, float)):
                     interruption = "status_unavailable_during_route_probe"
                 elif not current.get("alive", True) or hp < last_health:
                     interruption = "hurt_during_route_probe"
+                elif current.get("submerged") and (
+                    not status.get("submerged")
+                    or (isinstance(initial_oxygen, (int, float)) and isinstance(oxygen, (int, float)) and oxygen < initial_oxygen)
+                ):
+                    interruption = "submerged_during_route_probe"
                 elif current.get("dimension", dim) != dim or dist3(cur_p, current.get("pos") or cur_p) >= 2.0:
                     interruption = "displaced_during_route_probe"
                 last_health = hp
