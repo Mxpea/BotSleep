@@ -23,6 +23,16 @@ def dist2_xz(a: Sequence[float], b: Sequence[float]) -> float:
     return math.hypot(float(a[0]) - float(b[0]), float(a[2]) - float(b[2]))
 
 
+def surface_waypoint(start: Sequence[float], target: Sequence[float], step: float) -> Tuple[float, float, float]:
+    """Bound a surface leg horizontally; the navigator follows the local terrain."""
+    x, y, z = start
+    distance = dist2_xz(start, target)
+    if distance <= step:
+        return (float(target[0]), float(y), float(target[2]))
+    return (x + (target[0] - x) * step / distance, y, z + (target[2] - z) * step / distance)
+
+
+
 AIR_BLOCKS: FrozenSet[str] = frozenset({"air", "cave_air", "void_air"})
 LIQUID_BLOCKS: FrozenSet[str] = frozenset({"water", "lava", "flowing_water", "flowing_lava"})
 WATER_BLOCKS: FrozenSet[str] = frozenset({"water", "flowing_water"})
@@ -44,6 +54,10 @@ NON_SOLID_BLOCKS: FrozenSet[str] = PASS_THROUGH_BLOCKS | LIQUID_BLOCKS
 HAZARD_BLOCKS: FrozenSet[str] = LAVA_BLOCKS | frozenset({
     "fire", "soul_fire", "campfire", "soul_campfire", "magma_block", "cactus", "sweet_berry_bush", "wither_rose",
 })
+STABLE_ROCK_BLOCKS: FrozenSet[str] = frozenset({
+    "stone", "deepslate", "cobblestone", "cobbled_deepslate",
+    "andesite", "diorite", "granite", "tuff", "sandstone",
+})
 SOFT_OCCLUDERS: FrozenSet[str] = frozenset({
     "short_grass", "tall_grass", "fern", "large_fern", "bush", "dead_bush", "snow",
     "dandelion", "poppy", "sugar_cane", "vine", "leaf_litter", "dirt", "grass_block",
@@ -60,6 +74,10 @@ LEAF_BLOCKS: FrozenSet[str] = frozenset({
     "dark_oak_leaves", "mangrove_leaves", "cherry_leaves", "pale_oak_leaves",
     "azalea_leaves", "flowering_azalea_leaves",
 })
+OVERWORLD_LOG_TYPES: Tuple[str, ...] = (
+    "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+    "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log",
+)
 PLANK_ITEMS: FrozenSet[str] = frozenset({
     "oak_planks", "birch_planks", "spruce_planks", "jungle_planks", "acacia_planks",
     "dark_oak_planks", "mangrove_planks", "cherry_planks", "pale_oak_planks",
@@ -74,6 +92,12 @@ FUEL_ITEMS: Tuple[str, ...] = (
     "oak_planks", "birch_planks", "spruce_planks", "jungle_planks", "acacia_planks", "dark_oak_planks",
     "oak_log", "birch_log", "spruce_log", "jungle_log", "stick",
 )
+
+
+def needs_food_to_regenerate(health: float, food: int) -> bool:
+    return 0 < health < 20 and food < 18
+
+
 FOOD_ITEMS: Dict[str, int] = {
     "cooked_beef": 8, "cooked_porkchop": 8, "golden_carrot": 6, "cooked_mutton": 6,
     "cooked_salmon": 6, "cooked_chicken": 6, "bread": 5, "baked_potato": 5,

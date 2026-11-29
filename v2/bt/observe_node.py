@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.bt.kernel import Node, Status
-from v2.domain import dist2_xz, dist3
+from v2.domain import block_coord, dist2_xz, dist3
 from v2.gateway.world_proxy import VirtualWorldGateway
 from v2.kernel.client import APIError
 
@@ -69,7 +69,9 @@ def _classify_high_value(inv_snapshot: Dict[str, Any]) -> List[str]:
             continue
         if name in _HIGH_VALUE_EXACT:
             key_items.append(name)
-        elif name == "raw_iron" and cnt >= 4:
+        elif name == "raw_iron" and (
+            cnt >= 4 or (cnt == 3 and combined.get("crafting_table") and (combined.get("coal") or combined.get("charcoal")))
+        ):
             key_items.append(name)
         elif name == "iron_ingot" and cnt >= 2:
             key_items.append(name)
@@ -128,34 +130,38 @@ class SyncBlackboardNode(Node):
 
         now = time.time()
         died_this_tick = False
-        for evt in bb.recent_events:
+        hurt_after_respawn = False
+        for event_index, evt in enumerate(bb.recent_events):
             etype = evt.get("type")
             if etype == "hurt":
+                hurt_after_respawn = True
                 bb.last_hurt_at = now
                 bb.last_hurt_source = str(evt.get("source") or evt.get("source_entity") or "unknown")
             elif etype == "death":
                 died_this_tick = True
+                hurt_after_respawn = False
                 dpos = evt.get("dropped_items_at") or evt.get("pos")
                 cause = str(evt.get("cause") or "")
                 if isinstance(dpos, list) and len(dpos) == 3:
                     fpos = [float(v) for v in dpos]
+                    death_id = f"death_{int(now * 1000)}_{bb.tick_index}_{event_index}"
                     bb.death_positions.append((bb.dimension, fpos))
                     if self.gateway.db is not None:
                         self.gateway.db.save_landmark(
                             bb.dimension,
                             "death_drop",
-                            f"death_{int(now)}",
-                            (int(dpos[0]), int(dpos[1]), int(dpos[2])),
+                            death_id,
+                            block_coord(dpos),
                             {"cause": cause},
                         )
                     cause_l = cause.lower()
                     if not any(tag in cause_l for tag in _IRREVERSIBLE_CAUSES):
-                        corpse_active = isinstance(bb.get("active_corpse_drop"), dict)
+                        active_drop = bb.get("active_corpse_drop")
                         inv_snap = bb.get("last_alive_inv")
                         if not isinstance(inv_snap, dict):
                             inv_snap = _snapshot_inventory(bb)
                         key_items = _classify_high_value(inv_snap)
-                        if key_items or corpse_active:
+                        if key_items or isinstance(active_drop, dict):
                             repeat_zone = sum(
                                 1
                                 for d_ts, d_dim, d_pos in self._recent_death_records
@@ -165,13 +171,21 @@ class SyncBlackboardNode(Node):
                             if len(self._recent_death_records) > 20:
                                 self._recent_death_records = self._recent_death_records[-20:]
                             if repeat_zone >= 1:
-                                bb.set("active_corpse_drop", None, writer=self.name)
-                                bb.log_event(self.name, "corpse_zone_abandoned", f"repeat_deaths={repeat_zone + 1}")
+                                old_pos = active_drop.get("pos") if isinstance(active_drop, dict) else None
+                                if (not key_items and isinstance(old_pos, (list, tuple)) and len(old_pos) == 3
+                                        and active_drop.get("dim") == bb.dimension and dist3(old_pos, fpos) > 24):
+                                    # Repeated empty deaths at spawn make another immediate trip unsafe.
+                                    # The earlier equipment can still be recovered if we reach it later.
+                                    active_drop["deferred_distance"] = dist3(fpos, old_pos)
+                                    bb.log_event(self.name, "corpse_route_deferred", f"repeat_deaths={repeat_zone + 1}")
+                                else:
+                                    bb.set("active_corpse_drop", None, writer=self.name)
+                                    bb.log_event(self.name, "corpse_zone_abandoned", f"repeat_deaths={repeat_zone + 1}")
                             elif key_items:
                                 bb.set(
                                     "active_corpse_drop",
                                     {
-                                        "id": f"death_{int(now * 1000)}_{bb.tick_index}",
+                                        "id": death_id,
                                         "dim": bb.dimension,
                                         "pos": fpos,
                                         "created_at": now,
@@ -182,6 +196,9 @@ class SyncBlackboardNode(Node):
                                     },
                                     writer=self.name,
                                 )
+
+                # Consume the previous life's snapshot even when another death arrives in this bundle.
+                bb.set("last_alive_inv", {"counts": {}, "armor": [], "offhand": None}, writer=self.name)
 
         drop = bb.get("active_corpse_drop")
         if isinstance(drop, dict):
@@ -216,11 +233,16 @@ class SyncBlackboardNode(Node):
         )
         if died_this_tick or respawn_jumped:
             self._respawn_settle_until = now_mono + 2.5
+        if hurt_after_respawn:
+            self._respawn_settle_until = 0.0
         self._last_observed_pos = bb.pos
         self._last_observed_dim = bb.dimension
 
         self.gateway.ingest_status_stance(bb.status)
-        if now_mono < self._respawn_settle_until and not bool(bb.status.get("on_ground", True)):
+        if bb.status.get("ready") is False:
+            bb.last_action_outcome = "waiting_for_world"
+            return Status.RUNNING
+        if now_mono < self._respawn_settle_until and not bb.status.get("on_ground", True):
             bb.last_action_outcome = "respawn_world_loading"
             return Status.RUNNING
         return Status.SUCCESS

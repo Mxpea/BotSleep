@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from tests_v2.sim.scenarios import (
     scenario_v31_64m_lava_portal,
@@ -102,6 +103,12 @@ class TestGatewayL1(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_pathfinder_within_tolerance_skips_world_reads(self) -> None:
+        gateway = Mock(spec=VirtualWorldGateway)
+        steps = Pathfinder3D(gateway).plan("overworld", (1, 16, 0), (0, 16, 0), tolerance=1.0)
+        self.assertEqual(steps, [])
+        self.assertEqual(gateway.mock_calls, [])
+
     def test_pathfinder_3d_respects_avoid_block_breaking(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-2, 63, -3, 6, 63, 3, "stone")
@@ -144,8 +151,13 @@ class TestGatewayL1(unittest.TestCase):
                 st = client.get_status()["result"]
                 self.assertTrue(st["submerged"])
                 res = swim.swim_step((5.0, 64.0, 0.5), st)
-                self.assertEqual(res.status, "SURFACED")
+                self.assertEqual(res.status, "SURFACING")
                 self.assertGreater(sim.pos[1], 62.0)
+                client.control = Mock(return_value={"result": {"in_water": False}})
+                res = swim.swim_step((5.0, 64.0, 0.5), st, sustained_ascent=True)
+                self.assertEqual(res.status, "SURFACED")
+                self.assertGreaterEqual(client.control.call_args.kwargs["ms"], 1500)
+                self.assertFalse(client.control.call_args.kwargs["forward"])
             finally:
                 client.close()
                 db.close()

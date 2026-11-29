@@ -7,9 +7,10 @@ import time
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import FOOD_ITEMS, PASSIVE_ANIMALS, dist3
+from v2.domain import FOOD_ITEMS, HOSTILE_MOBS, PASSIVE_ANIMALS, dist3
+from v2.tasks.acquire import _has_pickaxe_tier
 from v2.tasks.catalogue import TaskCatalogue
-from v2.tasks.competition.graph import ADVANCEMENT_GRAPH, unlocked_capability_fanout
+from v2.tasks.competition.graph import ADVANCEMENT_GRAPH, can_prepare_sniper_duel, unlocked_capability_fanout
 from v2.tasks.competition.manager import CompetitionManager
 
 
@@ -98,7 +99,8 @@ class CompetitionScheduler:
         self.competition = competition
 
     @staticmethod
-    def _owned_capabilities(bb: Blackboard, completed: Set[str]) -> Set[str]:
+    def owned_capabilities(bb: Blackboard, completed: Set[str]) -> Set[str]:
+        """Return capabilities backed by the supplied inventory and advancement snapshots."""
         inv = bb.inventory_counts
         caps: Set[str] = set()
         if inv.get("cobblestone", 0) > 0 or inv.get("stone_pickaxe", 0) > 0:
@@ -111,7 +113,7 @@ class CompetitionScheduler:
             caps.add("diamond_pick")
         if inv.get("iron_ingot", 0) > 0 or "minecraft:story/smelt_iron" in completed:
             caps.add("iron_ingot")
-        if inv.get("shield", 0) > 0:
+        if inv.get("shield", 0) > 0 or bb.shield_equipped:
             caps.add("shield")
         if bb.dimension == "the_nether" or "minecraft:story/enter_the_nether" in completed:
             caps.add("nether")
@@ -132,6 +134,8 @@ class CompetitionScheduler:
             if isinstance(epos, (list, tuple)) and len(epos) == 3:
                 if dist3(bb.pos, epos) > 24.0:
                     continue
+                if (name in HOSTILE_MOBS or ent.get("type") == "hostile") and abs(epos[1] - bb.pos[1]) > 8.0:
+                    continue
             elif ent.get("dist") is not None and float(ent["dist"]) > 24.0:
                 continue
             signals.add(name)
@@ -147,7 +151,11 @@ class CompetitionScheduler:
                     continue
                 for row in rows:
                     rpos = row.get("pos") if isinstance(row, dict) else None
-                    if isinstance(rpos, (list, tuple)) and len(rpos) == 3 and dist3(bb.pos, rpos) <= 32.0:
+                    if not isinstance(rpos, (list, tuple)) or len(rpos) != 3 or row.get("dim", bb.dimension) != bb.dimension:
+                        continue
+                    if key in HOSTILE_MOBS and abs(rpos[1] - bb.pos[1]) > 8.0:
+                        continue
+                    if dist3(bb.pos, rpos) <= 32.0:
                         signals.add(str(key))
                         break
         return signals, counts
@@ -157,7 +165,34 @@ class CompetitionScheduler:
         if bb.dimension != "overworld":
             return False
         inv = bb.inventory_counts
-        return inv.get("iron_pickaxe", 0) >= 1 or inv.get("iron_ingot", 0) >= 4
+        return _has_pickaxe_tier(inv, "iron_pickaxe") or inv.get("iron_ingot", 0) >= 4
+
+    def _requires_missing_string(self, requirements, inv, *, can_gather_wool: bool) -> bool:
+        stock = dict(inv)
+
+        def missing(item, count, ancestors):
+            available = min(count, stock.get(item, 0))
+            stock[item] = stock.get(item, 0) - available
+            count -= available
+            if count <= 0 or item in ancestors:
+                return False
+            if item == "string":
+                return True
+            if (item == "white_wool" and can_gather_wool) or item in self.catalogue.gathering or item in self.catalogue.smelting:
+                return False
+            recipe = self.catalogue.get_best_recipe(item, inv)
+            if not recipe:
+                return False
+            batches = math.ceil(count / recipe.output_count)
+            return any(missing(name, qty * batches, ancestors | {item}) for name, qty in recipe.ingredients.items())
+
+        return any(missing(item, count, set()) for item, count in requirements)
+
+    def release_eligible_deferred(self, bb: Blackboard) -> Optional[str]:
+        if not self.competition.deferred_until:
+            return None
+        candidates = self.select_top(bb, include_deferred=True, limit=len(self.competition.catalog))
+        return self.competition.release_earliest_deferred(force=True, eligible={c.item for c in candidates})
 
     def select_top(
         self,
@@ -165,10 +200,13 @@ class CompetitionScheduler:
         *,
         corpse_cand: Any = None,
         limit: int = 5,
+        include_deferred: bool = False,
     ) -> List[Any]:
         HorizonCandidate = _horizon_candidate_cls()
         inv = bb.inventory_counts
-        caps = self._owned_capabilities(bb, self.competition.completed_ids)
+        if bb.shield_equipped and not inv.get("shield"):
+            inv = {**inv, "shield": 1}
+        caps = self.owned_capabilities(bb, self.competition.completed_ids)
         signals, sig_counts = self._world_signals(bb)
         rem_s = bb.get("competition_remaining_seconds")
         rem_sec = float(rem_s) if isinstance(rem_s, (int, float)) and math.isfinite(float(rem_s)) else None
@@ -177,7 +215,23 @@ class CompetitionScheduler:
         fail_counts = getattr(self.competition, "failure_counts", {})
         tod = int(bb.status.get("time_of_day", 1000)) % 24000
         is_night_or_rain = (12541 <= tod <= 23458) or bool(bb.status.get("is_raining"))
-        selectable = self.competition.selectable_tasks()
+        failed = bb.get("failed_combat_entities") or {}
+        now = time.time()
+
+        def reachable_mob(e):
+            pos = e.get("pos")
+            return (isinstance(pos, list) and len(pos) == 3 and abs(pos[1] - bb.pos[1]) <= 8
+                    and failed.get(e.get("id"), 0) <= now)
+
+        can_gather_wool = (tod < 12000 or any(n and it.endswith(("_sword", "_axe")) for it, n in inv.items())) and any(
+            e.get("name") == "sheep" and reachable_mob(e) for e in bb.entities)
+        string_miss = bb.get("string_search_miss")
+        string_unavailable = bool(
+            string_miss and string_miss[0] == bb.dimension and dist3(bb.pos, string_miss[1]) <= 32.0
+            and time.monotonic() - string_miss[2] < 120.0
+            and not any(e.get("name") in {"spider", "cave_spider"} and reachable_mob(e) for e in bb.entities)
+        )
+        selectable = self.competition.selectable_tasks(now=math.inf) if include_deferred else self.competition.selectable_tasks()
         selectable_ids = {e.id for e in selectable}
         has_unfinished_ug_core = any(aid in selectable_ids for aid in _UNDERGROUND_CORE_REMAINING)
         if "stone_pick" not in caps and (
@@ -216,7 +270,13 @@ class CompetitionScheduler:
                     )
                 else:
                     is_opp = True
+            if aid == "minecraft:adventure/summon_iron_golem" and is_underground_band:
+                iron_supply = inv.get("iron_block", 0) * 9 + inv.get("iron_ingot", 0) + inv.get("raw_iron", 0)
+                if iron_supply < 36 and not (is_opp or inv.get("pumpkin") or inv.get("carved_pumpkin")):
+                    continue
             if aid in _ULTRA_RARE_ENTITY_ADVANCEMENTS and not is_opp:
+                continue
+            if target == "sniper_duel" and not can_prepare_sniper_duel(bb.dimension, bb.pos[1], inv):
                 continue
 
             # Estimate remaining step cost cleanly (preserving test_23 est_steps=44 for avoid_vibration)
@@ -236,6 +296,8 @@ class CompetitionScheduler:
                 est_minutes = spec.base_minutes if spec else 1.0
             else:
                 req_items = spec.required_items if (spec and spec.required_items) else ((target, 1),)
+                if string_unavailable and self._requires_missing_string(req_items, inv, can_gather_wool=can_gather_wool):
+                    continue
                 miss_steps = sum(max(0, self.catalogue.estimate_steps(it, cnt, inv)) for it, cnt in req_items)
                 step_est = max(1, miss_steps + max(0, entry.difficulty - 1) * 18)
                 base_min = spec.base_minutes if spec else (1.5 + entry.difficulty * 1.5)
@@ -359,4 +421,12 @@ class CompetitionScheduler:
 
         if corpse_cand is not None:
             out = [corpse_cand] + out
-        return out[:limit]
+        choices = out[:limit]
+        # On a long run the planner should still see a core progression option after a setback.
+        if 3 <= limit < len(out) and (rem_sec is None or rem_sec >= 600):
+            stage = (_SPINE_STAGE_0, _SPINE_STAGE_1, _SPINE_STAGE_2, _SPINE_STAGE_3)[active_spine_stage]
+            if not any(c.item in stage for c in choices):
+                core = next((c for c in out[limit:] if c.item in stage), None)
+                if core is not None:
+                    choices[-1] = core
+        return choices

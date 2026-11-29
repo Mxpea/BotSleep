@@ -249,11 +249,9 @@ class DepsPlanner:
             or bb.get("pending_frozen")
         ):
             return None, None
-        if not self.compiler.competition.selectable_tasks():
-            self.compiler.competition.release_earliest_deferred()
         top = self.horizon.select_top(bb, limit=1)
         if not top:
-            if self.compiler.competition.release_earliest_deferred(force=True) is not None:
+            if self.compiler.release_eligible_deferred(bb) is not None:
                 top = self.horizon.select_top(bb, limit=1)
         if top and top[0].goal == "select_task":
             fb_task, fb_res = self.compiler.compile_tool_call("select_task", {"task_id": top[0].item}, bb)
@@ -270,8 +268,9 @@ class DepsPlanner:
 
         tc = resp.tool_calls[0]
         task, res = self.compiler.compile_tool_call(tc.name, tc.arguments, bb)
-        if task is None and tc.name == "update_progress":
-            fb_task, fb_res = self._competition_idle_fallback(bb, "idle_update_progress")
+        if task is None and (tc.name == "update_progress" or res.get("error") == "task_deferred"):
+            reason = "idle_update_progress" if tc.name == "update_progress" else "task_deferred"
+            fb_task, fb_res = self._competition_idle_fallback(bb, reason)
             if fb_task is not None and fb_res is not None:
                 task, res = fb_task, fb_res
         elif task is None and tc.name == "end_competition" and res.get("error") == "competition_time_remaining":
@@ -300,7 +299,7 @@ class DepsPlanner:
                 and self.compiler.competition is not None
                 and not bb.get("pending_frozen")
             ):
-                if self.compiler.competition.release_earliest_deferred(force=True) is not None:
+                if self.compiler.release_eligible_deferred(bb) is not None:
                     top = self.horizon.select_top(bb, limit=1)
             if not top:
                 return None, {"ok": True, "action": "wait"}, None

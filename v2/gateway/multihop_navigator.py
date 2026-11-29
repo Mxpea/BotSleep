@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from v2.domain import (
@@ -63,6 +64,7 @@ class MultiHopNavigator:
     RELAY_THRESHOLD = 22.0
     RELAY_STEP = 20.0
     MIN_PROGRESS_METERS = 0.35
+    ROUTE_HEALTH_RECHECK_SECONDS = 1.0
 
     def __init__(
         self,
@@ -362,6 +364,7 @@ class MultiHopNavigator:
         threat_positions: Optional[Sequence[Tuple[float, float, float]]] = None,
         nearby_entities: Optional[Sequence[Dict[str, Any]]] = None,
         avoid_hard_rock_without_pick: Optional[bool] = None,
+        allow_floor_opening: bool = False,
     ) -> NavOutcome:
         """Perform AT MOST ONE bounded navigation/clearing/bridging/pillaring write step toward target_pos."""
         pos = status.get("pos") or [0.0, 64.0, 0.0]
@@ -438,6 +441,7 @@ class MultiHopNavigator:
 
         # 1) Water tracking & open long-distance crossing (boat / direct swim only when >10m and unstalled)
         key = (dim, tgt_cell)
+        prior_stalls = self._stall_counts.get(key, 0)
         in_water = bool(status.get("in_water") or status.get("submerged"))
         water_stalls = 0
         if in_water:
@@ -547,8 +551,9 @@ class MultiHopNavigator:
 
         # 2) Direct or relay move_to (no 32m hard cap!), with threat-repulsion lateral deflection
         if not use_3d:
-            if distance > self.RELAY_THRESHOLD:
-                ratio = relay_step / max(1e-6, dist2_xz(cur_p, tgt))
+            horizontal = dist2_xz(cur_p, tgt)
+            if horizontal > self.RELAY_THRESHOLD:
+                ratio = relay_step / horizontal
                 rx = cur_p[0] + (tgt[0] - cur_p[0]) * min(1.0, ratio)
                 rz = cur_p[2] + (tgt[2] - cur_p[2]) * min(1.0, ratio)
                 rx, rz, deflected = self._deflect_waypoint_from_threats(cur_p, rx, rz, threats)
@@ -580,6 +585,9 @@ class MultiHopNavigator:
                 return err_out
             if err_out.reason == "not_ready_wait":
                 return err_out
+            if err_out.reason == "interrupted":
+                self.reset_target_state(dim, tgt_cell)
+                return NavOutcome("PROGRESSED", action_taken="move_to", reason="interrupted")
             # move_to failed (e.g. path_not_found across leaves/wall/pit) -> escalate to 3D ONCE, then report BLOCKED
             stalls = self._stall_counts.get(key, 0) + 1
             self._stall_counts[key] = stalls
@@ -623,15 +631,53 @@ class MultiHopNavigator:
                 return ent is not None and ent.name in _HARD_ROCK_NO_PICK_BLOCKS
             plan_avoid = _avoid_rock_bare_hand
 
+        # A remote terrain survey can take longer than a fight. Let the next BT tick
+        # observe damage before taking a step planned for the previous health/position.
+        initial_health = status.get("health")
+        initial_oxygen = status.get("oxygen")
+        last_health = initial_health
+        next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
+        interruption = ""
+
+        def route_interrupted() -> bool:
+            nonlocal next_health_check, interruption, last_health
+            if not interruption and time.monotonic() >= next_health_check:
+                try:
+                    current = self.client.get_status(timeout_seconds=1.5).get("result")
+                except APIError:
+                    interruption = "status_unavailable_during_route_probe"
+                    return True
+                hp = current.get("health") if isinstance(current, dict) else None
+                oxygen = current.get("oxygen") if isinstance(current, dict) else None
+                if not isinstance(hp, (int, float)):
+                    interruption = "status_unavailable_during_route_probe"
+                elif not current.get("alive", True) or hp < last_health:
+                    interruption = "hurt_during_route_probe"
+                elif current.get("submerged") and (
+                    not status.get("submerged")
+                    or (isinstance(initial_oxygen, (int, float)) and isinstance(oxygen, (int, float)) and oxygen < initial_oxygen)
+                ):
+                    interruption = "submerged_during_route_probe"
+                elif current.get("dimension", dim) != dim or dist3(cur_p, current.get("pos") or cur_p) >= 2.0:
+                    interruption = "displaced_during_route_probe"
+                last_health = hp
+                next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
+            return bool(interruption)
+
         steps = self.pathfinder.plan(
             dim,
             start_cell,
             sub_goal,
             tolerance=min(tolerance, 2.0),
+            allow_floor_opening=allow_floor_opening,
+            should_interrupt=route_interrupted if isinstance(initial_health, (int, float)) else None,
             has_scaffold=scaffold is not None,
             avoid_block_breaking=plan_avoid,
             threat_positions=threats,
         )
+        if interruption:
+            self._stall_counts[key] = prior_stalls
+            return NavOutcome("PROGRESSED", action_taken="none", reason=interruption)
         if not steps:
             if in_water:
                 swim_res = self.swimmer.swim_step(tgt, status)

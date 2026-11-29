@@ -8,6 +8,7 @@ from v2.bt.blackboard import Blackboard
 from v2.domain import (
     AIR_BLOCKS,
     Coord3,
+    GRAVITY_BLOCKS,
     HAZARD_BLOCKS,
     LEAF_BLOCKS,
     LIQUID_BLOCKS,
@@ -18,6 +19,7 @@ from v2.domain import (
     SOFT_OCCLUDERS,
     WATER_BLOCKS,
     block_coord,
+    dist2_xz,
     dist3,
     pick_best_item,
 )
@@ -72,6 +74,12 @@ _SOFT_SURFACE_DIG_BLOCKS = SOFT_OCCLUDERS | LEAF_BLOCKS | frozenset({
 })
 
 
+def nearby_surface_height(bb: Blackboard, gateway: VirtualWorldGateway) -> int:
+    """Use the known elevation of a nearby mine entrance when leaving a hillside."""
+    entry = load_anchor_landmark(gateway.db, bb, "last_surface_anchor", "surface_entry")
+    return max(62, entry[1]) if entry is not None and dist2_xz(bb.pos, entry) <= 64 else 62
+
+
 def is_underground(bb: Blackboard, gateway: VirtualWorldGateway, *, min_surface_y: int = 58) -> bool:
     """Return True when overworld bot sits below min_surface_y beneath a solid ceiling."""
     if bb.dimension != "overworld":
@@ -95,18 +103,22 @@ class ReturnToSurfaceTask(Task):
         ctx: PrimitiveContext,
         *,
         target_y: int = 62,
-        max_steps: int = 96,
+        max_steps: Optional[int] = None,
     ) -> None:
         super().__init__("return_to_surface")
         self.ctx = ctx
         self.target_y = int(target_y)
-        self.max_steps = max(1, int(max_steps))
+        self.max_steps = 96 if max_steps is None else max(1, int(max_steps))
+        self._credit_ascent = max_steps is None
+        self._highest_y: Optional[int] = None
         self._dig = DigCollectPrimitive(ctx)
         self._nav = NavigatePrimitive(ctx)
         self._place = PlaceBuildPrimitive(ctx)
         self._dir_idx: int = 0
         self._steps: int = 0
         self._dirs = ((1, 0), (0, 1), (-1, 0), (0, -1))
+        self._surface_relay_failed = False
+        self._last_ascent_origin: Optional[Coord3] = None
         self._surface_route_exhausted: bool = False
         self._surface_route_stalls: int = 0
         self._surface_route_last_pos: Optional[Tuple[float, float, float]] = None
@@ -116,6 +128,8 @@ class ReturnToSurfaceTask(Task):
 
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
+        self._surface_relay_failed = False
+        self._last_ascent_origin = None
         self._surface_route_exhausted = False
         self._surface_route_stalls = 0
         self._surface_route_last_pos = None
@@ -123,6 +137,33 @@ class ReturnToSurfaceTask(Task):
         self._open_pillar_stalls = 0
         self._open_pillar_last_y = None
         super().stop(bb)
+
+    def _craft_escape_pick(self, bb: Blackboard) -> Optional[str]:
+        from v2.primitives.craft import CraftPrimitive
+        from v2.tasks.acquire import AcquireItemTask, convertible_planks
+        from v2.tasks.catalogue import TaskCatalogue
+
+        inv = bb.inventory_counts
+        stone = any(inv.get(item, 0) >= 3 for item in ("cobblestone", "cobbled_deepslate", "blackstone"))
+        planks = convertible_planks(inv)
+        if not stone and inv.get("iron_ingot", 0) < 3 and planks < 3:
+            return None
+        handles = 0 if inv.get("stick", 0) >= 2 else 2
+        if planks < handles:
+            return None
+        has_table = inv.get("crafting_table") or CraftPrimitive(self.ctx).find_nearby_table(bb) is not None
+        spare_planks = planks - handles - (0 if has_table else 4)
+        if spare_planks < 0:
+            return None
+        if stone:
+            pick = "stone_pickaxe"
+        elif inv.get("iron_ingot", 0) >= 3:
+            pick = "iron_pickaxe"
+        elif spare_planks >= 3:
+            pick = "wooden_pickaxe"
+        else:
+            return None
+        return self.run_child(bb, AcquireItemTask(self.ctx, TaskCatalogue(), pick, 1))
 
     def _try_plug_water_cell(self, bb: Blackboard, cell: Coord3) -> Optional[str]:
         scaffold = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
@@ -145,7 +186,7 @@ class ReturnToSurfaceTask(Task):
         if target_ent is not None and (target_ent.name in _PROTECTED_SURFACE_BLOCKS or target_ent.name.endswith("_bed")):
             return None
         overhead = fetched.get((cx, cy + 1, cz))
-        if overhead is not None and (overhead.name in HAZARD_BLOCKS or overhead.name in LIQUID_BLOCKS):
+        if overhead is not None and overhead.name in GRAVITY_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
             return None
         if any((ent := fetched.get(c)) is not None and ent.name in HAZARD_BLOCKS for c in lateral):
             return None
@@ -177,10 +218,41 @@ class ReturnToSurfaceTask(Task):
             target_ent.name in _PROTECTED_SURFACE_BLOCKS or target_ent.name.endswith("_bed")
         ):
             return False
+        overhead = fetched.get((cx, cy + 1, cz))
+        if overhead is not None and overhead.name in GRAVITY_BLOCKS:
+            return False
         return not any(
             (ent := fetched.get(c)) is not None and (ent.name in HAZARD_BLOCKS or ent.name in LIQUID_BLOCKS)
             for c in probe
         )
+
+    def _step_out_from_under_gravel(self, bb: Blackboard, origin: Coord3) -> Optional[str]:
+        x, y, z = origin
+        cap = self.ctx.gateway.get_block(bb.dimension, (x, y + 3, z), allow_fetch=True)
+        if cap is None or cap.name not in GRAVITY_BLOCKS:
+            return None
+        for dx, dz in self._dirs:
+            sx, sz = x + dx, z + dz
+            cells = [(sx, h, sz) for h in range(y - 2, y + 4)]
+            terrain = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+            if any(terrain.get(c) is None for c in cells):
+                continue
+            for sy in (y, y - 1):
+                floor = terrain[(sx, sy - 1, sz)].name
+                if floor in NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
+                    continue
+                if any(terrain[(sx, h, sz)].name not in AIR_BLOCKS for h in range(sy, y + 2)):
+                    continue
+                cover = terrain[(sx, sy + 3, sz)].name
+                if cover in GRAVITY_BLOCKS | LIQUID_BLOCKS:
+                    continue
+                out = self._nav.step_to(bb, (sx + 0.5, float(sy), sz + 0.5),
+                                        tolerance=0.35, avoid_block_breaking=lambda _: True)
+                if out.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                    return "RUNNING"
+        return None
 
     def _staircase_opens_into_cave(self, bb: Blackboard, fx: int, fy: int, fz: int, dx: int, dz: int) -> bool:
         """Return True when upward 3-high staircase step breaks into a natural cavern or hazard."""
@@ -216,20 +288,84 @@ class ReturnToSurfaceTask(Task):
             return True
         return False
 
+    def _relay_starts_downhill(self, bb: Blackboard, anchor: Coord3) -> bool:
+        x, y, z = block_coord(bb.pos)
+        if anchor[1] - y < 8 or dist2_xz(bb.pos, anchor) <= 22:
+            return False
+        dx, dz = max(self._dirs, key=lambda d: d[0] * (anchor[0] - x) + d[1] * (anchor[2] - z))
+        steps = [(x + dx * n, y - n, z + dz * n) for n in (1, 2)]
+        cells = [(sx, sy + dy, sz) for sx, sy, sz in steps for dy in (-1, 0, 1)]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+        for sx, sy, sz in steps:
+            floor = blocks.get((sx, sy - 1, sz))
+            if floor is None or floor.name in NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
+                return False
+            if any((e := blocks.get((sx, sy + dy, sz))) is None or e.name not in AIR_BLOCKS for dy in (0, 1)):
+                return False
+        return True
+
+    def _follow_open_tread(self, bb: Blackboard, anchor: Coord3) -> Optional[str]:
+        origin = block_coord(bb.pos)
+        x, y, z = origin
+        if self._last_ascent_origin == origin or anchor[1] < y + 2 or bb.status.get("on_ground") is False:
+            return None
+        above = (x, y + 2, z)
+        treads = [(x + dx, y, z + dz) for dx, dz in self._dirs]
+        cells = [above] + [(tx, ty + dy, tz) for tx, ty, tz in treads for dy in (0, 1, 2)]
+        terrain = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+        walkable = PASS_THROUGH_BLOCKS - HAZARD_BLOCKS - LIQUID_BLOCKS
+        if terrain.get(above) is None or terrain[above].name not in walkable:
+            return None
+        for tx, ty, tz in sorted(treads, key=lambda c: dist3(c, anchor)):
+            floor = terrain.get((tx, ty, tz))
+            if floor is None or floor.name in NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS:
+                continue
+            if not all((entry := terrain.get((tx, ty + dy, tz))) is not None and entry.name in walkable for dy in (1, 2)):
+                continue
+            self._last_ascent_origin = origin
+            out = self._nav.step_to(bb, (tx + 0.5, float(ty + 1), tz + 0.5), tolerance=0.6,
+                                    avoid_block_breaking=lambda _: True)
+            if out.status == "UNKNOWN":
+                return "UNKNOWN"
+            return "RUNNING" if bb.writes_this_tick else None
+        return None
+
     def on_tick(self, bb: Blackboard) -> str:
+        height = min(block_coord(bb.pos)[1], self.target_y)
+        if bb.dimension == "overworld" and bb.status.get("on_ground") and bb.health > 0:
+            bb.set("active_surface_level", (bb.tick_index, height), writer=self.name)
+        if self._credit_ascent and (self._highest_y is None or height > self._highest_y):
+            if self._highest_y is not None:
+                # A solid staircase needs up to three clearance digs and a move per level.
+                self.max_steps += 4 * (height - self._highest_y)
+            self._highest_y = height
         self._steps += 1
         if self._steps > self.max_steps:
             bb.last_failure_reason = "surface_escape_budget_exhausted"
             return "NEEDS_AI"
+
+        if self._active_child is not None:
+            return self.run_child(bb, self._active_child)
 
         # 1) Fast-path return via remembered surface_entry within 160m (bounded to max 8 stalled/blocked ticks)
         if not self._surface_route_exhausted:
             anchor = load_anchor_landmark(self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer="surface")
             if anchor is not None and dist3(bb.pos, anchor) <= 160.0:
                 anchor_center = (anchor[0] + 0.5, float(anchor[1]), anchor[2] + 0.5)
+                if not self._surface_relay_failed and self._relay_starts_downhill(bb, anchor):
+                    self._surface_relay_failed = True
+                if self._surface_relay_failed:
+                    ascent = self._follow_open_tread(bb, anchor)
+                    if ascent is not None:
+                        return ascent
+                    if anchor[1] >= bb.pos[1] + 3 and any(bb.inventory_counts.get(p) for p in PICKAXE_TIERS):
+                        # A failed horizontal relay cannot clear this rising tunnel. Cut toward the exit locally.
+                        self._surface_route_exhausted = True
+                        ox, oz = anchor[0] - bb.pos[0], anchor[2] - bb.pos[2]
+                        self._dir_idx = max(range(len(self._dirs)), key=lambda i: self._dirs[i][0] * ox + self._dirs[i][1] * oz)
                 if dist3(bb.pos, anchor_center) <= 1.8 and anchor[1] < self.target_y:
                     self._surface_route_exhausted = True
-                else:
+                if not self._surface_route_exhausted:
                     if self._surface_route_last_pos is not None and dist3(self._surface_route_last_pos, bb.pos) < 0.35:
                         self._surface_route_stalls += 1
                     elif self._surface_route_last_pos is not None:
@@ -244,6 +380,8 @@ class ReturnToSurfaceTask(Task):
                             tolerance=1.5,
                             avoid_hard_rock_without_pick=True,
                         )
+                        if bb.last_action_outcome.endswith(":move_to_fallback_3d"):
+                            self._surface_relay_failed = True
                         if n_out.status == "UNKNOWN":
                             return "UNKNOWN"
                         if n_out.status == "OK":
@@ -340,7 +478,16 @@ class ReturnToSurfaceTask(Task):
                     (fx + dx, fy + 1, fz + dz),
                 ]
                 floor_cell = (fx + dx, fy, fz + dz)
-                fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, clearance + [floor_cell], max_age=3.0)
+                next_roof = (fx + dx, fy + 3, fz + dz)
+                above_roof = (fx + dx, fy + 4, fz + dz)
+                fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, clearance + [floor_cell, next_roof, above_roof], max_age=3.0)
+                roof = fetched.get(next_roof)
+                covering = fetched.get(above_roof)
+                if (roof is not None and roof.name not in NON_SOLID_BLOCKS and covering is not None
+                        and covering.name in GRAVITY_BLOCKS | LIQUID_BLOCKS):
+                    # The next ascent would remove the cap while standing directly underneath.
+                    self._dir_idx += 1
+                    continue
 
                 blocked = False
                 for cell in clearance:
@@ -377,10 +524,14 @@ class ReturnToSurfaceTask(Task):
                         )
                         has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
                         hard_digs = max(self._no_pick_hard_digs, int(bb.get("surface_no_pick_hard_digs", 0) or 0))
-                        if not is_soft_or_wood and not has_pick and hard_digs >= 2:
-                            bb.set("surface_no_pick_origin", bb.pos, writer="surface")
-                            bb.last_failure_reason = "surface_escape:no_pickaxe"
-                            return "NEEDS_AI"
+                        if not is_soft_or_wood and not has_pick:
+                            replacement = self._craft_escape_pick(bb)
+                            if replacement is not None:
+                                return replacement
+                            if hard_digs >= 2:
+                                bb.set("surface_no_pick_origin", bb.pos, writer="surface")
+                                bb.last_failure_reason = "surface_escape:no_pickaxe"
+                                return "NEEDS_AI"
                         d_out = self._dig.dig_block(bb, cell, collect=False)
                         if (
                             not is_soft_or_wood
@@ -424,8 +575,13 @@ class ReturnToSurfaceTask(Task):
                 )
                 if n_out.status == "FAILED_LOCAL":
                     self._dir_idx += 1
+                    if bb.writes_this_tick:
+                        return "RUNNING"
                     continue
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
 
+        retreat = self._step_out_from_under_gravel(bb, (fx, fy, fz))
+        if retreat is not None:
+            return retreat
         bb.last_failure_reason = "surface_escape:all_directions_blocked"
         return "NEEDS_AI"

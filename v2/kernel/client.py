@@ -149,7 +149,7 @@ class AsyncReadPool:
         try:
             data = resp.json()
         except ValueError:
-            raise APIError("invalid_json", f"{endpoint} returned invalid JSON", resp.status_code) from None
+            raise APIError("invalid_json", f"{endpoint} returned invalid JSON", resp.status_code, {"read_only": True}) from None
         if not isinstance(data, dict):
             raise APIError("invalid_response", f"{endpoint} returned non-object", resp.status_code)
         if not 200 <= resp.status_code < 300 or data.get("ok") is False:
@@ -402,9 +402,11 @@ class MinecraftAgentClient:
         try:
             data = response.json()
         except ValueError:
-            raise APIError("invalid_json", f"{endpoint} returned invalid JSON", status_code) from None
-        if not isinstance(data, dict):
-            raise APIError("invalid_response", f"{endpoint} returned non-object response", status_code)
+            details = {"action_state": "unknown"} if is_write else {"read_only": retry_read}
+            raise APIError("invalid_json", f"{endpoint} returned invalid JSON", status_code, details) from None
+        if not isinstance(data, dict) or (is_write and not isinstance(data.get("ok"), bool)):
+            details = {"action_state": "unknown"} if is_write else {"read_only": retry_read}
+            raise APIError("invalid_response", f"{endpoint} returned an invalid response envelope", status_code, details)
         if not 200 <= status_code < 300 or data.get("ok") is False:
             error = data.get("error") if isinstance(data.get("error"), dict) else {}
             code = str(error.get("code") or ("http_error" if not 200 <= status_code < 300 else "api_error"))

@@ -27,6 +27,7 @@ class BTRuntime:
         *,
         mode: str = "survival",
         replan_node: Optional[Node] = None,
+        death_drop_branch: Optional[Node] = None,
         threat_radius: float = 8.0,
         food_threshold: int = 14,
         enable_auto_sleep: bool = True,
@@ -55,6 +56,8 @@ class BTRuntime:
 
         branches: List[Node] = [self.pending_guard, self.hard_safety, self.local_recovery, self.unstuck]
         if mode != "sleep":
+            if death_drop_branch is not None:
+                branches.append(death_drop_branch)
             branches.append(self.goal_mount)
             if replan_node is not None:
                 branches.append(replan_node)

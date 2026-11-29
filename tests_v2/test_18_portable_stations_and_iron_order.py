@@ -20,6 +20,59 @@ from v2.tasks.competition import CompetitionManager
 
 
 class TestPortableStationsAndIronOrder(unittest.TestCase):
+    def test_injured_miner_uses_a_log_to_make_an_axe_beside_cover(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 75, 0.5))
+        sim.fill(-3, 74, -4, 16, 74, 5, "stone")
+        sim.set_block(13, 75, 0, "crafting_table")
+        sim.add_entity(223, "skeleton", [0.5, 75, 10.5], kind="hostile")
+        sim.give("birch_log", 7)
+        sim.give("stick", 4)
+        sim.give("cobblestone", 30)
+        sim.health = 11.33
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ExposedMineBench", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ExposedMineBench", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "stone_axe", 1))
+                for _ in range(8):
+                    rt.tick_once()
+                    if sim.inventory_counts.get("stone_axe"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("stone_axe"), 1)
+                self.assertFalse(any(ep == "move_to" for ep, _ in sim.write_calls))
+                self.assertEqual(sim.block_name(13, 75, 0), "crafting_table")
+            finally:
+                client.close()
+                db.close()
+
+    def test_carrying_a_table_allows_furnace_crafting_above_an_isolated_workbench(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 39, 0.5))
+        sim.fill(-5, 31, -5, 5, 38, 5, "stone")
+        sim.set_block(2, 31, 1, "crafting_table")
+        sim.give("cobblestone", 107)
+        sim.give("crafting_table", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "LocalMineBench", "w1")
+            client = MinecraftAgentClient(srv.base_url, "LocalMineBench", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "furnace", 1))
+                for _ in range(8):
+                    rt.tick_once()
+                    if sim.inventory_counts.get("furnace"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("furnace"), 1)
+                self.assertFalse(any(ep == "move_to" for ep, _ in sim.write_calls))
+                self.assertEqual(sim.block_name(2, 31, 1), "crafting_table")
+            finally:
+                client.close()
+                db.close()
+
     def test_intent_compiler_schemas_under_1200_bytes_and_lazy_compiles_new_goals(self) -> None:
         cat = TaskCatalogue()
         ctx = MagicMock()

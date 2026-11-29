@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 
 from v2.bt.blackboard import Blackboard
 from v2.domain import FOOD_ITEMS, PASSIVE_ANIMALS, PLANK_ITEMS, dist3
+from v2.tasks.acquire import _has_pickaxe_tier
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition.manager import CompetitionManager
 
@@ -53,11 +54,11 @@ class HorizonSelector:
         self.competition = competition
 
     def is_portal_gate_ready(self, bb: Blackboard) -> bool:
-        """Speedrun gate: once iron_pickaxe >= 1 or iron_ingot >= 4 in overworld, prioritize EnterNetherTask."""
+        """Speedrun gate: once an iron-tier pick or four iron ingots are available in overworld, prioritize EnterNetherTask."""
         if bb.dimension != "overworld":
             return False
         inv = bb.inventory_counts
-        return inv.get("iron_pickaxe", 0) >= 1 or inv.get("iron_ingot", 0) >= 4
+        return _has_pickaxe_tier(inv, "iron_pickaxe") or inv.get("iron_ingot", 0) >= 4
 
     @staticmethod
     def _has_item_or_equipped(bb: Blackboard, item: str) -> bool:
@@ -75,6 +76,7 @@ class HorizonSelector:
         drop = bb.get("active_corpse_drop")
         if (
             isinstance(drop, dict)
+            and drop.get("deferred_distance") is None
             and isinstance(drop.get("pos"), (list, tuple))
             and len(drop["pos"]) == 3
             and float(drop.get("loaded_elapsed", 0.0) or 0.0) < 300.0

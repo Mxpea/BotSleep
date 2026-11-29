@@ -85,6 +85,7 @@ SIM_RECIPES: Dict[str, Tuple[bool, int, Dict[str, int]]] = {
     "furnace": (True, 1, {"cobblestone": 8}),
     "chest": (True, 1, {"oak_planks": 8}),
     "iron_pickaxe": (True, 1, {"iron_ingot": 3, "stick": 2}),
+    "diamond_pickaxe": (True, 1, {"diamond": 3, "stick": 2}),
     "iron_axe": (True, 1, {"iron_ingot": 3, "stick": 2}),
     "iron_sword": (True, 1, {"iron_ingot": 2, "stick": 1}),
     "bucket": (True, 1, {"iron_ingot": 3}),
@@ -169,6 +170,7 @@ class VirtualMcApiServer:
         self.blocking: bool = False
         self.in_vehicle: Optional[Dict[str, Any]] = None
         self.time_of_day: int = 1000
+        self.smelt_items_per_cycle: Optional[int] = None
         self.smelt_ticks_required: int = 0  # configurable smelting latency for real-time furnace tests
         self.inventory_counts: Dict[str, int] = {}
         self.held_item: Optional[str] = None
@@ -774,6 +776,8 @@ class VirtualMcApiServer:
                     if cell == (tx, ty, tz):
                         break
                     cname = self.block_name(*cell)
+                    if cname == "water" and str(self.block_props(*cell).get("level", "0")) != "0":
+                        continue
                     if cname not in AIR_BLOCKS:
                         raise SimAPIError("target_occluded", f"ray to {aim} blocked by {cname} at {cell}", {"blocker": list(cell), "blocker_name": cname})
                 self.consume("bucket", 1)
@@ -926,10 +930,13 @@ class VirtualMcApiServer:
                             "potato": "baked_potato",
                         }.get(in_name, in_name)
                         out = c.get("output") or {"name": smelt_out, "count": 0}
-                        out["count"] += in_cnt
+                        produced = min(in_cnt, self.smelt_items_per_cycle or in_cnt)
+                        out["count"] += produced
                         c["output"] = out
-                        c["input"] = None
-                        c["remaining_ticks"] = 0
+                        c["input"]["count"] -= produced
+                        if c["input"]["count"] == 0:
+                            c["input"] = None
+                        c["remaining_ticks"] = self.smelt_ticks_required if c["input"] else 0
                     else:
                         c["remaining_ticks"] = rem - 1
                 burning = bool(c.get("input") and c.get("fuel"))

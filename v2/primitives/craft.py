@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Optional
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import Coord3, dist3
+from v2.domain import Coord3, HOSTILE_MOBS, LOG_BLOCKS, NON_SOLID_BLOCKS, PLANK_ITEMS, block_coord, dist3
+from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
@@ -19,17 +20,47 @@ class CraftPrimitive:
         self._nav = NavigatePrimitive(ctx)
         self._place = PlaceBuildPrimitive(ctx)
 
+    @staticmethod
+    def can_supply_table(bb: Blackboard) -> bool:
+        inv = bb.inventory_counts
+        return bool(inv.get("crafting_table") or any(inv.get(log) for log in LOG_BLOCKS)
+                    or any(inv.get(plank, 0) >= 4 for plank in PLANK_ITEMS))
+
+    def avoid_buried_table(self, bb: Blackboard, coord: Coord3) -> bool:
+        """Let a wounded miner use local wood when a solid wall separates the old workbench."""
+        if bb.dimension != "overworld" or bb.pos[1] >= 58:
+            return False
+        carried_on_another_level = bb.inventory_counts.get("crafting_table") and abs(bb.pos[1] - coord[1]) >= 5
+        if not carried_on_another_level and not (bb.health <= 8 and self.can_supply_table(bb)):
+            return False
+        px, py, pz = bb.pos
+        center = (coord[0] + .5, coord[1] + .5, coord[2] + .5)
+        cells = [c for c in ray_cells((px, py + 1.62, pz), center)[1:-1] if c != block_coord(bb.pos)]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells)
+        return any(e is not None and e.name not in NON_SOLID_BLOCKS for e in blocks.values())
+
     def find_nearby_table(self, bb: Blackboard) -> Optional[Coord3]:
         rows = self.ctx.gateway.scan_blocks(bb.dimension, ["crafting_table"], radius=self.TABLE_REUSE_RADIUS, limit=8)
         if not rows:
             return None
+        exposed = self.can_supply_table(bb) and bb.health < 20 and any(
+            ent.get("name") in HOSTILE_MOBS and isinstance(pos := ent.get("pos"), (list, tuple))
+            and len(pos) == 3 and abs(pos[1] - bb.pos[1]) <= 6 and dist3(bb.pos, pos) <= 16
+            for ent in bb.entities
+        )
         rows.sort(key=lambda r: float(r.get("dist", 999.0)))
         for row in rows:
             pos = row.get("pos")
             if isinstance(pos, list) and len(pos) == 3:
                 coord = (int(pos[0]), int(pos[1]), int(pos[2]))
-                if not self.ctx.gateway.unreachable.is_blocked(bb.dimension, coord, "craft_table"):
-                    return coord
+                if self.ctx.gateway.unreachable.is_blocked(bb.dimension, coord, "craft_table"):
+                    continue
+                center = (coord[0] + 0.5, coord[1] + 0.5, coord[2] + 0.5)
+                if exposed and dist3(bb.pos, center) > 8:
+                    continue
+                if self.avoid_buried_table(bb, coord):
+                    continue
+                return coord
         return None
 
     def craft(self, bb: Blackboard, item: str, count: int = 1, *, needs_table: bool = False) -> ActionOutcome:
@@ -44,6 +75,8 @@ class CraftPrimitive:
                     if nav.status == "FAILED_LOCAL":
                         self.ctx.gateway.unreachable.record_failure(bb.dimension, table_pos, "craft_table", nav.reason)
                         self.ctx.gateway.unreachable.record_failure(bb.dimension, table_pos, "craft_table", nav.reason)
+                        if bb.inventory_counts.get("crafting_table"):
+                            return ActionOutcome("PROGRESSED", "craft", reason="use_carried_table")
                     return nav
             else:
                 if bb.inventory_counts.get("crafting_table", 0) > 0:

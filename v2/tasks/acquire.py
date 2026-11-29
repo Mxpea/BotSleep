@@ -7,15 +7,24 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
+from v2.bt.portable_stations import (
+    clear_owned_station as _clear_owned_station,
+    get_owned_station_pos as _get_owned_station_pos,
+    save_owned_station as _save_owned_station,
+)
 from v2.domain import (
     AIR_BLOCKS,
     Coord3,
+    FOOD_ITEMS,
+    needs_food_to_regenerate,
     FUEL_ITEMS,
     HAZARD_BLOCKS,
+    HOSTILE_MOBS,
     LEAF_BLOCKS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     PICKAXE_TIERS,
+    PLANK_ITEMS,
     block_coord,
     dist2_xz,
     dist3,
@@ -31,9 +40,11 @@ from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.base import Task
 from v2.tasks.catalogue import OVERWORLD_LOG_TYPES, TaskCatalogue
 from v2.tasks.explore import ExploreUntilTask
+from v2.tasks.food import HuntFoodTask, nearby_food_animals
 from v2.tasks.surface import (
     ReturnToSurfaceTask,
     is_underground,
+    nearby_surface_height,
     load_anchor_landmark,
     save_anchor_landmark,
 )
@@ -41,7 +52,7 @@ from v2.tasks.surface import (
 
 _RAW_FOOD_INPUTS = frozenset({"beef", "porkchop", "mutton", "chicken", "potato"})
 _BATCH_SMELT_INPUTS = frozenset({"raw_iron", "raw_gold"}) | _RAW_FOOD_INPUTS
-_PORTABLE_STATION_SLOT = "owned_portable_stations"
+
 _PORTABLE_STATION_PICKUP_RANGE = 6.0
 _GROUNDED_TRUNK_BASES = frozenset({
     "dirt",
@@ -70,58 +81,46 @@ _GROUNDED_TRUNK_BASES = frozenset({
 })
 
 
+def convertible_planks(inv: Dict[str, int]) -> int:
+    return (4 * sum(inv.get(log, 0) for log in OVERWORLD_LOG_TYPES)
+            + sum(inv.get(plank, 0) for plank in PLANK_ITEMS))
+
+
+def wood_equivalents(inv: Dict[str, int]) -> int:
+    """Count carried mining supplies in planks, including convertible logs and sticks."""
+    return convertible_planks(inv) + inv.get("stick", 0) // 2
+
+
+def nearest_overworld_log(ctx: PrimitiveContext, bb: Blackboard, *, max_dy: Optional[int] = None) -> Tuple[str, bool]:
+    """Find the nearest observed log species within the current supply area."""
+    rows = ctx.gateway.scan_blocks(bb.dimension, list(OVERWORLD_LOG_TYPES), radius=24, limit=16)
+    best: Optional[Tuple[float, str]] = None
+    for row in rows:
+        pos, name = row.get("pos"), row.get("name")
+        if not isinstance(pos, (list, tuple)) or len(pos) != 3 or not isinstance(name, str) or name not in OVERWORLD_LOG_TYPES:
+            continue
+        if max_dy is not None and abs(pos[1] - bb.pos[1]) > max_dy:
+            continue
+        distance = dist3(bb.pos, (pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5))
+        if best is None or distance < best[0]:
+            best = (distance, name)
+    return (best[1], True) if best is not None else ("oak_log", False)
+
+
+def _ore_neighbors_safe(ctx: PrimitiveContext, bb: Blackboard, cell: Coord3) -> bool:
+    x, y, z = cell
+    neighbors = [
+        (x + 1, y, z), (x - 1, y, z), (x, y + 1, z),
+        (x, y - 1, z), (x, y, z + 1), (x, y, z - 1),
+    ]
+    blocks = ctx.gateway.prefetch_blocks(bb.dimension, neighbors, max_age=3.0)
+    return not any(entry.name in LIQUID_BLOCKS | HAZARD_BLOCKS for entry in blocks.values() if entry is not None)
+
+
 def _is_valid_trunk_ground(name: Optional[str]) -> bool:
     if name is None or name in (AIR_BLOCKS | LEAF_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | NON_SOLID_BLOCKS):
         return False
     return name in _GROUNDED_TRUNK_BASES or name in OVERWORLD_LOG_TYPES or name.endswith("_log")
-
-
-def _load_owned_stations(bb: Blackboard, db: Any) -> Dict[str, Dict[str, Any]]:
-    """Read owned_portable_stations from Blackboard, hydrating once from DB checkpoint if present."""
-    raw = bb.get(_PORTABLE_STATION_SLOT)
-    if raw is None and db is not None and hasattr(db, "load_checkpoint"):
-        saved = db.load_checkpoint(_PORTABLE_STATION_SLOT)
-        if isinstance(saved, dict):
-            raw = saved
-            bb.set(_PORTABLE_STATION_SLOT, dict(saved), writer="portable_stations")
-    if not isinstance(raw, dict):
-        return {}
-    out: Dict[str, Dict[str, Any]] = {}
-    for kind, rec in raw.items():
-        if isinstance(rec, dict) and isinstance(rec.get("dim"), str):
-            pos = rec.get("pos")
-            if isinstance(pos, (list, tuple)) and len(pos) == 3:
-                out[str(kind)] = {"dim": str(rec["dim"]), "pos": [int(pos[0]), int(pos[1]), int(pos[2])]}
-    return out
-
-
-def _get_owned_station_pos(bb: Blackboard, db: Any, kind: str) -> Optional[Coord3]:
-    stations = _load_owned_stations(bb, db)
-    rec = stations.get(kind)
-    if not isinstance(rec, dict) or rec.get("dim") != bb.dimension:
-        return None
-    pos = rec.get("pos")
-    if isinstance(pos, (list, tuple)) and len(pos) == 3:
-        return (int(pos[0]), int(pos[1]), int(pos[2]))
-    return None
-
-
-def _save_owned_station(bb: Blackboard, db: Any, kind: str, dim: str, pos: Coord3, *, writer: str) -> None:
-    stations = _load_owned_stations(bb, db)
-    stations[kind] = {"dim": str(dim), "pos": [int(pos[0]), int(pos[1]), int(pos[2])]}
-    bb.set(_PORTABLE_STATION_SLOT, stations, writer=writer)
-    if db is not None and hasattr(db, "save_checkpoint"):
-        db.save_checkpoint(_PORTABLE_STATION_SLOT, stations)
-
-
-def _clear_owned_station(bb: Blackboard, db: Any, kind: str, *, writer: str) -> None:
-    stations = _load_owned_stations(bb, db)
-    if kind not in stations:
-        return
-    stations.pop(kind, None)
-    bb.set(_PORTABLE_STATION_SLOT, stations, writer=writer)
-    if db is not None and hasattr(db, "save_checkpoint"):
-        db.save_checkpoint(_PORTABLE_STATION_SLOT, stations)
 
 
 def _has_pickaxe_tier(counts: Dict[str, int], required: str) -> bool:
@@ -150,7 +149,7 @@ class SmeltItemTask(Task):
     Lifecycle per tick (<= 1 write):
     1. Ensure a placed furnace exists within 16m (or place/craft one).
     2. Inspect furnace window via `window/view` (or reuse fresh window snapshot from last `window/act`).
-    3. If `output` has smelted items -> harvest with `{op: take, from: output}`.
+    3. Harvest finished output, waiting briefly for extra iron deliberately loaded into the same burning furnace.
     4. If `input` already holds enough raw ore and furnace is burning/fueled -> wait cleanly without re-mining.
     5. Otherwise gather any remaining missing raw ore / fuel, then load with `{op: put, to: input|fuel}`.
     """
@@ -184,14 +183,15 @@ class SmeltItemTask(Task):
         self._awaiting_placed_furnace: bool = False
         self._furnace_pickup_attempted: bool = False
         self._furnace_pickup_failures: int = 0
-        self._batch_mine_active: bool = False
-        self._batch_mine_done: bool = False
+        self._vein_bonus_ticks = 0
         self._furnace_landmark_exhausted: bool = False
         self._furnace_nav_stalls: int = 0
         self._furnace_nav_steps: int = 0
         self._furnace_nav_last_pos: Optional[Tuple[float, float, float]] = None
         self._furnace_has_active_batch: bool = False
         self._initial_near_check_done: bool = False
+        self._surplus_batch_pos: Optional[Coord3] = None
+        self._surplus_batch_until = 0.0
 
     def _should_pickup_placed_furnace(self, bb: Blackboard) -> bool:
         if self._furnace_pickup_attempted:
@@ -291,6 +291,29 @@ class SmeltItemTask(Task):
         info = win.get("info") if isinstance(win.get("info"), dict) else {}
         return bool(info.get("burning", False)) or _section_count(win, "fuel") > 0
 
+    @property
+    def observed_output_count(self) -> int:
+        """Number of finished items actually seen in the last inspected furnace."""
+        return _section_count(self._last_window, "output", self.output_item) if self._last_window else 0
+
+    def _can_use_furnace(self, bb: Blackboard, pos: Coord3) -> bool:
+        cache = self.ctx.gateway.unreachable
+        return not (cache.is_blocked(bb.dimension, pos, "window", min_failures=1)
+                    or cache.is_blocked(bb.dimension, pos, "furnace", min_failures=1))
+
+    def _nearby_furnaces(self, bb: Blackboard, radius: int) -> List[Dict[str, Any]]:
+        rows = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=radius, limit=6)
+        return [row for row in rows if isinstance(row.get("pos"), (list, tuple)) and len(row["pos"]) == 3
+                and self._can_use_furnace(bb, tuple(row["pos"]))]
+
+    def _inspect_furnace(self, bb: Blackboard, pos: Coord3) -> ActionOutcome:
+        view = self._container.inspect_window(bb, pos)
+        if view.status == "FAILED_LOCAL" and (view.action == "navigate" or view.reason == "blacklisted_unreachable"):
+            # inspect_window already records failed approaches. Re-select a usable station on the next tick.
+            bb.last_action_outcome = "smelt_unreachable_furnace"
+            return ActionOutcome("PROGRESSED", "window/view", reason=view.reason)
+        return view
+
     def on_tick(self, bb: Blackboard) -> str:
         smelt = self.catalogue.smelting.get(self.output_item)
         if smelt is None:
@@ -308,23 +331,33 @@ class SmeltItemTask(Task):
             return "COMPLETED"
 
         raw_have = bb.inventory_counts.get(smelt.input_item, 0)
-        fuel_avail = self._pick_fuel(bb.inventory_counts)
+        fuel_counts = bb.inventory_counts
+        reserve_handles = self.output_item == "iron_ingot" and bb.dimension == "overworld" and bb.pos[1] < 54
+        if reserve_handles:
+            fuel_counts = dict(fuel_counts)
+            fuel_counts["stick"] = max(0, fuel_counts.get("stick", 0) - 2)
+        fuel_avail = self._pick_fuel(fuel_counts)
 
-        # 0) Inspect an immediately adjacent (<= 5m) furnace ONCE to catch an already-smelting batch
+        # Inspect nearby furnaces and our own recently placed one for outstanding input.
         if not self._initial_near_check_done and not self._furnace_has_active_batch and (raw_have < missing or fuel_avail is None):
-            near_f = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=5, limit=2)
+            owned = self._placed_furnace_pos
+            empty = bb.get("last_empty_furnace")
+            known_empty = empty is not None and empty[:2] == (bb.dimension, owned) and time.monotonic() < empty[2]
+            scan_radius = 16 if owned is not None and not known_empty and dist3(bb.pos, owned) <= 16 else 5
+            near_f = self._nearby_furnaces(bb, scan_radius)
+            near_f.sort(key=lambda row: tuple(row.get("pos") or ()) != owned)
             near_coord: Optional[Coord3] = None
             for r in near_f:
                 pos_r = r.get("pos")
                 if isinstance(pos_r, list) and len(pos_r) == 3:
                     c = (int(pos_r[0]), int(pos_r[1]), int(pos_r[2]))
-                    if dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) <= 5.0:
+                    if c == owned or dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) <= 5.0:
                         near_coord = c
                         break
             if near_coord is None:
                 self._initial_near_check_done = True
             else:
-                view = self._container.inspect_window(bb, near_coord)
+                view = self._inspect_furnace(bb, near_coord)
                 if view.status == "OK":
                     self._initial_near_check_done = True
                     snap = self._extract_window(view.details)
@@ -334,10 +367,13 @@ class SmeltItemTask(Task):
                     if snap is not None:
                         s_out = _section_count(snap, "output")
                         s_in = _section_count(snap, "input", smelt.input_item)
-                        s_fuel = _section_count(snap, "fuel")
-                        s_burn = bool((snap.get("info") if isinstance(snap.get("info"), dict) else {}).get("burning", False))
-                        if s_out > 0 or (s_in > 0 and (s_burn or s_fuel > 0)):
-                            self._furnace_has_active_batch = True
+                        if owned == near_coord:
+                            sections = snap.get("sections") or {}
+                            empty_slots = all(isinstance(sections.get(slot), list) and _section_count(snap, slot) == 0
+                                              for slot in ("input", "output"))
+                            empty = (bb.dimension, owned, self._last_window_at + 600.0) if empty_slots else None
+                            bb.set("last_empty_furnace", empty, writer="smelt")
+                        self._furnace_has_active_batch = s_out > 0 or s_in > 0
                         if self._is_actively_smelting(snap, smelt.input_item):
                             self._next_inspect_at = self._last_window_at + self.poll_interval_seconds
                             bb.last_action_outcome = "smelt_waiting_furnace"
@@ -347,6 +383,8 @@ class SmeltItemTask(Task):
                 self._initial_near_check_done = True
                 if view.status == "UNKNOWN":
                     return "UNKNOWN"
+                if bb.writes_this_tick:
+                    return "RUNNING"
 
         # 0.5) Ensure raw material & fuel BEFORE walking to or window/viewing any distant furnace!
         if not self._furnace_has_active_batch:
@@ -359,31 +397,39 @@ class SmeltItemTask(Task):
                 if raw_have < missing:
                     self.count = have + raw_have
                     missing = raw_have
-            batch_eligible = (
-                self.output_item in {"iron_ingot", "gold_ingot"}
-                and self.count >= 3
-                and bb.health >= 12.0
-                and not self._batch_mine_done
-            )
-            if raw_have < missing or (batch_eligible and self._batch_mine_active):
-                if batch_eligible:
-                    target_raw = min(10, max(6, missing + 3))
-                    self._batch_mine_active = True
-                    res = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, smelt.input_item, target_raw))
-                    if bb.inventory_counts.get(smelt.input_item, 0) >= target_raw or res in {"COMPLETED", "FAILED_LOCAL", "NEEDS_AI"}:
-                        self._batch_mine_done = True
-                        self._batch_mine_active = False
-                        self._clear_child(bb)
-                        if bb.inventory_counts.get(smelt.input_item, 0) >= missing:
-                            return "RUNNING"
-                    return "RUNNING" if res == "COMPLETED" else res
+            if raw_have < missing:
+                self._vein_bonus_ticks = 6 if missing >= 3 and smelt.input_item in {"raw_iron", "raw_gold"} else 0
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, smelt.input_item, missing))
+            if isinstance(self._active_child, AcquireItemTask) and self._active_child.item == smelt.input_item:
+                self._clear_child(bb)
+            # Spend spare ticks on an adjacent vein, never on a new tunnel once the order is funded.
+            if self._vein_bonus_ticks and raw_have < min(10, max(6, missing + 3)) and bb.health >= 12:
+                gather = self.catalogue.gathering[smelt.input_item]
+                if _has_pickaxe_tier(bb.inventory_counts, gather.min_pickaxe):
+                    self._vein_bonus_ticks -= 1
+                    out = self._dig.dig_nearest_of_types(
+                        bb, gather.block_types, radius=5, max_dy=2,
+                        candidate_filter=lambda cell: _ore_neighbors_safe(self.ctx, bb, cell),
+                    )
+                    if out.status == "UNKNOWN":
+                        return "UNKNOWN"
+                    if out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                        return "RUNNING"
+            self._vein_bonus_ticks = 0
             if fuel_avail is None:
                 coal_need = max(1, math.ceil(max(missing, min(raw_have, 16)) / 8))
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "coal", coal_need))
 
+        if self._furnace_has_active_batch and isinstance(self._active_child, AcquireItemTask):
+            child = self._active_child
+            if child.item == "coal" and fuel_avail is None:
+                return self.run_child(bb, child)
+            if child.item == smelt.input_item and raw_have < child.count:
+                return self.run_child(bb, child)
+            self._clear_child(bb)
+
         # 1) Check placed furnaces within 16m (reuse 24m landmark or place/craft) ONLY once ready or active batch exists
-        furnaces = self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=16, limit=6)
+        furnaces = self._nearby_furnaces(bb, 16)
         if not furnaces:
             if (
                 self._placed_furnace_pos is not None
@@ -403,7 +449,7 @@ class SmeltItemTask(Task):
                 if (
                     anchor is not None
                     and dist3(bb.pos, (anchor[0] + 0.5, anchor[1] + 0.5, anchor[2] + 0.5)) <= 24.0
-                    and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, anchor, "furnace")
+                    and self._can_use_furnace(bb, anchor)
                 ):
                     center = (anchor[0] + 0.5, anchor[1] + 0.5, anchor[2] + 0.5)
                     if dist3(bb.pos, center) <= 12.0:
@@ -463,8 +509,10 @@ class SmeltItemTask(Task):
             info = win.get("info") if isinstance(win.get("info"), dict) else {}
             burning = bool(info.get("burning", False))
 
-            # 2a) Output ready -> harvest immediately!
-            if out_cnt > 0:
+            # Keep an intentionally loaded ore batch together while the same furnace is burning.
+            wait_for_surplus = (self._surplus_batch_pos == fpos and now < self._surplus_batch_until
+                                and in_cnt > 0 and burning)
+            if out_cnt > 0 and not wait_for_surplus:
                 res = self._container.harvest_furnace(bb, fpos)
                 if res.status == "OK":
                     self._last_window = self._extract_window(res.details)
@@ -482,7 +530,7 @@ class SmeltItemTask(Task):
                 if now < self._next_inspect_at:
                     bb.last_action_outcome = "smelt_waiting_furnace"
                     return "RUNNING"
-                view = self._container.inspect_window(bb, fpos)
+                view = self._inspect_furnace(bb, fpos)
                 if view.status == "OK":
                     self._last_window = self._extract_window(view.details)
                     self._last_window_pos = fpos
@@ -494,7 +542,7 @@ class SmeltItemTask(Task):
                 return "RUNNING" if view.status == "PROGRESSED" else view.status
         else:
             # First time seeing this furnace -> inspect before assuming it's empty!
-            view = self._container.inspect_window(bb, fpos)
+            view = self._inspect_furnace(bb, fpos)
             if view.status == "OK":
                 self._last_window = self._extract_window(view.details)
                 self._last_window_pos = fpos
@@ -510,8 +558,8 @@ class SmeltItemTask(Task):
         fuel_cnt = _section_count(win, "fuel") if win else 0
         info = (win.get("info") if isinstance(win.get("info"), dict) else {}) if win else {}
         burning = bool(info.get("burning", False))
-        if win is not None and in_cnt == 0 and _section_count(win, "output") == 0:
-            self._furnace_has_active_batch = False
+        if win is not None:
+            self._furnace_has_active_batch = in_cnt > 0 or _section_count(win, "output") > 0
 
         need_raw_more = max(0, missing - in_cnt)
         raw_have = bb.inventory_counts.get(smelt.input_item, 0)
@@ -528,14 +576,18 @@ class SmeltItemTask(Task):
                 else:
                     need_raw_more = raw_have
             else:
-                self._furnace_has_active_batch = False
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, smelt.input_item, need_raw_more))
 
         need_fuel = not burning and fuel_cnt <= 0
-        fuel = self._pick_fuel(bb.inventory_counts) if need_fuel else None
+        fuel = fuel_avail if need_fuel else None
         if need_fuel and fuel is None:
-            self._furnace_has_active_batch = False
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "coal", max(1, math.ceil(missing / 8))))
+        if reserve_handles and fuel:
+            if fuel.endswith("_log"):
+                planks = fuel.removesuffix("_log") + "_planks"
+                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, planks, bb.inventory_counts.get(planks, 0) + 4))
+            if fuel.endswith("_planks") and fuel_counts[fuel] >= 2 and bb.inventory_counts.get("stick", 0) < 2:
+                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stick", 2))
 
         if smelt.input_item in _BATCH_SMELT_INPUTS and raw_have > need_raw_more:
             if fuel in {"coal", "charcoal"}:
@@ -546,15 +598,11 @@ class SmeltItemTask(Task):
         else:
             load_input_count = need_raw_more
 
-        if fuel is None:
-            fuel_load_count = 0
-        elif smelt.input_item in _BATCH_SMELT_INPUTS and raw_have > need_raw_more:
-            fuel_load_count = min(
-                bb.inventory_counts.get(fuel, 1),
-                max(1, math.ceil(load_input_count / 8)) if fuel in {"coal", "charcoal", "coal_block", "blaze_rod"} else max(1, load_input_count),
-            )
-        else:
-            fuel_load_count = max(1, math.ceil(missing / 8))
+        fuel_load_count = 0
+        if fuel is not None:
+            # Furnace burn time in ticks. One standard furnace recipe takes 200 ticks.
+            burn_ticks = {"coal": 1600, "charcoal": 1600, "coal_block": 16000, "blaze_rod": 2400, "stick": 100}
+            fuel_load_count = min(fuel_counts[fuel], math.ceil((in_cnt + load_input_count) * 200 / burn_ticks.get(fuel, 300)))
 
         load_out = self._container.load_furnace(
             bb,
@@ -570,6 +618,9 @@ class SmeltItemTask(Task):
             self._last_window_at = time.monotonic()
             self._next_inspect_at = self._last_window_at + self.poll_interval_seconds
             self._furnace_has_active_batch = True
+            if self.output_item == "iron_ingot" and load_input_count > missing:
+                self._surplus_batch_pos = fpos
+                self._surplus_batch_until = self._last_window_at + 15.0 * min(load_input_count, 8)
             return "RUNNING"
         return "RUNNING" if load_out.status == "PROGRESSED" else load_out.status
 
@@ -581,14 +632,15 @@ class SmeltItemTask(Task):
         self._awaiting_placed_furnace = False
         self._furnace_pickup_attempted = False
         self._furnace_pickup_failures = 0
-        self._batch_mine_active = False
-        self._batch_mine_done = False
+        self._vein_bonus_ticks = 0
         self._furnace_landmark_exhausted = False
         self._furnace_nav_stalls = 0
         self._furnace_nav_steps = 0
         self._furnace_nav_last_pos = None
         self._furnace_has_active_batch = False
         self._initial_near_check_done = False
+        self._surplus_batch_pos = None
+        self._surplus_batch_until = 0.0
         super().stop(bb)
 
 
@@ -618,11 +670,25 @@ class AcquireItemTask(Task):
         self._table_pickup_attempted: bool = False
         self._table_pickup_failures: int = 0
         self._reentry_checked: bool = False
+        self._gravel_replants = 0
         self._trunk_base: Optional[Coord3] = None
         self._trunk_step3_done: bool = False
         self._trunk_step3_attempts: int = 0
         self._trunk_failures: int = 0
         self._exhausted_trunks: Set[Tuple[int, int]] = set()
+        self._surface_wood_steps = 0
+        self._surface_wood_highwater = -1
+        self._failed_water_bank: Optional[Tuple[Coord3, float]] = None
+
+    def _replant_gravel(self, bb: Blackboard) -> ActionOutcome:
+        out = self._place.place_near_player(bb, "gravel")
+        if out.status == "OK" and self._gravel_replants < 44:
+            # 44 unsuccessful rolls occur less than 1% of the time with a normal tool.
+            # Keep the ordinary stall recovery available after a long dry streak.
+            self._gravel_replants += 1
+            bb.set("planted_gravel_for_flint", (bb.tick_index, bb.active_goal_name,
+                   bb.inventory_counts["gravel"]), writer=self.name)
+        return out
 
     def _should_pickup_placed_table(self, bb: Blackboard) -> bool:
         if self._table_pickup_attempted:
@@ -681,17 +747,24 @@ class AcquireItemTask(Task):
         self._trunk_step3_attempts = 0
         self._trunk_failures = 0
         self._exhausted_trunks.clear()
+        self._surface_wood_steps = 0
+        self._surface_wood_highwater = -1
         super().stop(bb)
 
     def _acquire_liquid_bucket(self, bb: Blackboard, liquid_name: str) -> str:
+        from v2.tasks.mining import ApproachLavaSourceTask
+
         if bb.inventory_counts.get("bucket", 0) < 1:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "bucket", 1, _depth=self._depth + 1))
-        if liquid_name == "water" and is_underground(bb, self.ctx.gateway):
-            return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+        approach = self._active_child if isinstance(self._active_child, ApproachLavaSourceTask) else None
+        if approach is not None and dist3(bb.pos, approach.source) > 12:
+            return self.run_child(bb, approach)
+        surface_y = nearby_surface_height(bb, self.ctx.gateway) if liquid_name == "water" else 62
+        underground_water = liquid_name == "water" and is_underground(bb, self.ctx.gateway, min_surface_y=surface_y)
         rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
             [liquid_name],
-            radius=48,
+            radius=5 if approach else (16 if underground_water else 48),
             limit=24,
             properties={"level": 0},
         )
@@ -703,6 +776,54 @@ class AcquireItemTask(Task):
                 c = (int(pos[0]), int(pos[1]), int(pos[2]))
                 if not self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "fluid_pickup"):
                     sources.append(c)
+        if sources and liquid_name == "water" and not underground_water:
+            closest = min(sources, key=lambda c: dist3(bb.pos, (c[0] + .5, c[1] + .5, c[2] + .5)))
+            if closest[1] > bb.pos[1] and dist2_xz(bb.pos, closest) <= 16:
+                # A hillside pond also gives us an exit elevation when the old shaft mouth is unknown.
+                surface_y = max(surface_y, closest[1] + 1)
+                underground_water = is_underground(bb, self.ctx.gateway, min_surface_y=surface_y)
+        if approach is not None:
+            # A staircase can reach another edge of the same pool first.
+            nearby = sorted(
+                (s for s in sources if abs(s[1] + 1 - bb.pos[1]) <= 2
+                 and dist3(bb.pos, (s[0] + .5, s[1] + .5, s[2] + .5)) <= 5),
+                key=lambda s: dist3(bb.pos, (s[0] + .5, s[1] + .5, s[2] + .5)),
+            )
+            if nearby:
+                source = self._fluid.choose_lava_source(bb, nearby)
+                outcome = self._fluid.pickup_liquid(bb, source)
+                if outcome.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if outcome.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                    return "RUNNING"
+            return self.run_child(bb, approach)
+        if underground_water:
+            for source in sorted(sources, key=lambda pos: dist3(bb.pos, pos))[:3]:
+                out = self._fluid.pickup_liquid(bb, source, from_current_stance=True)
+                if out.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if out.status == "OK" or bb.writes_this_tick:
+                    return "RUNNING"
+            current = block_coord(bb.pos)
+            last = self._failed_water_bank
+            if sources and (last is None or dist3(current, last[0]) >= 3 or time.monotonic() >= last[1]):
+                for source in sorted(sources, key=lambda pos: dist3(bb.pos, pos))[:2]:
+                    if abs(source[1] - current[1]) > 3:
+                        continue
+                    out = self._fluid.approach_dry_bank(bb, source)
+                    if out.status == "UNKNOWN":
+                        return "UNKNOWN"
+                    if out.status == "PROGRESSED" or bb.writes_this_tick:
+                        return "RUNNING"
+                self._failed_water_bank = (current, time.monotonic() + 30)
+            return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=surface_y))
+        if not sources and liquid_name == "lava" and bb.dimension == "overworld" and bb.pos[1] < 54:
+            known = load_anchor_landmark(self.ctx.gateway.db, bb, "last_lava_cave_anchor", "lava_cave", writer=self.name)
+            # Loaded chunks span the full height. A deep source can be far in 3D while still nearby on the map.
+            if known and dist2_xz(bb.pos, known) <= 96 and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, known, "fluid_pickup"):
+                block = self.ctx.gateway.get_block(bb.dimension, known, max_age=2.0, allow_fetch=True)
+                if block and block.name == "lava" and str(block.properties.get("level", "0")) == "0":
+                    sources.append(known)
         if not sources:
             return self.run_child(
                 bb,
@@ -715,7 +836,13 @@ class AcquireItemTask(Task):
                 ),
             )
         sources.sort(key=lambda c: dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)))
-        out = self._fluid.pickup_liquid(bb, sources[0])
+        if (liquid_name == "lava" and bb.dimension == "overworld" and bb.pos[1] < 54
+                and sources[0][1] <= bb.pos[1] - 3 and dist3(bb.pos, sources[0]) > 4.5
+                and _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe")):
+            save_anchor_landmark(self.ctx.gateway.db, bb, "last_lava_cave_anchor", "lava_cave", sources[0], writer=self.name)
+            return self.run_child(bb, ApproachLavaSourceTask(self.ctx, self.catalogue, sources[0]))
+        source = self._fluid.choose_lava_source(bb, sources) if liquid_name == "lava" else sources[0]
+        out = self._fluid.pickup_liquid(bb, source)
         if out.status in {"OK", "PROGRESSED"}:
             return "RUNNING"
         # sources[0] was blacklisted on FAILED_LOCAL -> try next candidate source on next tick if any remain!
@@ -899,6 +1026,29 @@ class AcquireItemTask(Task):
         )
         return reachable
 
+    def _prepare_logging_axe(self, bb: Blackboard) -> Optional[str]:
+        inv = bb.inventory_counts
+        child = self._active_child
+        if isinstance(child, AcquireItemTask) and child.item in {"stone_axe", "wooden_axe"}:
+            result = self.run_child(bb, child)
+        else:
+            if (self.count - inv.get(self.item, 0) < 3 or bb.pos[1] < 58 or bb.dimension != "overworld"
+                    or not _has_pickaxe_tier(inv, "stone_pickaxe") or time.monotonic() < bb.get("logging_axe_retry", 0.0)
+                    or any(n.endswith(("_sword", "_axe")) and cnt > 0 for n, cnt in inv.items())):
+                return None
+            nearby_mob = any(e.get("name") in HOSTILE_MOBS and isinstance(e.get("pos"), list) and len(e["pos"]) == 3
+                             and abs(e["pos"][1] - bb.pos[1]) <= 8 and dist3(bb.pos, e["pos"]) <= 24 for e in bb.entities)
+            stone = inv.get("cobblestone", 0) >= 3
+            cost = (0 if inv.get("crafting_table") else 4) + (0 if inv.get("stick", 0) >= 2 else 2) + (0 if stone else 3)
+            if not nearby_mob or convertible_planks(inv) < cost:
+                return None
+            result = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_axe" if stone else "wooden_axe", 1))
+        if result in {"UNKNOWN", "RUNNING"}:
+            return result
+        self._clear_child(bb)
+        bb.set("logging_axe_retry", time.monotonic() + 60.0, writer=self.name)
+        return "RUNNING" if bb.writes_this_tick else None
+
     def _harvest_surface_logs(self, bb: Blackboard, gather: Any) -> Optional[str]:
         """4-step deterministic grounded tree-trunk harvesting; returns None to fall back on non-grounded fixtures."""
         drop_out = self._dig.pickup_pending_drop(bb)
@@ -906,6 +1056,10 @@ class AcquireItemTask(Task):
             return "UNKNOWN" if drop_out.status == "UNKNOWN" else "RUNNING"
         if bb.writes_this_tick >= 1 and drop_out is not None:
             return drop_out.status
+
+        axe = self._prepare_logging_axe(bb)
+        if axe is not None:
+            return axe
 
         for _ in range(2):
             if bb.writes_this_tick >= 1:
@@ -1080,6 +1234,32 @@ class AcquireItemTask(Task):
             return "COMPLETED"
         missing = self.count - have
 
+        pickup = self._dig.approach_requested_drop(bb, self.item)
+        if pickup is None and self.item == "flint" and not bb.inventory_counts.get("gravel"):
+            pickup = self._dig.approach_requested_drop(bb, "gravel")
+        if pickup is not None:
+            if pickup.status == "UNKNOWN":
+                return "UNKNOWN"
+            if pickup.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                return "RUNNING"
+
+        if (
+            (self.item in PICKAXE_TIERS or (self.item in OVERWORLD_LOG_TYPES and self.count >= 4))
+            and needs_food_to_regenerate(bb.health, bb.food)
+            and (bb.health <= 8 or bb.pos[1] >= 58)
+            and bb.dimension == "overworld" and int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
+            and not any(have > 0 and name in FOOD_ITEMS for name, have in bb.inventory_counts.items())
+            and time.monotonic() >= bb.get("tool_rebuild_hunt_after", 0.0)
+            and (isinstance(self._active_child, HuntFoodTask) or nearby_food_animals(bb))
+        ):
+            hunt = self.run_child(bb, HuntFoodTask(self.ctx, min_food_items=1, max_steps=8))
+            if hunt in {"RUNNING", "UNKNOWN"}:
+                return hunt
+            self._clear_child(bb)
+            bb.set("tool_rebuild_hunt_after", time.monotonic() + 60, writer="acquire")
+            if bb.writes_this_tick:
+                return "RUNNING"
+
         if (
             not self._reentry_checked
             and self._active_child is None
@@ -1091,6 +1271,7 @@ class AcquireItemTask(Task):
             if (
                 owned_table is not None
                 and dist3(bb.pos, (owned_table[0] + 0.5, owned_table[1] + 0.5, owned_table[2] + 0.5)) <= _PORTABLE_STATION_PICKUP_RANGE
+                and not self._craft.avoid_buried_table(bb, owned_table)
             ):
                 rec_reentry = self.catalogue.get_best_recipe(self.item, bb.inventory_counts)
                 ready_for_table_craft = False
@@ -1126,16 +1307,57 @@ class AcquireItemTask(Task):
         gather = self.catalogue.gathering.get(self.item)
         if gather is not None:
             if gather.min_pickaxe and not _has_pickaxe_tier(bb.inventory_counts, gather.min_pickaxe):
+                # Budget for the first iron pick and workbench while trees are still at hand.
+                inv = bb.inventory_counts
+                if (
+                    self.item == "diamond" and (self._surface_wood_steps < 16 or wood_equivalents(inv) > self._surface_wood_highwater)
+                    and bb.dimension == "overworld" and bb.pos[1] >= 58 and bb.health >= 10
+                    and int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
+                    and inv.get("stone_pickaxe", 0) and inv.get("raw_iron", 0) + inv.get("iron_ingot", 0) < 3
+                ):
+                    shortfall = 40 - wood_equivalents(inv)
+                    if shortfall > 0 and not is_underground(bb, self.ctx.gateway, min_surface_y=int(bb.pos[1]) + 1):
+                        child = self._active_child
+                        if not isinstance(child, AcquireItemTask) or child.item not in OVERWORLD_LOG_TYPES:
+                            log, nearby = nearest_overworld_log(self.ctx, bb, max_dy=6)
+                            child = AcquireItemTask(self.ctx, self.catalogue, log, inv.get(log, 0) + (shortfall + 3) // 4) if nearby else None
+                        if child is not None:
+                            wood = wood_equivalents(inv)
+                            if wood > self._surface_wood_highwater:
+                                self._surface_wood_highwater = wood
+                                self._surface_wood_steps = 0
+                            self._surface_wood_steps += 1
+                            result = self.run_child(bb, child)
+                            if result in {"UNKNOWN", "RUNNING"}:
+                                return result
+                            self._surface_wood_steps = 16
+                            if bb.writes_this_tick:
+                                return "RUNNING"
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, gather.min_pickaxe, 1, _depth=self._depth + 1))
             # Pure surface gathers (logs, sand, dirt) check local mineshaft wood first, else return via shaft mouth!
-            if gather.preferred_y is None and self.item not in {"flint", "gravel"} and is_underground(bb, self.ctx.gateway):
+            if gather.preferred_y is None and self.item not in {"flint", "gravel"}:
+                surface_y = 58
                 if self.item in OVERWORLD_LOG_TYPES:
-                    near_log = self._dig.dig_nearest_of_types(bb, OVERWORLD_LOG_TYPES, radius=12, collect=True, max_dy=3.0)
-                    if near_log.status in {"OK", "PROGRESSED"}:
-                        return "RUNNING"
-                    if near_log.status == "UNKNOWN":
-                        return "UNKNOWN"
-                return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+                    entry = load_anchor_landmark(self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer="surface")
+                    if entry is not None and dist2_xz(bb.pos, entry) <= 32:
+                        surface_y = max(surface_y, entry[1])
+                if is_underground(bb, self.ctx.gateway, min_surface_y=surface_y):
+                    if self.item == "obsidian":
+                        out = self._dig.dig_nearest_of_types(
+                            bb, gather.block_types, radius=8, collect=True, max_dy=2,
+                            candidate_filter=lambda cell: _ore_neighbors_safe(self.ctx, bb, cell),
+                        )
+                        if out.status == "UNKNOWN":
+                            return "UNKNOWN"
+                        if out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                            return "RUNNING"
+                    if self.item in OVERWORLD_LOG_TYPES:
+                        near_log = self._dig.dig_nearest_of_types(bb, OVERWORLD_LOG_TYPES, radius=12, collect=True, max_dy=3.0)
+                        if near_log.status in {"OK", "PROGRESSED"}:
+                            return "RUNNING"
+                        if near_log.status == "UNKNOWN":
+                            return "UNKNOWN"
+                    return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=max(62, surface_y)))
             if self.item in OVERWORLD_LOG_TYPES:
                 trunk_status = self._harvest_surface_logs(bb, gather)
                 if trunk_status is not None:
@@ -1147,24 +1369,30 @@ class AcquireItemTask(Task):
                     self.local_failures = 0
                     return "RUNNING"
                 if near_out.reason == "no_exposed_block_found":
-                    place_out = self._place.place_near_player(bb, "gravel")
+                    place_out = self._replant_gravel(bb)
                     if place_out.status in {"OK", "PROGRESSED"}:
                         return "RUNNING"
+            mining_gravel = self.item in {"flint", "gravel"} and bb.dimension == "overworld" and bb.pos[1] < 54
+            if mining_gravel and not bb.inventory_counts.get("gravel") and _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe"):
+                from v2.tasks.mining import MineResourceTask
+
+                miner = self._active_child
+                if not isinstance(miner, MineResourceTask) or miner.item != "gravel":
+                    miner = MineResourceTask(self.ctx, self.catalogue, "gravel", 1, target_y=block_coord(bb.pos)[1])
+                if miner.has_local_gravel(bb):
+                    return self.run_child(bb, miner)
             underground_ore = gather.preferred_y is not None and self.item != "obsidian" and bb.pos[1] < 54.0
+            if underground_ore and self._active_child is not None:
+                from v2.tasks.mining import MineResourceTask
+
+                if isinstance(self._active_child, MineResourceTask) and self._active_child.vein_behind_wall(bb):
+                    return self.run_child(bb, self._active_child)
             gather_radius = 6 if underground_ore else 32
             max_dy = 2.0 if underground_ore else (4.0 if (gather.preferred_y is not None or self.item in OVERWORLD_LOG_TYPES) else None)
             ore_filter = None
-            if gather.preferred_y is not None and self.item != "obsidian":
+            if mining_gravel or (gather.preferred_y is not None and self.item != "obsidian"):
                 def ore_filter(c: Coord3) -> bool:
-                    nbrs = [
-                        (c[0] + dx, c[1] + dy, c[2] + dz)
-                        for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
-                    ]
-                    fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, nbrs, max_age=3.0)
-                    return not any(
-                        (ent := fetched.get(nb)) is not None and ent.name in (LIQUID_BLOCKS | HAZARD_BLOCKS)
-                        for nb in nbrs
-                    )
+                    return _ore_neighbors_safe(self.ctx, bb, c)
             out = self._dig.dig_nearest_of_types(
                 bb, gather.block_types, radius=gather_radius, collect=True, max_dy=max_dy, candidate_filter=ore_filter
             )
@@ -1201,7 +1429,7 @@ class AcquireItemTask(Task):
             if out.reason == "no_exposed_block_found":
                 # Inventory gravel -> place and re-dig in place to farm flint before wandering surface
                 if self.item == "flint" and bb.inventory_counts.get("gravel", 0) >= 1:
-                    place_out = self._place.place_near_player(bb, "gravel")
+                    place_out = self._replant_gravel(bb)
                     if place_out.status in {"OK", "PROGRESSED"}:
                         return "RUNNING"
                 # For underground stone/ores, dig a safe staircase down instead of wandering grassy plains!
@@ -1219,6 +1447,32 @@ class AcquireItemTask(Task):
             bb.last_failure_reason = f"gather_{self.item}:{out.reason}"
             return out.status
 
+        if self.item == "white_wool" and bb.inventory_counts.get("string", 0) < 4 * missing:
+            failed = bb.get("failed_combat_entities") or {}
+            now = time.time()
+            sheep_visible = any(ent.get("name") == "sheep" and isinstance(ent.get("pos"), list)
+                               and len(ent["pos"]) == 3 and abs(ent["pos"][1] - bb.pos[1]) <= 8
+                               and failed.get(ent.get("id"), 0) <= now for ent in bb.entities)
+            surface = bb.dimension == "overworld" and bb.pos[1] >= 58
+            daylight = int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
+            miss = bb.get("sheep_search_miss")
+            recent_miss = (miss and miss[0] == bb.dimension and dist3(bb.pos, miss[1]) <= 32
+                           and time.monotonic() - miss[2] < 180)
+            armed = any(count and item.endswith(("_sword", "_axe")) for item, count in bb.inventory_counts.items())
+            if surface and not daylight and not armed:
+                bb.last_failure_reason = "wool:unarmed_at_night"
+                return "NEEDS_AI"
+            if sheep_visible or (surface and daylight and not recent_miss):
+                from v2.tasks.mob_gather import GatherMobDropTask
+
+                search = GatherMobDropTask(self.ctx, self.item, self.count, ("sheep",), max_steps=12)
+                result = self.run_child(bb, search)
+                if result == "NEEDS_AI" and not sheep_visible:
+                    bb.set("sheep_search_miss", (bb.dimension, bb.pos, time.monotonic()), writer=self.name)
+                    self._clear_child(bb)
+                    return "RUNNING"
+                return result
+
         # 4) Craftable items (886-item TaskCatalogue!)
         rec = self.catalogue.get_best_recipe(self.item, bb.inventory_counts)
         if rec is None:
@@ -1227,7 +1481,7 @@ class AcquireItemTask(Task):
             if mobs:
                 from v2.tasks.mob_gather import GatherMobDropTask
 
-                return self.run_child(bb, GatherMobDropTask(self.ctx, self.item, self.count, mobs))
+                return self.run_child(bb, GatherMobDropTask(self.ctx, self.item, self.count, mobs, catalogue=self.catalogue))
             bb.last_failure_reason = f"unknown_production_route:{self.item}"
             return "NEEDS_AI"
 
@@ -1237,6 +1491,11 @@ class AcquireItemTask(Task):
         # otherwise walking >16m to mine ore flips table-proximity and causes A<->B ping-pong.
         for ing, per_batch in rec.ingredients.items():
             req = per_batch * batches
+            if (ing == "crafting_table" and rec.needs_table and bb.inventory_counts.get(ing, 0) <= req
+                    and self._craft.find_nearby_table(bb) is None):
+                # Placing the only table for a subrecipe would consume an ingredient
+                # reserved for the parent and force the parent to dismantle it.
+                req += 1
             if bb.inventory_counts.get(ing, 0) < req:
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, ing, req, _depth=self._depth + 1))
 

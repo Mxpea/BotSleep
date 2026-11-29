@@ -10,6 +10,8 @@ import time
 import unittest
 from unittest import mock
 
+import requests
+
 from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
 from v2.app import run_v2_session
 from v2.bt import BTRuntime
@@ -29,6 +31,198 @@ from v2.tasks.competition import CompetitionManager
 
 
 class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
+    def test_floating_miner_swims_ashore_before_digging_dry_iron(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-3, 61, -3, 4, 61, 3, "stone")
+        sim.fill(-3, 62, -3, 0, 64, 3, "water")
+        sim.fill(1, 62, -3, 4, 64, 3, "stone")
+        sim.set_block(2, 65, 0, "iron_ore")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "SwimmingMiner", "w1")
+            client = MinecraftAgentClient(srv.base_url, "SwimmingMiner", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, PendingTransactionJournal(db))
+                rt = BTRuntime(gw, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "raw_iron", 1))
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "dig:seeking_dry_footing")
+                self.assertEqual(rt.bb.writes_this_tick, 0)
+                rt.tick_once()
+                self.assertTrue(rt.bb.last_action_outcome.startswith("recovery_swim:"))
+                self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual(sim.block_name(2, 65, 0), "iron_ore")
+                for _ in range(10):
+                    rt.tick_once()
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertEqual(rt.bb.inventory_counts.get("raw_iron"), 1)
+                self.assertIsNone(rt.bb.get("mining_shore_goal"))
+            finally:
+                client.close()
+                db.close()
+
+    def test_interrupted_iron_dig_reobserves_and_keeps_the_mounted_goal(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-2, 63, -2, 3, 63, 2, "stone")
+        ore = (1, 64, 0)
+        sim.set_block(*ore, "iron_ore")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "InterruptedMiner", "w1")
+            client = MinecraftAgentClient(srv.base_url, "InterruptedMiner", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                ctx = PrimitiveContext(gw, PendingTransactionJournal(db))
+                rt = BTRuntime(gw, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "raw_iron", 1))
+                with mock.patch.object(client, "dig", side_effect=APIError("interrupted", "hurt")) as dig:
+                    rt.tick_once()
+                    self.assertEqual(dig.call_count, 1)
+                self.assertEqual(rt.bb.goal_status, "RUNNING")
+                self.assertEqual(rt.bb.writes_this_tick, 1)
+                self.assertFalse(gw.unreachable.is_blocked("overworld", ore, "dig"))
+                self.assertIsNone(db.get_active_pending_tx())
+                for _ in range(4):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertEqual(rt.bb.goal_status, "COMPLETED")
+                self.assertEqual(rt.bb.inventory_counts["raw_iron"], 1)
+            finally:
+                client.close()
+                db.close()
+
+    def test_wounded_submerged_miner_swims_to_adjacent_air_before_losing_health(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 46, 0.5))
+        sim.fill(-3, 43, -3, 3, 51, 3, "deepslate")
+        sim.fill(0, 46, 0, 0, 50, 0, "water")
+        sim.fill(1, 46, 0, 2, 47, 0, "air")
+        sim.fill(-1, 46, 0, -1, 47, 0, "air")
+        sim.set_block(-1, 45, 0, "lava")
+        sim.health, sim.oxygen = 3.33, 11
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "FloodedMine", "w1")
+            client = MinecraftAgentClient(srv.base_url, "FloodedMine", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), journal, enable_auto_sleep=False)
+                rt.tick_once()
+                self.assertEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual(rt.bb.last_action_outcome, "safety_swim_to_air")
+                self.assertGreater(sim.pos[0], 1)
+                self.assertFalse(client.get_status()["result"]["submerged"])
+            finally:
+                client.close()
+                db.close()
+
+    def test_armed_miner_moves_away_from_creeper_before_the_first_hit(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-16, 63, -5, 16, 63, 5, "stone")
+        sim.give("stone_sword", 1)
+        sim.add_entity(108, "creeper", [-9.5, 64, 0.5], kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "FleeBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "FleeBot", "pass")
+            try:
+                client.login()
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                rt.tick_once()
+                moves = [args for ep, args in sim.write_calls if ep == "move_to"]
+                self.assertEqual(rt.bb.active_branch, "HardSafetyBranch")
+                self.assertEqual(len(moves), 1)
+                self.assertGreater(moves[0]["x"], 0.5)
+            finally:
+                client.close()
+                db.close()
+
+    def test_recent_arrow_hit_activates_distant_skeleton_only_with_damage_evidence(self) -> None:
+        sim = VirtualMcApiServer()
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ArcherBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ArcherBot", "pass")
+            try:
+                safety = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db)).hard_safety
+                bb = Blackboard()
+                bb.status = {"pos": [0.5, 64, 0.5], "dimension": "overworld"}
+                archer = {"id": 34, "name": "skeleton", "type": "hostile", "pos": [24.0, 64, 0.5]}
+                bb.entities = [archer]
+                self.assertIsNone(safety._find_actionable_threat(bb, recently_hurt=False))
+                bb.last_hurt_source = "fall"
+                self.assertIsNone(safety._find_actionable_threat(bb, recently_hurt=True))
+                bb.last_hurt_source = "arrow"
+                self.assertEqual(safety._find_actionable_threat(bb, recently_hurt=True), archer)
+            finally:
+                client.close()
+                db.close()
+
+    def test_injured_bot_eats_at_17_hunger_to_enable_regeneration(self) -> None:
+        sim = VirtualMcApiServer()
+        sim.health, sim.food = 15, 17
+        sim.give("cooked_mutton", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "RegenBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "RegenBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), journal, enable_auto_sleep=False)
+                with mock.patch.object(client, "use_item", side_effect=APIError("missing_item", "item no longer held")):
+                    rt.tick_once()
+                    self.assertEqual(rt.bb.writes_this_tick, 1)
+                    self.assertEqual(rt.bb.active_branch, "LocalRecoveryBranch")
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "recovery_eat:cooked_mutton")
+                self.assertEqual(sim.food, 20)
+            finally:
+                client.close()
+                db.close()
+
+    def test_unarmed_hurt_bot_probes_one_clear_escape_lane(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-12, 63, -12, 12, 63, 12, "stone")
+        sim.add_entity(109, "zombie", (-3.5, 64, 0.5), kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "EscapeBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "EscapeBot", "pass")
+            try:
+                client.login()
+                sim.push_event("hurt", damage=2, health=16)
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "safety_retreat:zombie")
+                self.assertGreater(sim.pos[0], 4)
+                self.assertLessEqual(sum(name == "get_block" for name, _ in sim.read_calls), 26)
+            finally:
+                client.close()
+                db.close()
+
+    def test_damage_interrupt_reobserves_before_route_fallback(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "InterruptedBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "InterruptedBot", "pass")
+            try:
+                client.login()
+                nav = MultiHopNavigator(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                status = {"pos": [0.5, 64, 0.5], "dimension": "overworld"}
+                with mock.patch.object(client, "move_to", side_effect=APIError("interrupted", "hurt")) as move:
+                    for _ in range(2):
+                        result = nav.step_toward((8.5, 64, 0.5), status)
+                        self.assertEqual((result.status, result.reason), ("PROGRESSED", "interrupted"))
+                    self.assertEqual(move.call_count, 2)
+                self.assertIsNone(db.get_active_pending_tx())
+            finally:
+                client.close()
+                db.close()
+
     def test_hard_safety_retreat_bounded_probes_and_lateral_deflection(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-12, 63, -14, 0, 63, 14, "stone")
@@ -182,6 +376,29 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_spider_climbing_past_cover_is_reconsidered_before_it_hits(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 77, 0.5))
+        sim.fill(-4, 76, -4, 6, 76, 5, "grass_block")
+        sim.set_block(2, 78, 0, "birch_leaves")
+        sim.health = 11.3
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ClimbingSpider", "w1")
+            self.addCleanup(db.close)
+            client = MinecraftAgentClient(srv.base_url, "ClimbingSpider", "pass")
+            self.addCleanup(client.close)
+            client.login()
+            rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+            bb, safety = rt.bb, rt.hard_safety
+            bb.status = client.get_status()["result"]
+            spider = {"id": 81, "name": "spider", "pos": [4.5, 77, .5]}
+            bb.entities = [spider]
+            safety._retreat_path_fails[81] = 1
+            self.assertTrue(safety._try_exempt_walled_threat(bb, spider, 4, False, safety._is_los_occluded(bb, spider["pos"])))
+            self.assertIsNone(safety._find_actionable_threat(bb, recently_hurt=False))
+            spider["pos"] = [2.5, 78, -2.5]
+            self.assertEqual(safety._find_actionable_threat(bb, recently_hurt=False), spider)
+            self.assertNotIn(81, safety._exempt_threats)
+
     def test_acquire_ore_skips_water_lava_adjacent_and_falls_back_on_stall(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 40.0, 0.5))
         sim.fill(-4, 39, -4, 6, 39, 4, "stone")
@@ -246,6 +463,74 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
             finally:
                 client2.close()
                 db2.close()
+
+    def test_malformed_block_read_recovers_but_malformed_dig_keeps_unknown_outcome(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-5, 63, -5, 5, 63, 5, "stone")
+        real_json = requests.Response.json
+        bad = {"get_block": 1, "dig": 1}
+
+        def malformed_once(response, *args, **kwargs):
+            endpoint = response.url.rsplit("/", 1)[-1]
+            if bad.get(endpoint):
+                bad[endpoint] -= 1
+                raise ValueError("truncated gateway response")
+            return real_json(response, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv, mock.patch.object(requests.Response, "json", malformed_once):
+            cfg = copy.deepcopy(DEFAULTS)
+            cfg["mc_api"]["base_url"] = srv.base_url
+            cfg["agent"].update(name="ReadRetryBot", password="pass", mode="survival")
+            cfg["survival"].update(objective="starter", world_id="read_retry", state_dir=str(Path(td) / "runtime"))
+            cfg["debug"]["flight_recorder"].update(enabled=True, output_dir=str(Path(td) / "logs"))
+            cfg["debug"]["monitor"]["enabled"] = cfg["llm"]["enabled"] = False
+            with mock.patch("v2.app.time.sleep"):
+                self.assertEqual(run_v2_session(cfg, max_ticks_override=2), 0)
+            flight = next((Path(td) / "logs").glob("v2_flight_*.jsonl"))
+            events = [json.loads(line) for line in flight.read_text().splitlines()]
+            self.assertTrue(any(e["event"] == "TRANSIENT_TICK_RETRY" and e["data"]["code"] == "invalid_json" for e in events))
+            self.assertEqual(bad["get_block"], 0)
+
+            sim.set_block(1, 64, 0, "dirt")
+            client = MinecraftAgentClient(srv.base_url, "ReadRetryBot", "pass")
+            try:
+                client.login()
+                with self.assertRaises(APIError) as err:
+                    client.dig([1, 64, 0])
+                self.assertEqual(err.exception.details.get("action_state"), "unknown")
+                self.assertEqual(sim.block_name(1, 64, 0), "air")
+                self.assertEqual(sum(ep == "dig" and (args["x"], args["y"], args["z"]) == (1, 64, 0)
+                                     for ep, args in sim.write_calls), 1)
+            finally:
+                client.close()
+
+    def test_dig_with_a_malformed_response_envelope_freezes_and_is_sent_once(self) -> None:
+        from v2.bt import Blackboard
+        from v2.primitives import PrimitiveContext
+
+        for body in ([], {"result": {}}, {"ok": 1}):
+            sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+                db = UnifiedWorldDB.for_scope(td, srv.base_url, "WriteEnvelopeBot", "world")
+                client = MinecraftAgentClient(srv.base_url, "WriteEnvelopeBot", "pass")
+                try:
+                    client.login()
+                    target = (1, 64, 0)
+                    sim.set_block(*target, "dirt")
+                    journal = PendingTransactionJournal(db)
+                    bb = Blackboard()
+                    ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                    with mock.patch.object(requests.Response, "json", return_value=body):
+                        out = ctx.execute_write(bb, "dig", {"pos": list(target)},
+                                                lambda: client.dig(list(target)), unknown_center=target)
+                    self.assertEqual(out.status, "UNKNOWN")
+                    self.assertTrue(journal.has_pending_unknown())
+                    self.assertEqual(sim.block_name(*target), "air")
+                    self.assertEqual(bb.writes_this_tick, 1)
+                    self.assertEqual(sum(ep == "dig" for ep, _ in sim.write_calls), 1)
+                finally:
+                    client.close()
+                    db.close()
 
     def test_run_v2_session_retries_transient_not_ready_and_never_swallows_unknown(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
@@ -374,7 +659,8 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
         sim_t.set_block(1, 16, 0, "air")
         sim_t.set_block(1, 17, 0, "air")
         sim_t.give("iron_pickaxe", 1)
-        sim_t.give("torch", 4)
+        sim_t.give("coal", 2)
+        sim_t.give("oak_planks", 2)
 
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim_t) as srv_t:
             db_t = UnifiedWorldDB.for_scope(td, srv_t.base_url, "TorchBot", "w1")
@@ -392,9 +678,24 @@ class TestHotfixSafetyAndTransientRetry(unittest.TestCase):
                 rt_t = BTRuntime(gw_t, journal_t, enable_auto_sleep=False)
                 rt_t.mount_goal(task_t)
 
-                rt_t.tick_once()
+                for _ in range(3):
+                    rt_t.tick_once()
+                    self.assertLessEqual(rt_t.bb.writes_this_tick, 1)
                 self.assertEqual(sim_t.block_name(0, 16, 0), "torch")
+                self.assertEqual(sim_t.inventory_counts.get("torch"), 3)
+                self.assertEqual(sim_t.inventory_counts.get("coal"), 1)
+                self.assertEqual(sim_t.inventory_counts.get("stick"), 3)
                 self.assertEqual(task_t._steps_since_torch, 0)
+                # Backtracking along the same lit corridor must not consume a second torch.
+                sim_t.set_block(2, 16, 0, "air")
+                gw_t.write_through_dig(rt_t.bb.dimension, (2, 16, 0))
+                task_t._last_step_cell = (2, 16, 0)
+                task_t._steps_since_torch = MineResourceTask.TORCH_INTERVAL_STEPS
+                rt_t.bb.begin_tick()
+                rt_t.bb.inventory_counts = dict(sim_t.inventory_counts)
+                self.assertIsNone(task_t._try_place_torch(rt_t.bb, 1, 16, 0))
+                self.assertEqual(rt_t.bb.writes_this_tick, 0)
+                self.assertEqual(sim_t.inventory_counts.get("torch"), 3)
             finally:
                 client_t.close()
                 db_t.close()

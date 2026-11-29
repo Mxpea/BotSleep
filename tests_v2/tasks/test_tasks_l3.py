@@ -5,7 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 
-from tests_v2.sim.scenarios import scenario_full_nether_speedrun, scenario_v31_sloped_water_bank
+from tests_v2.sim.scenarios import scenario_full_nether_speedrun, scenario_v31_64m_lava_portal, scenario_v31_sloped_water_bank
 from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
 from v2.bt import BTRuntime
 from v2.gateway import VirtualWorldGateway
@@ -67,6 +67,37 @@ class TestTasksL3(unittest.TestCase):
                 # Verify we never spammed duplicate crafting tables
                 tables = [pos for pos, rec in sim.blocks.items() if rec["name"] == "crafting_table"]
                 self.assertLessEqual(len(tables), 1)
+            finally:
+                client.close()
+                db.close()
+
+    def test_casts_portal_with_rebuilt_stone_pick_and_empty_bucket(self) -> None:
+        sim = scenario_v31_64m_lava_portal()
+        sim.pos = [50.5, 64, 2.5]
+        sim.inventory_counts.pop("iron_pickaxe")
+        sim.inventory_counts.pop("water_bucket")
+        sim.give("bucket", 1)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "StoneCaster", "w1")
+            client = MinecraftAgentClient(srv.base_url, "StoneCaster", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(EnterNetherTask(ctx, TaskCatalogue()))
+                for _ in range(8):
+                    rt.tick_once()
+                    if sim.inventory_counts.get("water_bucket"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("water_bucket"), 1)
+                for _ in range(250):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.dimension == "the_nether":
+                        break
+                self.assertEqual(sim.dimension, "the_nether")
+                self.assertFalse(sim.inventory_counts.get("iron_pickaxe"))
             finally:
                 client.close()
                 db.close()

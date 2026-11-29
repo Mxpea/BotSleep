@@ -178,26 +178,21 @@ class PhysicalUnstuckBranch(Node):
             self.gateway.write_through_dig(bb.dimension, target)
         return status
 
-    def _safe_drop_depth(
-        self,
-        dimension: str,
-        cell: Coord3,
-        fetched: Dict[Coord3, Any],
-        *,
-        start_d: int = 1,
+    @staticmethod
+    def canopy_drop_depth(
+        bb: Blackboard, cell: Coord3, fetched: Dict[Coord3, Any], *, start_d: int = 1,
     ) -> Optional[int]:
-        """Return drop distance (0..4) to safe solid/water below `cell`, or None if lethal/hazard."""
+        """Measure a landing beneath the canopy, avoiding dry fall damage while wounded."""
         cx, cy, cz = cell
-        for d in range(start_d, 6):
+        max_dry_drop = 3 if bb.health < 20 else 4
+        for d in range(start_d, 7):
             ent = fetched.get((cx, cy - d, cz))
-            if ent is None:
-                return None
-            if ent.name in HAZARD_BLOCKS:
+            if ent is None or ent.name in HAZARD_BLOCKS:
                 return None
             if ent.name == "water":
                 return d - 1
             if ent.name not in NON_SOLID_BLOCKS:
-                return (d - 1) if (d - 1) <= 4 else None
+                return d - 1 if d - 1 <= max_dry_drop else None
         return None
 
     def try_canopy_lateral_to_trunk(self, bb: Blackboard) -> Optional[Status]:
@@ -210,18 +205,7 @@ class PhysicalUnstuckBranch(Node):
         # Check drop directly below feet
         col_probe = [(fx, fy - d, fz) for d in range(2, 7)]
         col_fetched = self.gateway.prefetch_blocks(bb.dimension, col_probe, max_age=5.0)
-        direct_safe = False
-        for d in range(2, 7):
-            ent = col_fetched.get((fx, fy - d, fz))
-            if ent is None:
-                break
-            if ent.name in HAZARD_BLOCKS:
-                break
-            if ent.name == "water" or ent.name not in NON_SOLID_BLOCKS:
-                direct_safe = (d - 1) <= 4 or ent.name == "water"
-                break
-        if direct_safe and below.name in LEAF_BLOCKS:
-            # Safe 1-4m drop right under feet -> dig leaf directly
+        if below.name in LEAF_BLOCKS and self.canopy_drop_depth(bb, (fx, fy, fz), col_fetched, start_d=2) is not None:
             status, ok = self._write_action(
                 bb,
                 "dig",
@@ -298,7 +282,7 @@ class PhysicalUnstuckBranch(Node):
                     nd = math.hypot(nx - trunk_xz[0], nz - trunk_xz[1])
                     if nd < cur_trunk_dist - 0.1 or (floor_ent.name in LOG_BLOCKS and nd <= 1.5):
                         step_score = nd
-                drop_d = self._safe_drop_depth(bb.dimension, (nx, fy, nz), fetched, start_d=2)
+                drop_d = self.canopy_drop_depth(bb, (nx, fy, nz), fetched, start_d=2)
                 if drop_d is not None and drop_d <= 4:
                     step_score = min(step_score, float(drop_d) * 0.5)
                 if step_score < 50.0:
@@ -308,7 +292,7 @@ class PhysicalUnstuckBranch(Node):
             # Candidate 2: neighbor is air with a safe drop or water landing directly below!
             # When standing on a solid trunk (LOG_BLOCKS), only hop off for <=2m steps so we climb safely to the base.
             elif floor_ent.name in AIR_BLOCKS and feet_ent.name in AIR_BLOCKS and head_ent.name in AIR_BLOCKS:
-                drop_d = self._safe_drop_depth(bb.dimension, (nx, fy, nz), fetched)
+                drop_d = self.canopy_drop_depth(bb, (nx, fy, nz), fetched)
                 max_air_drop = 2 if below.name in LOG_BLOCKS else 4
                 if drop_d is not None and drop_d <= max_air_drop and abs(dx) <= 1 and abs(dz) <= 1:
                     landing_y = fy - drop_d
@@ -360,12 +344,13 @@ class PhysicalUnstuckBranch(Node):
             self.gateway.unreachable.record_failure(bb.dimension, target_cell, "move_to", "canopy_stall")
             dx_t = (target_cell[0] + 0.5) - bb.pos[0]
             dz_t = (target_cell[2] + 0.5) - bb.pos[2]
-            yaw = math.degrees(math.atan2(-dx_t, -dz_t))
+            yaw = math.atan2(-dx_t, -dz_t)
+            ms = max(100, min(350, round(180 * math.hypot(dx_t, dz_t))))
             status, _ = self._write_action(
                 bb,
                 "control",
-                {"forward": True, "yaw": yaw, "ms": 350, "wait": True},
-                lambda y=yaw: self.gateway.client.control(forward=True, yaw=y, ms=350, wait=True),
+                {"forward": True, "yaw": yaw, "ms": ms, "wait": True},
+                lambda y=yaw: self.gateway.client.control(forward=True, yaw=y, ms=ms, wait=True),
                 outcome_label="unstuck_l3_canopy_lateral_to_trunk",
             )
             return status
@@ -511,7 +496,7 @@ class PhysicalUnstuckBranch(Node):
             if bb.active_goal_name:
                 bb.goal_status = "NEEDS_AI"
             bb.last_failure_reason = "unstuck_l4_exhausted"
-            return Status.FAILURE
+            return Status.RUNNING if bb.writes_this_tick else Status.FAILURE
         return Status.RUNNING
 
     def update(self, bb: Blackboard) -> Status:

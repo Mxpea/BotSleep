@@ -123,6 +123,9 @@ class TestPlannerL4(unittest.TestCase):
         top = hs.select_top(bb, limit=5)
         self.assertEqual(top[0].goal, "enter_nether")
         self.assertEqual(top[0].priority_tag, "PORTAL_GATE_READY")
+        bb.inventory_counts = {"diamond_pickaxe": 1}
+        self.assertEqual(hs.select_top(bb, limit=1)[0].goal, "enter_nether")
+
 
     def test_intent_compiler_dynamic_schemas_and_competition_5_tools(self) -> None:
         sim = VirtualMcApiServer()

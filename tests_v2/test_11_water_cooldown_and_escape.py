@@ -39,6 +39,36 @@ class _ImmediateStubWorker:
 
 
 class TestWaterCooldownAndEscape(unittest.TestCase):
+    def test_open_water_recovery_tracks_dry_land_and_ignores_submerged_sand(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 62.0, 0.5))
+        sim.fill(-15, 60, -8, 15, 62, 8, "water", {"level": "0"})
+        sim.set_block(4, 61, 0, "sand")
+        sim.set_block(-10, 62, 0, "grass_block")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "LakeBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "LakeBot", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                rec = LocalRecoveryBranch(gw, PendingTransactionJournal(db), enable_auto_sleep=False)
+                bb = Blackboard()
+                bb.status = client.get_status()["result"]
+                bb.status.update(submerged=False, oxygen=20)
+                rec._swim_consec = 3
+                target = rec._pick_swim_target(bb)
+                self.assertEqual(target, (-9.5, 63.0, .5))
+                bb.status.update(pos=[-3.5, 62, .5], submerged=False, oxygen=12)
+                self.assertEqual(rec._pick_swim_target(bb), target)
+                bb.status.update(submerged=True, oxygen=8)
+                self.assertEqual(rec._pick_swim_target(bb), (-3.5, 64.0, .5))
+                rec._shore_goal = None
+                sim.set_block(-10, 63, 0, "water")
+                gw.invalidate_unknown_radius("overworld", (-10, 63, 0), 1)
+                self.assertIsNone(rec._find_open_water_bank(bb))
+            finally:
+                client.close()
+                db.close()
+
     def test_multihop_water_zero_displacement_rotates_yaw_and_returns_blocked(self) -> None:
         # Reproduce [12338.3, 62, -6175.3] enclosed 1x1 water pit with tall stone walls -> zero displacement
         sim = VirtualMcApiServer(spawn_pos=(12338.3, 62.0, -6175.3))

@@ -60,6 +60,13 @@ class IntentCompiler:
         self.objective = objective
         self.competition = competition
 
+    def release_eligible_deferred(self, bb: Blackboard) -> Optional[str]:
+        from v2.planner.competition_scheduler import CompetitionScheduler
+
+        if self.competition is None:
+            return None
+        return CompetitionScheduler(self.catalogue, self.competition).release_eligible_deferred(bb)
+
     def tool_schemas(self, *, needs_ai: bool = False) -> List[Dict[str, Any]]:
         """Dynamic tool exposure staying strictly compact (<= 1,200 bytes)."""
         if self.objective == "competition":
@@ -163,7 +170,7 @@ class IntentCompiler:
                     remaining_seconds=bb.get("competition_remaining_seconds"),
                 )
                 if not res.get("ok") and not self.competition.selectable_tasks():
-                    released = self.competition.release_earliest_deferred()
+                    released = self.release_eligible_deferred(bb)
                     if released is not None:
                         res = {**res, "released_deferred": released}
                 return None, res

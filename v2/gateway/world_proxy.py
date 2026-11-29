@@ -299,6 +299,25 @@ class VirtualWorldGateway:
         self.ingest_find_blocks(dimension, rows)
         return rows
 
+    def entity_sight_blocked(
+        self, dimension: str, position: Sequence[float], entity_position: Sequence[float],
+        *, prefetch: bool = True, max_cells: int = 24,
+    ) -> bool:
+        """Check the line between player and mob eyes for observed solid blocks."""
+        px, py, pz = position
+        ex, ey, ez = entity_position
+        eye, target = (px, py + 1.62, pz), (ex, ey + 1.5, ez)
+        fx, fy, fz = block_coord(position)
+        skip = {(fx, fy, fz), (fx, fy + 1, fz), block_coord(target)}
+        cells = [c for c in ray_cells(eye, target)[:max_cells] if c not in skip]
+        if not cells:
+            return False
+        if prefetch:
+            entries = self.prefetch_blocks(dimension, cells).values()
+        else:
+            entries = (self.get_block(dimension, c, allow_fetch=False) for c in cells)
+        return any(entry is not None and entry.name not in NON_SOLID_BLOCKS for entry in entries)
+
     def is_solid(self, dimension: str, coord: Coord3, *, allow_fetch: bool = False) -> bool:
         e = self.get_block(dimension, coord, allow_fetch=allow_fetch)
         return e is not None and e.name not in NON_SOLID_BLOCKS
@@ -348,6 +367,12 @@ class VirtualWorldGateway:
 
         py_floor = math.floor(float(player_pos[1]))
         cur_cell = block_coord(player_pos)
+        current_eye = (player_pos[0], player_pos[1] + 1.62, player_pos[2])
+        current_reaches = dist3(current_eye, aim) <= 4.45 and cur_cell != (tx, ty, tz)
+        if mode == "pickup":
+            current_reaches = current_reaches and dist3(player_pos, (tx + 0.5, ty + 0.5, tz + 0.5)) <= 3.6
+        if current_reaches and cur_cell not in candidates:
+            candidates.append(cur_cell)
         if mode == "pour":
             # Prefer current cell if valid, then stances near player elevation and target +/- 1,
             # never burying reachable stances behind deep underground coordinates!
@@ -377,6 +402,8 @@ class VirtualWorldGateway:
             sx, sy, sz = c
             needed.extend([(sx, sy - 1, sz), (sx, sy, sz), (sx, sy + 1, sz)])
             eye = (sx + 0.5, sy + 1.62, sz + 0.5)
+            if c == cur_cell:
+                eye = current_eye
             cells = ray_cells(eye, aim)
             ray_map[c] = cells
             needed.extend(cells)
@@ -396,6 +423,11 @@ class VirtualWorldGateway:
         best_wet_plan: Optional[BucketSightPlan] = None
         for c in top_candidates:
             sx, sy, sz = c
+            if c == cur_cell and not current_reaches:
+                continue
+            # A bucket aimed through the side of the support empties into its neighbour.
+            if mode == "pour" and c == cur_cell and ray_map[c][-2:-1] != [(tx, ty, tz)]:
+                continue
             if c != cur_cell and self.unreachable.is_blocked(dimension, c, "move_to"):
                 continue
             floor_b = fetched.get((sx, sy - 1, sz))
@@ -423,13 +455,13 @@ class VirtualWorldGateway:
                     blockers.append((rcell, "unknown"))
                     break
                 if rb.name not in AIR_BLOCKS:
-                    if mode == "pour" and rb.name == "water":
+                    if rb.name == "water" and (mode == "pour" or str(rb.properties.get("level", "0")) != "0"):
                         continue
                     if (rcell, rb.name) not in blockers:
                         blockers.append((rcell, rb.name))
 
             if not blockers:
-                if not is_wet_feet:
+                if not is_wet_feet or c == cur_cell:
                     return BucketSightPlan("READY", (tx, ty, tz), stand_pos=c, aim_point=aim)
                 if best_wet_plan is None:
                     best_wet_plan = BucketSightPlan("READY", (tx, ty, tz), stand_pos=c, aim_point=aim)

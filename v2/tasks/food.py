@@ -3,18 +3,41 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import FOOD_ITEMS, PASSIVE_ANIMALS, dist3
+from v2.domain import FOOD_ITEMS, HOSTILE_MOBS, PASSIVE_ANIMALS, dist3, needs_food_to_regenerate
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.combat import CombatPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.tasks.base import Task
+from v2.tasks.explore import ExploreUntilTask
 
 
 def _edible_food_count(counts: Dict[str, int]) -> int:
     return sum(int(counts.get(name, 0)) for name in FOOD_ITEMS if name != "rotten_flesh")
+
+
+def nearby_food_animals(bb: Blackboard, *, radius: Optional[float] = None) -> List[Dict[str, Any]]:
+    if radius is None:
+        daylight = int(bb.status.get("time_of_day", 1000)) % 24000 < 10000
+        longer_trip = daylight and bb.dimension == "overworld" and bb.pos[1] >= 58 and needs_food_to_regenerate(bb.health, bb.food)
+        if longer_trip and bb.health < 10:
+            longer_trip = not any(
+                (e.get("name") in HOSTILE_MOBS or e.get("type") == "hostile")
+                and isinstance(e.get("pos"), (list, tuple)) and len(e["pos"]) == 3
+                and abs(e["pos"][1] - bb.pos[1]) <= 8 and dist3(bb.pos, e["pos"]) <= 32
+                for e in bb.entities
+            )
+        radius = 32.0 if longer_trip else 16.0
+    now = time.time()
+    cooldowns = bb.get("failed_combat_entities") or {}
+    return [
+        ent for ent in bb.entities
+        if ent.get("name") in PASSIVE_ANIMALS and isinstance(ent.get("pos"), list) and len(ent["pos"]) == 3
+        and abs(ent["pos"][1] - bb.pos[1]) <= 5 and dist3(bb.pos, ent["pos"]) <= radius
+        and cooldowns.get(int(ent.get("id", -1)), 0.0) <= now
+    ]
 
 
 def _extract_food_drops(bb: Blackboard, ignored: Set[int], radius: float = 8.0) -> List[Tuple[float, int, List[float]]]:
@@ -55,11 +78,13 @@ class HuntFoodTask(Task):
         *,
         min_food_items: int = 4,
         max_steps: int = 16,
+        search_pasture: bool = False,
     ) -> None:
         super().__init__("hunt_food")
         self.ctx = ctx
         self.min_food_items = max(1, int(min_food_items))
         self.max_steps = max(1, int(max_steps))
+        self.search_pasture = search_pasture
         self._combat = CombatPrimitive(ctx)
         self._nav = NavigatePrimitive(ctx)
         self._steps: int = 0
@@ -97,17 +122,13 @@ class HuntFoodTask(Task):
                 self._ignored_drops.add(eid)
             return "RUNNING"
 
-        now = time.time()
-        cd: Dict[int, float] = bb.get("failed_combat_entities") or {}
-        animals = [
-            e for e in bb.entities
-            if str(e.get("name") or "") in PASSIVE_ANIMALS
-            and isinstance(e.get("pos"), list)
-            and len(e["pos"]) == 3
-            and dist3(bb.pos, e["pos"]) <= 16.0
-            and cd.get(int(e.get("id", -1)), 0.0) <= now
-        ]
+        animals = nearby_food_animals(bb, radius=32.0 if self.search_pasture else None)
         if not animals:
+            if self.search_pasture:
+                return self.run_child(bb, ExploreUntilTask(
+                    self.ctx, lambda state, _: bool(nearby_food_animals(state, radius=32.0)),
+                    name="find_food_animals", step_distance=12.0, max_steps=2,
+                ))
             bb.last_failure_reason = "hunt_food:no_animals_or_drops"
             return "FAILED_LOCAL"
 

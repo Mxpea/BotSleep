@@ -6,10 +6,13 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import Coord3, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3
+from v2.domain import AIR_BLOCKS, Coord3, GRAVITY_BLOCKS, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3, pick_best_item
 from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
+from v2.primitives.place_build import PlaceBuildPrimitive
+
+_SHELF_MATERIALS = ("cobblestone", "cobbled_deepslate", "dirt", "andesite", "diorite", "granite")
 
 _PROTECTED_DROP_WALL_BLOCKS = frozenset({
     "bedrock", "obsidian", "crafting_table", "furnace", "chest",
@@ -38,6 +41,9 @@ class DigCollectPrimitive:
         self._vein_origin: Optional[Tuple[str, Tuple[float, float, float]]] = None
         self._last_collect_dig: Optional[Tuple[str, Coord3, int]] = None
         self._ignored_drop_keys: Set[str] = set()
+        self._requested_drop_attempts: Dict[str, Tuple[float, int, int]] = {}
+        self._ore_support_attempted: Set[Tuple[str, Coord3]] = set()
+        self._shelf_edge_attempts: Set[Tuple[str, Coord3]] = set()
         self._skip_upstream_collect_until: float = 0.0
 
     def clear_cache(self) -> None:
@@ -48,24 +54,37 @@ class DigCollectPrimitive:
         self._vein_origin = None
         self._last_collect_dig = None
         self._ignored_drop_keys.clear()
+        self._requested_drop_attempts.clear()
+        self._ore_support_attempted.clear()
+        self._shelf_edge_attempts.clear()
         self._skip_upstream_collect_until = 0.0
 
     @staticmethod
     def _is_item_entity(ent: Dict[str, Any]) -> bool:
         return str(ent.get("name") or "") == "item" or str(ent.get("type") or "") == "item"
 
-    def _extract_item_drops(self, bb: Blackboard) -> List[Tuple[float, Tuple[float, float, float], str]]:
+    def _extract_item_drops(self, bb: Blackboard, requested: Optional[str] = None) -> List[Tuple[float, Tuple[float, float, float], str]]:
         drops: List[Tuple[float, Tuple[float, float, float], str]] = []
         for ent in bb.entities:
             if not isinstance(ent, dict) or not self._is_item_entity(ent):
                 continue
+            if requested is not None:
+                stack = str(ent.get("item") or "").removeprefix("minecraft:")
+                name, _, count = stack.rpartition("x")
+                if stack != requested and not (name == requested and count.isdecimal()):
+                    continue
             raw_pos = ent.get("pos")
             if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) != 3:
                 continue
             epos = (float(raw_pos[0]), float(raw_pos[1]), float(raw_pos[2]))
             d = dist3(bb.pos, epos)
-            if not (self.DROP_PICKUP_MIN_DIST < d <= self.DROP_PICKUP_MAX_DIST):
+            if requested is not None and d > 24:
                 continue
+            if requested is None:
+                if not (self.DROP_PICKUP_MIN_DIST < d <= self.DROP_PICKUP_MAX_DIST):
+                    continue
+                if self.ctx.gateway.unreachable.is_edge_blocked(bb.dimension, block_coord(bb.pos), block_coord(epos)):
+                    continue
             eid = ent.get("id")
             dkey = f"{bb.dimension}:{eid if eid is not None else (round(epos[0], 1), round(epos[1], 1), round(epos[2], 1))}"
             if dkey in self._ignored_drop_keys:
@@ -73,6 +92,25 @@ class DigCollectPrimitive:
             drops.append((d, epos, dkey))
         drops.sort(key=lambda row: row[0])
         return drops
+
+    def approach_requested_drop(self, bb: Blackboard, name: str) -> Optional[ActionOutcome]:
+        """Approach a visible matching stack before spending resources on its recipe."""
+        for distance, pos, key in self._extract_item_drops(bb, name):
+            if bb.pos[1] - pos[1] > 6 and self.ctx.gateway.unreachable.is_blocked(bb.dimension, block_coord(pos), "navigate"):
+                continue
+            best, stalled, total = self._requested_drop_attempts.get(key, (distance, 0, 0))
+            if best - distance >= 0.6:
+                best, stalled = distance, 0
+            if stalled < 6 and total < 14:
+                self._requested_drop_attempts[key] = (best, stalled + 1, total + 1)
+                if stalled and distance <= 4.4 and abs(bb.pos[1] - pos[1]) <= 2:
+                    opening = self._approach_drop_through_soil(bb, pos)
+                    if opening is None:
+                        opening = self._clear_thin_drop_wall(bb, pos)
+                    if opening is not None:
+                        return opening
+                return self._nav.step_to(bb, pos, tolerance=0.8, allow_floor_opening=True)
+        return None
 
     def _record_post_dig_drop_hint(self, bb: Blackboard, target: Coord3) -> None:
         self._last_collect_dig = (bb.dimension, target, bb.tick_index)
@@ -101,12 +139,89 @@ class DigCollectPrimitive:
         ent = fetched.get(cell)
         if ent is None or ent.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS | _PROTECTED_DROP_WALL_BLOCKS):
             return False
-        if ent.name.endswith("_bed"):
+        if ent.name.endswith(("_bed", "_ore")):
             return False
-        return not any(
-            (nb := fetched.get(n)) is not None and (nb.name in HAZARD_BLOCKS or nb.name in LIQUID_BLOCKS)
+        return all(
+            (nb := fetched.get(n)) is not None and nb.name not in (HAZARD_BLOCKS | LIQUID_BLOCKS)
             for n in probe[1:]
         )
+
+    def _approach_drop_through_soil(self, bb: Blackboard, pos: Sequence[float]) -> Optional[ActionOutcome]:
+        """Reach a nearby drop under a low overhang from the last standable cell beside it."""
+        fx, fy, fz = block_coord(bb.pos)
+        tx, ty, tz = block_coord(pos)
+        dx, dz = tx - fx, tz - fz
+        length = abs(dx) + abs(dz)
+        if (bb.dimension != "overworld" or fy < 58 or not bb.status.get("on_ground")
+                or bb.status.get("in_water") or dx * dz != 0 or not 2 <= length <= 4 or ty - fy not in (0, 1)):
+            return None
+        sx, sz = dx // length, dz // length
+        cols = [(fx + sx * i, fz + sz * i) for i in range(1, length)]
+        cells = [(x, ty + dy, z) for x, z in cols for dy in (-1, 0, 1)]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=2.0)
+        obstacles = []
+        for x, z in cols:
+            floor = blocks.get((x, ty - 1, z))
+            if floor is None or floor.name in NON_SOLID_BLOCKS | HAZARD_BLOCKS:
+                return None
+            for y in (ty + 1, ty):
+                cell = (x, y, z)
+                tile = blocks.get(cell)
+                if tile is None:
+                    return None
+                if tile.name in {"dirt", "grass_block", "coarse_dirt", "rooted_dirt"}:
+                    obstacles.append(cell)
+                elif tile.name not in AIR_BLOCKS:
+                    return None
+        if obstacles:
+            cell = obstacles[0]
+            above = self.ctx.gateway.get_block(bb.dimension, (cell[0], cell[1] + 1, cell[2]), max_age=2)
+            if above is not None and above.name not in GRAVITY_BLOCKS and self._can_dig_thin_drop_wall(bb, cell):
+                return self.dig_block(bb, cell, collect=False)
+            return None
+        x, z = cols[-1]
+        stand = (x + .5 + .25 * sx, float(ty), z + .5 + .25 * sz)
+        if dist3(bb.pos, stand) <= .4:
+            return None
+        return self._nav.step_to(bb, stand, tolerance=.35, prefer_3d=True, avoid_block_breaking=lambda _: True)
+
+    def _clear_thin_drop_wall(self, bb: Blackboard, drop_pos: Sequence[float]) -> Optional[ActionOutcome]:
+        fx, fy, fz = block_coord(bb.pos)
+        drop_cell = block_coord(drop_pos)
+        ignore_cells = {(fx, fy, fz), (fx, fy + 1, fz), (fx, fy - 1, fz), drop_cell}
+        mid_cells = [
+            c
+            for c in ray_cells((bb.pos[0], bb.pos[1] + 0.6, bb.pos[2]), (drop_pos[0], drop_pos[1] + 0.25, drop_pos[2]))
+            if c not in ignore_cells
+        ]
+        if mid_cells:
+            fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, mid_cells, max_age=3.0)
+            solid_blockers = [
+                c for c in mid_cells
+                if (ent := fetched.get(c)) is not None and ent.name not in NON_SOLID_BLOCKS
+            ]
+            if 1 <= len(solid_blockers) <= 2 and len({(c[0], c[2]) for c in solid_blockers}) == 1:
+                bcell = solid_blockers[0]
+                if self._can_dig_thin_drop_wall(bb, bcell):
+                    dig_out = self.ctx.execute_write(
+                        bb,
+                        "dig",
+                        {"pos": list(bcell), "collect": False},
+                        lambda _c=bcell: self.ctx.client.dig(list(_c), collect=False),
+                        unknown_center=bcell,
+                        record_unreachable_action="dig",
+                    )
+                    if dig_out.status == "OK":
+                        self.ctx.gateway.write_through_dig(bb.dimension, bcell)
+                        return ActionOutcome(
+                            "PROGRESSED",
+                            "dig",
+                            reason="drop_wall_cleared",
+                            details={"pos": list(bcell), "drop": list(drop_pos)},
+                        )
+                    return dig_out
+
+        return None
 
     def pickup_pending_drop(self, bb: Blackboard) -> Optional[ActionOutcome]:
         """Step toward a stranded post-dig item drop (or clear a single thin solid wall blocking reach)."""
@@ -143,54 +258,54 @@ class DigCollectPrimitive:
             writer="dig_collect",
         )
 
-        fx, fy, fz = block_coord(bb.pos)
-        drop_cell = block_coord(drop_pos)
-        ignore_cells = {(fx, fy, fz), (fx, fy + 1, fz), (fx, fy - 1, fz), drop_cell}
-        mid_cells = [
-            c
-            for c in ray_cells((bb.pos[0], bb.pos[1] + 0.6, bb.pos[2]), (drop_pos[0], drop_pos[1] + 0.25, drop_pos[2]))
-            if c not in ignore_cells
-        ]
-        if mid_cells:
-            fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, mid_cells, max_age=3.0)
-            solid_blockers = [
-                c for c in mid_cells
-                if (ent := fetched.get(c)) is not None and ent.name not in NON_SOLID_BLOCKS
-            ]
-            if 1 <= len(solid_blockers) <= 2 and len({(c[0], c[2]) for c in solid_blockers}) == 1:
-                bcell = solid_blockers[0]
-                if self._can_dig_thin_drop_wall(bb, bcell):
-                    dig_out = self.ctx.execute_write(
-                        bb,
-                        "dig",
-                        {"pos": list(bcell), "collect": False},
-                        lambda _c=bcell: self.ctx.client.dig(list(_c), collect=False),
-                        unknown_center=bcell,
-                        record_unreachable_action="dig",
-                    )
-                    if dig_out.status == "OK":
-                        self.ctx.gateway.write_through_dig(bb.dimension, bcell)
-                        return ActionOutcome(
-                            "PROGRESSED",
-                            "dig",
-                            reason="drop_wall_cleared",
-                            details={"pos": list(bcell), "drop": list(drop_pos)},
-                        )
-                    return dig_out
+        opening = self._clear_thin_drop_wall(bb, drop_pos)
+        if opening is not None:
+            return opening
 
-        nav_out = self._nav.step_to(bb, drop_pos, tolerance=1.0)
+        nav_out = self._nav.step_to(bb, drop_pos, tolerance=1.0, allow_floor_opening=True)
         if nav_out.status == "OK":
             bb.set("pending_drop_pickup", None, writer="dig_collect")
             return nav_out
         if nav_out.status == "FAILED_LOCAL":
             bb.set("pending_drop_pickup", None, writer="dig_collect")
-            if len(self._ignored_drop_keys) > 64:
-                self._ignored_drop_keys.clear()
-            self._ignored_drop_keys.add(drop_key)
+            if nav_out.reason in {"no_3d_path", "path_not_found"}:
+                # Parent and child miners share this route. A new approach has a different origin.
+                self.ctx.gateway.unreachable.record_blocked_edge(bb.dimension, block_coord(bb.pos), block_coord(drop_pos))
+            elif nav_out.reason not in {"interrupted", "not_ready", "dead"}:
+                if len(self._ignored_drop_keys) > 64:
+                    self._ignored_drop_keys.clear()
+                self._ignored_drop_keys.add(drop_key)
             if bb.writes_this_tick >= 1:
                 return ActionOutcome("PROGRESSED", "navigate", reason="drop_pickup_abandoned")
             return None
         return nav_out
+
+    def _extend_ore_shelf(self, bb: Blackboard, target: Coord3, material: str) -> Optional[ActionOutcome]:
+        """Catch sideways item drops where a narrow support overlooks a dry cavity."""
+        x, y, z = target
+        px, py, pz = block_coord(bb.pos)
+        eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
+        excluded = set(bb.get("protected_cells") or ()) | {(px, py, pz), (px, py + 1, pz)}
+        edges = []
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            edge = (x + dx, y - 1, z + dz)
+            center = (edge[0] + .5, edge[1] + .5, edge[2] + .5)
+            if edge in excluded or (bb.dimension, edge) in self._shelf_edge_attempts:
+                continue
+            if dist3(eye, center) <= 4.4 and dist3(bb.pos, center) <= 4.5:
+                edges.append(edge)
+        if not edges:
+            return None
+        columns = [[(ex, ey + dy, ez) for dy in (-1, 0, 1)] for ex, ey, ez in edges]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, [cell for column in columns for cell in column], max_age=3.0)
+        for edge, column in zip(edges, columns):
+            if all((block := blocks.get(cell)) is not None and block.name in AIR_BLOCKS for cell in column):
+                support = PlaceBuildPrimitive(self.ctx).place_at(bb, material, edge)
+                if support.status == "UNKNOWN":
+                    return support
+                self._shelf_edge_attempts.add((bb.dimension, edge))
+                return ActionOutcome("PROGRESSED", support.action, reason="ore_shelf_edge_attempt", details=support.details)
+        return None
 
     def dig_block(self, bb: Blackboard, pos: Coord3, *, collect: bool = True) -> ActionOutcome:
         """Approach if out of dig reach (with two-tier close-approach for collect=True), otherwise dig ONE block."""
@@ -202,6 +317,41 @@ class DigCollectPrimitive:
         eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
         eye_dist = dist3(eye, center)
         key = (bb.dimension, target)
+
+        ore = self.ctx.gateway.peek_block(bb.dimension, target)
+        if (collect and ore is not None and ore.name.endswith("_ore") and
+                (bb.status.get("submerged") or (bb.status.get("in_water") and bb.status.get("on_ground") is False))):
+            bb.set("mining_shore_goal", (bb.dimension, bb.active_goal_name), writer="dig_collect")
+            bb.last_action_outcome = "dig:seeking_dry_footing"
+            return ActionOutcome("PROGRESSED", "dig", reason="seeking_dry_footing")
+        if (
+            collect and eye_dist <= 4.4 and key not in self._ore_support_attempted
+            and ore is not None and ore.name.endswith(("iron_ore", "diamond_ore"))
+        ):
+            x, y, z = target
+            under, below = (x, y - 1, z), (x, y - 2, z)
+            px, py, pz = block_coord(bb.pos)
+            material = pick_best_item(bb.inventory_counts, _SHELF_MATERIALS)
+            if material and under not in {(px, py, pz), (px, py + 1, pz)}:
+                floor = self.ctx.gateway.prefetch_blocks(bb.dimension, (under, below), max_age=3.0)
+                if (floor.get(under) and floor[under].name in _SHELF_MATERIALS
+                        and floor.get(below) and floor[below].name in AIR_BLOCKS):
+                    edge = self._extend_ore_shelf(bb, target, material)
+                    if edge is not None:
+                        return edge
+                if all((block := floor.get(cell)) is not None and block.name in AIR_BLOCKS for cell in (under, below)):
+                    support = PlaceBuildPrimitive(self.ctx).place_at(bb, material, under)
+                    if support.status == "UNKNOWN":
+                        return support
+                    if support.status in {"OK", "PROGRESSED"}:
+                        return ActionOutcome("PROGRESSED", support.action, reason="ore_drop_support_attempt", details=support.details)
+                    lower = self.ctx.gateway.prefetch_blocks(bb.dimension, ((x, y - 3, z), (x, y - 4, z)), max_age=3.0)
+                    if all(block is not None and block.name in AIR_BLOCKS for block in lower.values()):
+                        self.ctx.gateway.unreachable.record_failure(bb.dimension, target, "dig", "unsupported_deep_ore")
+                        return ActionOutcome("PROGRESSED", support.action, reason="ore_support_deferred", details=support.details)
+                    self._ore_support_attempted.add(key)
+                    if bb.writes_this_tick:
+                        return ActionOutcome("PROGRESSED", support.action, reason="ore_drop_support_attempt", details=support.details)
 
         if eye_dist > 4.4:
             nav_out = self._nav.step_to(bb, center, tolerance=2.0)

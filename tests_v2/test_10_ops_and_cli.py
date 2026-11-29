@@ -356,9 +356,11 @@ class TestOpsAndCliCutover(unittest.TestCase):
                 bb.set("unstuck_level", 4, writer="test")
                 bb.set("unstuck_needed", True, writer="test")
                 self.assertEqual(unstuck.update(bb), Status.RUNNING)
+                bb.begin_tick()
                 bb.set("unstuck_level", 4, writer="test")
                 bb.set("unstuck_needed", True, writer="test")
-                self.assertEqual(unstuck.update(bb), Status.FAILURE)
+                self.assertEqual(unstuck.update(bb), Status.RUNNING)
+                self.assertEqual(bb.writes_this_tick, 1)
                 self.assertEqual(bb.goal_status, "NEEDS_AI")
                 self.assertEqual(bb.last_failure_reason, "unstuck_l4_exhausted")
             finally:

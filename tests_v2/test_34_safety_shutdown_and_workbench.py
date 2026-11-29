@@ -8,12 +8,14 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 from scripts import debug_workbench, multi_bot_runner
 from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
 from v2.app import run_v2_session
+from v2.bt import BTRuntime, Status
 from v2.gateway import MultiHopNavigator, VirtualWorldGateway
 from v2.kernel import MinecraftAgentClient, PendingTransactionJournal, UnifiedWorldDB
 from v2.kernel.config import DEFAULTS
@@ -63,6 +65,57 @@ class TestSafetyShutdownAndWorkbench(unittest.TestCase):
         self.assertIn("worker_join:8.0", events)
         self.assertIn("brain_close", events)
         self.assertLess(events.index("worker_join:8.0"), events.index("brain_close"))
+
+    def test_unlimited_competition_outlives_both_limits_and_honors_stop(self) -> None:
+        sim = VirtualMcApiServer()
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            cfg = copy.deepcopy(DEFAULTS)
+            cfg["mc_api"]["base_url"] = srv.base_url
+            cfg["agent"].update(name="ContinuousBot", password="pass", mode="survival")
+            cfg["survival"].update(state_dir=td, objective="competition", poll_interval_seconds=0)
+            cfg["survival"]["competition"].update(max_steps=1, max_seconds=.02)
+            cfg["debug"]["monitor"]["enabled"] = False
+            cfg["debug"]["flight_recorder"]["enabled"] = False
+            remaining = []
+
+            def tick(runtime):
+                remaining.append(runtime.bb.get("competition_remaining_seconds"))
+                time.sleep(.03)
+                return Status.RUNNING
+
+            with mock.patch.object(BTRuntime, "tick_once", tick):
+                self.assertEqual(run_v2_session(cfg, unlimited_competition=True,
+                                                should_stop=lambda: len(remaining) == 3), 0)
+            self.assertEqual(remaining, [None, None, None])
+
+    def test_resume_mounts_unfinished_server_goal_and_stops_between_ticks(self) -> None:
+        goal_id = "minecraft:story/iron_tools"
+        sim = VirtualMcApiServer()
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            cfg = copy.deepcopy(DEFAULTS)
+            cfg["mc_api"]["base_url"] = srv.base_url
+            cfg["agent"].update(name="ResumeBot", password="pass", mode="survival")
+            cfg["survival"].update(state_dir=td, world_id="w1", objective="competition", poll_interval_seconds=0)
+            cfg["debug"]["monitor"]["enabled"] = False
+            cfg["debug"]["flight_recorder"]["enabled"] = False
+            for already_earned in (False, True):
+                with self.subTest(already_earned=already_earned):
+                    db = UnifiedWorldDB.for_scope(td, srv.base_url, "ResumeBot", "w1")
+                    db.save_checkpoint("competition", {"active_task_id": goal_id})
+                    db.close()
+                    if already_earned:
+                        sim.advancements_state[goal_id] = "completed"
+                    mounted = []
+
+                    def observe_tick(rt):
+                        goal = rt.goal_mount.goal
+                        mounted.append(goal.name if goal else None)
+                        return Status.RUNNING
+
+                    with mock.patch.object(BTRuntime, "tick_once", observe_tick):
+                        rc = run_v2_session(cfg, resume=True, max_ticks_override=3, should_stop=lambda: bool(mounted))
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(mounted, [None if already_earned else "acquire:iron_pickaxex1"])
 
     def test_multihop_water_lateral_dig_skips_lava_above(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 60.0, 0.5))

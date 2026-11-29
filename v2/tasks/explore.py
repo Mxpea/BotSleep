@@ -19,7 +19,7 @@ from v2.gateway.world_proxy import VirtualWorldGateway
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
 from v2.tasks.base import Task
-from v2.tasks.surface import ReturnToSurfaceTask, is_underground
+from v2.tasks.surface import ReturnToSurfaceTask, is_underground, nearby_surface_height
 
 
 class ExploreUntilTask(Task):
@@ -165,8 +165,10 @@ class ExploreUntilTask(Task):
         return best_full_dry or best_partial_dry or best_neutral or fallback_cand
 
     def on_tick(self, bb: Blackboard) -> str:
-        if self.prefer_surface and is_underground(bb, self.ctx.gateway):
-            return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+        if self.prefer_surface:
+            height = nearby_surface_height(bb, self.ctx.gateway)
+            if is_underground(bb, self.ctx.gateway, min_surface_y=height):
+                return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=height))
         if self._origin is None:
             self._origin = bb.pos
         if not self._sector_initialized:

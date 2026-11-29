@@ -5,19 +5,203 @@ from __future__ import annotations
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+from unittest import mock
 
 from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
 from v2.bt import BTRuntime, Blackboard
 from v2.gateway import VirtualWorldGateway
 from v2.kernel import MinecraftAgentClient, PendingTransactionJournal, UnifiedWorldDB
+from v2.planner.horizon_selector import HorizonSelector
 from v2.primitives.base import PrimitiveContext
+from v2.tasks.acquire import AcquireItemTask
 from v2.tasks.catalogue import TaskCatalogue
-from v2.tasks.corpse import RecoverDeathDropTask
+from v2.tasks.corpse import NearbyDeathDropBranch, RecoverDeathDropTask
 from v2.tasks.food import HuntFoodTask
 from v2.tasks.surface import save_anchor_landmark
 
 
 class TestCorpseRecoveryAndCombat(unittest.TestCase):
+    def test_deep_corpse_uses_offset_shaft_and_then_previously_walked_lower_stairs(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(1.5, 76, 0.5))
+        sim.fill(-2, 75, -2, 20, 75, 2, "stone")
+        for step in range(1, 4):
+            sim.set_block(18, 75, step, "air")
+            sim.set_block(18, 75 - step, step, "stone")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ShaftRecovery", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ShaftRecovery", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                gw = VirtualWorldGateway(client, db=db)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                task = RecoverDeathDropTask(PrimitiveContext(gw, journal), TaskCatalogue())
+                rt.mount_goal(task)
+                save_anchor_landmark(db, rt.bb, "last_surface_anchor", "surface_entry", (18, 76, 0))
+                db.save_checkpoint("mine_trail", {"overworld": {
+                    "protected_treads": [[18, 75, 0], [18, 74, 1], [18, 73, 2], [18, 72, 3]],
+                }})
+                rt.bb.set("active_corpse_drop", {"id": "deep", "dim": "overworld",
+                          "pos": [0.5, 21, 0.5], "loaded_elapsed": 10}, writer="test")
+                rt.tick_once()
+                move = [body for ep, body in sim.write_calls if ep == "move_to"][-1]
+                self.assertEqual((move["x"], move.get("y"), move["z"]), (18.5, 76, 0.5))
+                sim.pos = [18.5, 76, 0.5]
+                rt.tick_once()
+                move = [body for ep, body in sim.write_calls if ep == "move_to"][-1]
+                self.assertEqual((move["x"], move.get("y"), move["z"]), (18.5, 73, 3.5))
+                self.assertLess(sim.pos[1], 76)
+                self.assertIsNotNone(rt.bb.get("active_corpse_drop"))
+            finally:
+                client.close()
+                db.close()
+
+    def test_distant_underground_drop_uses_short_surface_hops_before_descending(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
+        sim.fill(-2, 75, -2, 28, 75, 24, "grass_block")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "RemoteCorpse", "w1")
+            client = MinecraftAgentClient(srv.base_url, "RemoteCorpse", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(RecoverDeathDropTask(ctx, TaskCatalogue()))
+                save_anchor_landmark(db, rt.bb, "last_surface_anchor", "surface_entry", (3, 76, 12))
+                rt.bb.set("active_corpse_drop", {"id": "far", "dim": "overworld",
+                          "pos": [90.5, 46, 55.5], "loaded_elapsed": 10}, writer="test")
+                rt.tick_once()
+                move = next(body for ep, body in sim.write_calls if ep == "move_to")
+                self.assertGreater(move["x"], 9)
+                self.assertLess(move["x"], 13)
+                self.assertIsNone(move.get("y"))
+                # A loaded hillside drop can also be tens of blocks away after respawn.
+                sim.pos = [0.5, 76, 0.5]
+                sim.write_calls.clear()
+                rt.bb.set("active_corpse_drop", {"id": "slope", "dim": "overworld",
+                          "pos": [50.5, 75, 20.5], "loaded_elapsed": 20}, writer="test")
+                rt.tick_once()
+                move = next(body for ep, body in sim.write_calls if ep == "move_to")
+                self.assertLessEqual(((move["x"]-.5)**2 + (move["z"]-.5)**2)**.5, 12.01)
+                self.assertIsNone(move.get("y"))
+            finally:
+                client.close()
+                db.close()
+
+    def test_stalled_recovery_resumes_only_after_approaching_visible_drops(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 75, 0.5))
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "SightedCorpse", "w1")
+            client = MinecraftAgentClient(srv.base_url, "SightedCorpse", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                branch = NearbyDeathDropBranch(ctx, TaskCatalogue())
+                bb = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False).bb
+                bb.status = client.get_status()["result"]
+                drop = {"id": "lost-kit", "dim": "overworld", "pos": [48.5, 75, .5], "loaded_elapsed": 45}
+                bb.set("active_corpse_drop", drop, writer="test")
+                bb.last_failure_reason = "corpse_nav_stalled:no_3d_path"
+                with mock.patch.object(branch.task, "tick", return_value="NEEDS_AI") as tick:
+                    branch.update(bb)
+                    branch.update(bb)
+                    self.assertEqual(tick.call_count, 1)
+                    self.assertIsNone(HorizonSelector._active_corpse_candidate(bb))
+                    bb.status["pos"] = [34.5, 76, .5]
+                    branch.update(bb)
+                    self.assertEqual(tick.call_count, 1)
+                    bb.entities = [{"name": "item", "type": "item", "pos": [49, 75, 1], "item": "water_bucketx1"}]
+                    branch.update(bb)
+                    self.assertEqual(tick.call_count, 2)
+                    branch.update(bb)
+                    self.assertEqual(tick.call_count, 2)
+            finally:
+                client.close()
+                db.close()
+
+    def test_fresh_iron_batch_is_recovered_before_resuming_the_scoring_goal(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-3, 63, -4, 20, 63, 4, "stone")
+        sim.give("raw_iron", 3)
+        sim.give("coal", 1)
+        sim.give("crafting_table", 1)
+        drop_pos = [16.5, 64.0, 0.5]
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "RecoverIronBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "RecoverIronBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                cat = TaskCatalogue()
+                branch = NearbyDeathDropBranch(ctx, cat)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False, death_drop_branch=branch)
+                rt.tick_once()
+                goal = AcquireItemTask(ctx, cat, "iron_pickaxe", 1)
+                rt.mount_goal(goal)
+                sim.inventory_counts.clear()
+                sim.push_event("death", pos=drop_pos, dropped_items_at=drop_pos, cause="Explosion")
+                rt.tick_once()
+                self.assertEqual(rt.bb.active_branch, branch.name)
+                self.assertIs(rt.goal_mount.goal, goal)
+                self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                drop = dict(rt.bb.get("active_corpse_drop"))
+                self.assertIn("raw_iron", drop["key_items"])
+                sim.pos = list(drop_pos)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "corpse_no_drops_visible")
+                rt.bb.set("active_corpse_drop", drop, writer="test")
+                sim.give("raw_iron", 3)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "corpse_recovered")
+                rt.tick_once()
+                self.assertEqual(rt.bb.active_branch, "ActiveGoalMount")
+                self.assertIs(rt.goal_mount.goal, goal)
+            finally:
+                client.close()
+                db.close()
+
+    def test_empty_respawn_deaths_defer_the_distant_drop_and_preserve_each_landmark(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 67, -0.5))
+        sim.give("iron_pickaxe", 1)
+        sim.give("bucket", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DropSites", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DropSites", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.tick_once()
+                sim.inventory_counts.clear()
+                for pos in ([68.5, 50.1, -48.7], [0.5, 67, -0.5], [1.5, 67, -0.5]):
+                    sim.push_event("death", pos=pos)
+                rt.tick_once()
+                drop = rt.bb.get("active_corpse_drop")
+                self.assertEqual(drop["pos"], [68.5, 50.1, -48.7])
+                self.assertCountEqual(drop["key_items"], ["bucket", "iron_pickaxe"])
+                self.assertGreater(drop["deferred_distance"], 24)
+                marks = db.list_landmarks("overworld", kind="death_drop")
+                self.assertCountEqual([tuple(row["pos"]) for row in marks],
+                                      [(68, 50, -49), (0, 67, -1), (1, 67, -1)])
+                observe = client.observe_tick_bundle
+                def loading_bundle(**kwargs):
+                    bundle = observe(**kwargs)
+                    bundle["status"]["ready"] = False
+                    return bundle
+                with patch.object(client, "observe_tick_bundle", side_effect=loading_bundle):
+                    for _ in range(8):
+                        rt.tick_once()
+                        self.assertEqual(rt.bb.last_action_outcome, "waiting_for_world")
+                        self.assertEqual(rt.bb.writes_this_tick, 0)
+                sim.push_event("death", pos=drop["pos"])
+                rt.tick_once()
+                self.assertIsNone(rt.bb.get("active_corpse_drop"))
+            finally:
+                client.close()
+                db.close()
+
     def test_observe_node_filters_early_and_lava_deaths_and_tracks_loaded_timer(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.give("wooden_pickaxe", 1)

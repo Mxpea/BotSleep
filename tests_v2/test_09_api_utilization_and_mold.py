@@ -13,7 +13,7 @@ from v2.bt.watchdog import LoopWatchdogNode
 from v2.gateway import VirtualWorldGateway
 from v2.gateway.multihop_navigator import MultiHopNavigator
 from v2.kernel import APIError, MinecraftAgentClient, PendingTransactionJournal, UnifiedWorldDB
-from v2.primitives import DigCollectPrimitive, NavigatePrimitive, PlaceBuildPrimitive, PrimitiveContext
+from v2.primitives import DigCollectPrimitive, FluidPrimitive, NavigatePrimitive, PlaceBuildPrimitive, PrimitiveContext
 from v2.tasks import EnterNetherTask, TaskCatalogue
 
 
@@ -241,6 +241,89 @@ class TestApiUtilizationAndMold(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_pour_from_reachable_runoff_uses_actual_eye_ray(self) -> None:
+        pos = (4.9, 65.0, 0.8)
+        target = (3, 65, -2)
+        sim = VirtualMcApiServer(spawn_pos=pos)
+        sim.fill(-4, 64, -8, 12, 64, 8, "stone")
+        sim.set_block(4, 65, 0, "water", properties={"level": "4"})
+        with VirtualMcHttpServer(sim) as srv:
+            client = MinecraftAgentClient(srv.base_url, "RunoffBot", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client)
+                plan = gw.plan_liquid_interaction("overworld", target, pos, mode="pour")
+                self.assertEqual((plan.status, plan.stand_pos), ("READY", (4, 65, 0)))
+                sim.set_block(4, 65, -1, "stone")
+                gw.invalidate_unknown_radius("overworld", (4, 65, -1), radius=0)
+                blocked = gw.plan_liquid_interaction("overworld", target, pos, mode="pour")
+                self.assertNotEqual(blocked.stand_pos, (4, 65, 0))
+            finally:
+                client.close()
+
+    def test_reclaim_quench_source_from_runoff_filters_intervening_sources(self) -> None:
+        pos = (4.6, 65.1, 3.8)
+        target = (2, 66, 2)
+        sim = VirtualMcApiServer(spawn_pos=pos)
+        sim.fill(-4, 64, -4, 9, 64, 9, "stone")
+        sim.set_block(2, 65, 2, "cobblestone")
+        sim.set_block(*target, "water")
+        sim.set_block(4, 65, 3, "water", properties={"level": "4"})
+        sim.set_block(3, 66, 2, "water", properties={"level": "2"})
+        with VirtualMcHttpServer(sim) as srv:
+            client = MinecraftAgentClient(srv.base_url, "QuenchBot", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client)
+                plan = gw.plan_liquid_interaction("overworld", target, pos)
+                self.assertEqual((plan.status, plan.stand_pos), ("READY", (4, 65, 3)))
+                sim.give("bucket", 1)
+                receipt = client.interact(pos=list(target), item="bucket")["result"]
+                self.assertEqual(receipt["gained"], {"water_bucket": 1})
+                sim.set_block(*target, "water")
+                sim.set_block(3, 66, 2, "water", properties={"level": "0"})
+                gw.invalidate_unknown_radius("overworld", (3, 66, 2), radius=0)
+                blocked = gw.plan_liquid_interaction("overworld", target, pos)
+                self.assertNotEqual(blocked.stand_pos, (4, 65, 3))
+            finally:
+                client.close()
+
+    def test_lava_pour_keeps_server_obsidian_and_rechecks_partial_receipt(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 65.0, 0.5))
+        sim.fill(-3, 64, -3, 5, 64, 5, "stone")
+        target = (2, 65, 0)
+        sim.set_block(2, 65, 1, "water")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "CastBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "CastBot", "pw")
+            try:
+                client.login()
+                gateway = VirtualWorldGateway(client, db=db)
+                fluid = FluidPrimitive(PrimitiveContext(gateway, PendingTransactionJournal(db)))
+                interact = client.interact
+                for report_after in (True, False):
+                    with self.subTest(report_after=report_after):
+                        sim.set_block(*target, "air")
+                        sim.give("lava_bucket", 1)
+                        gateway.invalidate_unknown_radius("overworld", target)
+                        bb = Blackboard()
+                        _sync_bb(bb, sim)
+
+                        def cast(**kwargs):
+                            response = interact(**kwargs)
+                            if report_after:
+                                response["result"].update(target=list(target), after=sim.block_name(*target))
+                            return response
+
+                        with patch.object(client, "interact", side_effect=cast):
+                            out = fluid.pour_liquid(bb, target, bucket_item="lava_bucket")
+                        self.assertEqual((out.status, bb.writes_this_tick), ("OK", 1))
+                        self.assertEqual(gateway.peek_block("overworld", target).must_reverify, not report_after)
+                        self.assertEqual(gateway.get_block("overworld", target).name, "obsidian")
+            finally:
+                client.close()
+                db.close()
+
     def test_multihop_bridges_go_near_deadband_without_noop_stall(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(201.7, 64.0, 205.5))
         sim.fill(198, 63, 202, 206, 63, 208, "stone")
@@ -308,6 +391,49 @@ class TestApiUtilizationAndMold(unittest.TestCase):
                     wd.update(bb)
                     self.assertFalse(bool(bb.get("watchdog_stalled")))
                     self.assertFalse(bool(bb.get("unstuck_needed")))
+            finally:
+                client.close()
+                db.close()
+
+    def test_lower_upright_protects_doorway_and_existing_obstruction_requires_a_pick(self) -> None:
+        anchor = (0, 64, 0)
+        sim = VirtualMcApiServer(spawn_pos=(1.5, 64.0, 2.5))
+        sim.fill(-4, 63, -4, 4, 63, 4, "stone")
+        sim.give("flint_and_steel", 1)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DoorwayBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DoorwayBot", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                task = EnterNetherTask(PrimitiveContext(gw, PendingTransactionJournal(db)), TaskCatalogue())
+                task._portal_anchor = anchor
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                for axis, target, quench, doorway in (
+                    ("x", (2, 64, 0), (2, 64, 1), (1, 64, 0)),
+                    ("z", (0, 64, 2), (1, 64, 2), (0, 64, 1)),
+                ):
+                    with self.subTest(axis=axis):
+                        task._portal_axis = axis
+                        self.assertEqual(task._next_mold_cell(bb, anchor, target, quench), doorway)
+                        self.assertIn(doorway, task._quench_exclusions())
+                        self.assertNotIn(quench, task._quench_exclusions())
+                task._portal_axis = "x"
+                for cell in task._frame_cells(anchor) + [(1, 64, 0)]:
+                    sim.set_block(*cell, "obsidian")
+                gw.invalidate_unknown_radius("overworld", anchor, 8)
+                task._portal_complete_unlit = True
+                with patch.object(task._dig, "dig_block") as dig:
+                    self.assertEqual(task.tick(bb), "RUNNING")
+                    self.assertEqual(task._active_child.name, "acquire:diamond_pickaxex1")
+                    dig.assert_not_called()
+                    # The miner can leave the worksite to collect the pick.
+                    bb.status["pos"] = [60.5, 12, 0.5]
+                    with patch.object(task._active_child, "tick", return_value="RUNNING") as gather:
+                        task.tick(bb)
+                        gather.assert_called_once_with(bb)
             finally:
                 client.close()
                 db.close()

@@ -19,12 +19,16 @@ from v2.domain import (
     AIR_BLOCKS,
     Coord3,
     HAZARD_BLOCKS,
+    HOSTILE_MOBS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     PASS_THROUGH_BLOCKS,
+    RANGED_MOBS,
+    STABLE_ROCK_BLOCKS,
     WATER_BLOCKS,
     block_coord,
     dist2_xz,
+    surface_waypoint,
     dist3,
 )
 from v2.primitives.base import PrimitiveContext
@@ -32,11 +36,11 @@ from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.fluid import FluidPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
-from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier
+from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, convertible_planks
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
-from v2.tasks.mining import deep_mining_ready
-from v2.tasks.surface import is_underground, load_anchor_landmark
+from v2.tasks.mining import ApproachPortalWorksiteTask, _pickaxe_effective_durability, deep_mining_ready
+from v2.tasks.surface import is_underground, load_anchor_landmark, save_anchor_landmark
 
 
 class EnterNetherTask(Task):
@@ -69,10 +73,15 @@ class EnterNetherTask(Task):
         self._fluid = FluidPrimitive(ctx)
         self._place = PlaceBuildPrimitive(ctx)
         self._portal_anchor: Optional[Coord3] = None
+        self._excavated_worksite: Optional[Coord3] = None
+        self._gallery_memory_loaded = False
         self._portal_axis: str = "x"
         self._portal_complete_unlit: bool = False
+        self._weapon_prep_steps = 0
+        self._shield_prep_failed = False
         self._parked_water_pos: Optional[Coord3] = None
         self._quench_water_pos: Optional[Coord3] = None
+        self._quench_reclaimed_at = float("-inf")
         self._water_pit_pos: Optional[Coord3] = None
         self._search_origin: Optional[Tuple[float, float, float]] = None
         self._surface_sector_idx: int = 0
@@ -326,7 +335,7 @@ class EnterNetherTask(Task):
         return (mx, base_y, mz)
 
     def _next_mold_cell(self, bb: Blackboard, anchor: Coord3, target_cell: Coord3, quench_cell: Coord3) -> Optional[Coord3]:
-        """Return ONE missing cobblestone side-mold containment block for upper layers (y>=ay+1) or uneven drop-offs."""
+        """Find a missing mold block that protects the doorway or contains an exposed edge."""
         tx, ty, tz = target_cell
         _ax, ay, _az = anchor
         qx, qy, qz = quench_cell
@@ -352,9 +361,9 @@ class EnterNetherTask(Task):
         if qsup is None or qsup.name in NON_SOLID_BLOCKS:
             return self._lowest_unfilled_in_column(bb, quench_support, ay - 1)
 
-        # 2) Ensure containment walls on all upper layers (y >= ay+1) OR anywhere a side has a drop-off on uneven terrain!
         is_upper = ty >= ay + 1
-        frame_set = set(self._frame_cells(anchor))
+        frame_set = set(self._frame_cells(anchor, self._portal_axis))
+        doorway = set(self._interior_cells(anchor, self._portal_axis))
         for s in side_cells:
             if s == quench_cell or s == target_cell or s in frame_set:
                 continue
@@ -363,15 +372,21 @@ class EnterNetherTask(Task):
                 continue  # already solid (obsidian, cobblestone, terrain)
             s_below = fetched.get((s[0], s[1] - 1, s[2]))
             has_dropoff = s_below is None or s_below.name in NON_SOLID_BLOCKS
-            if is_upper or has_dropoff:
+            if is_upper or has_dropoff or s in doorway:
                 return self._lowest_unfilled_in_column(bb, s, ay - 1)
 
         return None
 
+    def _quench_exclusions(self) -> Set[Coord3]:
+        if self._portal_anchor is None:
+            return set()
+        return set(self._frame_cells(self._portal_anchor, self._portal_axis)
+                   + self._interior_cells(self._portal_anchor, self._portal_axis))
+
     def _pick_quench_cell(self, bb: Blackboard, target: Coord3) -> Tuple[Optional[Coord3], Optional[Coord3]]:
         """Choose an adjacent air/water/lava cell (preferring active quench or +Z outside frame) with clear pour LOS."""
         tx, ty, tz = target
-        reserved = set(self._frame_cells(self._portal_anchor)) if self._portal_anchor else set()
+        reserved = self._quench_exclusions()
         candidates: List[Coord3] = [
             c for c in (
                 (tx, ty, tz + 1),
@@ -420,7 +435,7 @@ class EnterNetherTask(Task):
     def _find_removable_quench_blocker(self, bb: Blackboard, target: Coord3) -> Optional[Coord3]:
         """If all non-frame sides around target are solid (e.g. old mold cobblestone), pick one safe block to dig open."""
         tx, ty, tz = target
-        reserved = set(self._frame_cells(self._portal_anchor)) if self._portal_anchor else set()
+        reserved = self._quench_exclusions()
         candidates: List[Coord3] = [
             c for c in ((tx, ty, tz + 1), (tx - 1, ty, tz), (tx + 1, ty, tz), (tx, ty, tz - 1))
             if c not in reserved
@@ -737,7 +752,14 @@ class EnterNetherTask(Task):
             return None
 
         tol = 3.0 if entering_mouth else 16.0
-        n_out = self._nav.step_to(bb, (target[0] + 0.5, float(target[1]), target[2] + 0.5), tolerance=tol)
+        destination = (target[0] + 0.5, float(target[1]), target[2] + 0.5)
+        surface_hop = fy >= 58 and bb.health <= 10 and dist2_xz(bb.pos, destination) > 16
+        if surface_hop:
+            destination = surface_waypoint(bb.pos, destination, 8)
+            tol = 1.5
+        n_out = self._nav.step_to(bb, destination, tolerance=tol, xz_only=surface_hop)
+        if surface_hop and n_out.status == "OK":
+            return "RUNNING"
         if n_out.status == "UNKNOWN":
             return "UNKNOWN"
         if n_out.status == "OK":
@@ -854,6 +876,80 @@ class EnterNetherTask(Task):
         out.sort(key=lambda c: dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)))
         return out
 
+    def _approach_work_stair(self, bb: Blackboard, anchor: Coord3, target: Coord3, *, returning: bool = False) -> Optional[str]:
+        """Return through the gallery to a dry, reachable work step before casting or placing a mold."""
+        if self._excavated_worksite != anchor and (returning or dist3(bb.pos, target) <= 4.5):
+            return None
+        ax, ay, az = anchor
+        fx, fy, fz = block_coord(bb.pos)
+        width, depth = (fz - az, fx - ax) if self._portal_axis == "z" else (fx - ax, fz - az)
+        if returning and -1 <= width <= 2 and 1 <= depth <= 3 and ay - 1 <= fy <= ay + 3:
+            # The bucket primitive owns the last few steps to its sight line,
+            # including swimming through water spilling off the upper mold.
+            return None
+        columns = [(ax + w, az + 2) if self._portal_axis == "x" else (ax + 2, az + w) for w in (-1, 0, 1, 2)]
+        cells = [(x, y, z) for x, z in columns for y in range(ay - 1, ay + 4)]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells, max_age=3.0)
+        aim = (target[0] + .5, float(target[1]), target[2] + .5)
+        stands = []
+        for x, z in columns:
+            for y in range(ay, ay + 3):
+                foot, head = (x, y, z), (x, y + 1, z)
+                floor = blocks.get((x, y - 1, z))
+                if (target in (foot, head) or floor is None or floor.name in NON_SOLID_BLOCKS | HAZARD_BLOCKS
+                        or any(not blocks.get(c) or blocks[c].name not in AIR_BLOCKS for c in (foot, head))):
+                    continue
+                dest = (x + .5, float(y), z + .5)
+                reach = dist3((x + .5, y + 1.62, z + .5), aim)
+                if reach > 4.35 or self.ctx.gateway.unreachable.is_edge_blocked(bb.dimension, block_coord(bb.pos), foot):
+                    continue
+                if block_coord(bb.pos) == foot:
+                    return None
+                stands.append((dist3(bb.pos, dest), reach, dest))
+        if not stands:
+            return None
+        destination = min(stands)[2]
+        out = self._nav.step_to(bb, destination, tolerance=.45, prefer_3d=dist3(bb.pos, destination) > 5,
+                                avoid_block_breaking=lambda _: True)
+        if out.status == "FAILED_LOCAL" and out.reason in {"timeout", "no_3d_path", "path_not_found", "stalled_no_displacement"}:
+            self.ctx.gateway.unreachable.record_blocked_edge(bb.dimension, block_coord(bb.pos), block_coord(destination))
+            return "RUNNING"
+        return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
+
+    def _enter_excavated_portal(self, bb: Blackboard, portal_cells: Set[Coord3]) -> Optional[str]:
+        """Cross the casting trench from the working side of a verified lit frame."""
+        anchor = self._excavated_worksite
+        if anchor is None or self._portal_anchor != anchor or anchor not in portal_cells:
+            return None
+        ax, ay, az = anchor
+        nx, nz = (1, 0) if self._portal_axis == "z" else (0, 1)
+        bottom = [c for c in self._interior_cells(anchor, self._portal_axis) if c[1] == ay and c in portal_cells]
+        px, _, pz = min(bottom, key=lambda c: dist3(bb.pos, (c[0] + nx + .5, ay, c[2] + nz + .5)))
+        x, z = px + nx, pz + nz
+        floor = (x, ay - 1, z)
+        doorway = [(x, ay + dy, z) for dy in (0, 1, 2)]
+        blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, [floor, *doorway], max_age=1.0)
+        if any(blocks.get(c) is None for c in [floor, *doorway]):
+            return None
+        if blocks[floor].name in AIR_BLOCKS | WATER_BLOCKS:
+            return self._place_block_safe(bb, anchor, floor, allow_dirt=True)
+        if blocks[floor].name in NON_SOLID_BLOCKS | HAZARD_BLOCKS:
+            return None
+        for c in doorway:
+            if blocks[c].name in STABLE_ROCK_BLOCKS | {"cobblestone", "cobbled_deepslate", "dirt"}:
+                out = self._dig.dig_block(bb, c, collect=False)
+                return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
+            if blocks[c].name not in AIR_BLOCKS:
+                return None
+        if block_coord(bb.pos) != (x, ay, z):
+            out = self._nav.step_to(bb, (x + .5, float(ay), z + .5), tolerance=.4, prefer_3d=True,
+                                    avoid_block_breaking=lambda _: True)
+        else:
+            yaw = math.atan2(bb.pos[0] - px - .5, bb.pos[2] - pz - .5)
+            action = {"forward": True, "yaw": yaw, "ms": 320, "wait": True}
+            out = self.ctx.execute_write(bb, "control", action, lambda: self.ctx.client.control(**action))
+        return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
+
     def _place_block_safe(self, bb: Blackboard, anchor: Coord3, cell: Coord3, *, allow_dirt: bool = False) -> str:
         """Place cobblestone/cobbled_deepslate (or dirt for non-lava work stair if requested), acquiring cobblestone batch if empty."""
         inv = bb.inventory_counts
@@ -867,7 +963,12 @@ class EnterNetherTask(Task):
         else:
             item = "cobbled_deepslate"
         fx, fy, fz = block_coord(bb.pos)
-        if cell in {(fx, fy, fz), (fx, fy + 1, fz)}:
+        occupying = cell in {(fx, fy, fz), (fx, fy + 1, fz)}
+        if cell[1] >= anchor[1] + 1 or occupying:
+            approach = self._approach_work_stair(bb, anchor, cell)
+            if approach is not None:
+                return approach
+        if occupying:
             out = self._nav.step_to(bb, (cell[0] + 0.5, float(fy), cell[2] + 2.5), tolerance=0.5, xz_only=True)
             return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
         nbs = [
@@ -888,12 +989,28 @@ class EnterNetherTask(Task):
         if bb.dimension == "the_nether":
             return "COMPLETED"
 
-        # If currently running a cobblestone batch acquisition child, finish the batch cleanly and clear it once done!
-        if self._active_child is not None and self._active_child.name.startswith("acquire:cobblestone"):
+        # A material trip may travel well beyond the portal's work radius.
+        if isinstance(self._active_child, AcquireItemTask) and (
+            self._active_child.item == "cobblestone" or
+            (self._portal_complete_unlit and self._active_child.item == "diamond_pickaxe")
+        ):
             if self._active_child.is_finished(bb):
                 self._clear_child(bb)
             else:
                 return self.run_child(bb, self._active_child)
+
+        if not self._gallery_memory_loaded:
+            load_anchor_landmark(self.ctx.gateway.db, bb, "last_portal_gallery", "portal_gallery", writer=self.name)
+            self._gallery_memory_loaded = True
+        old_gallery = bb.get("last_portal_gallery")
+        if self._portal_anchor is None and old_gallery and dist3(bb.pos, old_gallery) <= 20:
+            # Only a locally excavated X-axis site has this landmark. Confirm its
+            # bottom beam before choosing it over another portal after a restart.
+            foot = self._frame_cells(old_gallery)
+            blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, foot, max_age=3)
+            if blocks.get(foot[0]) and blocks[foot[0]].name == "obsidian":
+                self._portal_anchor = self._excavated_worksite = old_gallery
+                self._portal_complete_unlit = all(blocks.get(c) and blocks[c].name == "obsidian" for c in foot)
 
         # 1) If a lit nether_portal already exists nearby -> clear any cobblestone mold blocking its doorway and step in!
         portals = self.ctx.gateway.scan_blocks(bb.dimension, ["nether_portal"], radius=48, limit=12)
@@ -919,6 +1036,9 @@ class EnterNetherTask(Task):
                 bb.last_action_outcome = "nether_portal_waiting"
                 return "RUNNING"
             self._portal_wait_ticks = 0
+            entrance = self._enter_excavated_portal(bb, portal_cells)
+            if entrance is not None:
+                return entrance
 
             portals.sort(key=lambda r: (r["pos"][1], dist3(bb.pos, (r["pos"][0] + 0.5, r["pos"][1] + 0.5, r["pos"][2] + 0.5))))
             ppos = portals[0]["pos"]
@@ -943,6 +1063,8 @@ class EnterNetherTask(Task):
                         return "RUNNING" if dig_out.status in {"OK", "PROGRESSED"} else dig_out.status
             out = self._nav.step_to(bb, (px + 0.5, float(py), pz + 0.5), tolerance=0.3)
             if out.status == "FAILED_LOCAL":
+                if bb.writes_this_tick:
+                    return "RUNNING"
                 # Dig any remaining doorway block if 3D pathfinding failed after obsidian completion
                 for c in door_cells:
                     ent = self.ctx.gateway.get_block(bb.dimension, c, max_age=1.0)
@@ -964,12 +1086,71 @@ class EnterNetherTask(Task):
 
         # 2) Ensure speedrun portal kit: flint_and_steel always; pickaxe/bucket only if casting needed
         inv = bb.inventory_counts
+        preparing_shield = isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "shield"
+        spare_iron = inv.get("iron_ingot", 0) or (
+            inv.get("raw_iron", 0) and (inv.get("coal", 0) or inv.get("charcoal", 0))
+            and (inv.get("furnace", 0) or inv.get("cobblestone", 0) >= 8)
+        )
+        archer_on_route = (inv.get("lava_bucket") and (inv.get("water_bucket") or inv.get("bucket"))
+                           and inv.get("iron_ingot", 0) >= 2 and any(
+                               e.get("name") in RANGED_MOBS and isinstance(e.get("pos"), (list, tuple))
+                               and len(e["pos"]) == 3 and abs(e["pos"][1] - bb.pos[1]) <= 6
+                               and dist3(bb.pos, e["pos"]) <= 24 for e in bb.entities))
+        needs_shield = archer_on_route or (bb.health <= 8 and inv.get("water_bucket") and inv.get("flint_and_steel"))
+        if (not self._portal_complete_unlit and not self._shield_prep_failed and not bb.shield_equipped
+                and (preparing_shield or (needs_shield and not inv.get("shield") and inv.get("crafting_table")
+                     and spare_iron and convertible_planks(inv) >= 6))):
+            result = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "shield", 1))
+            if result in {"RUNNING", "UNKNOWN"}:
+                return result
+            self._shield_prep_failed = True
+            self._clear_child(bb)
+            if bb.writes_this_tick:
+                return "RUNNING"
+        preparing_sword = isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "stone_sword"
+        if (
+            not self._portal_complete_unlit and bb.pos[1] < 54 and self._weapon_prep_steps < 6
+            and (preparing_sword or (
+                inv.get("crafting_table", 0) and inv.get("cobblestone", 0) >= 2 and inv.get("stick", 0)
+                and not any(qty > 0 and item.endswith(("_sword", "_axe")) for item, qty in inv.items())
+                and any(
+                    mob.get("name") in HOSTILE_MOBS and isinstance(mob.get("pos"), list) and len(mob["pos"]) == 3
+                    and abs(mob["pos"][1] - bb.pos[1]) <= 5 and dist3(bb.pos, mob["pos"]) <= 24
+                    for mob in bb.entities
+                )
+            ))
+        ):
+            self._weapon_prep_steps += 1
+            res = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_sword", 1))
+            if res in {"UNKNOWN", "RUNNING"}:
+                return res
+            self._weapon_prep_steps = 6
+            if bb.writes_this_tick:
+                return "RUNNING"
+        if not self._portal_complete_unlit and bb.pos[1] < 54:
+            making_pick = isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "diamond_pickaxe"
+            if making_pick and inv.get("diamond_pickaxe", 0):
+                return self.run_child(bb, self._active_child)
+            if (inv.get("diamond", 0) >= 3 and not _has_pickaxe_tier(inv, "diamond_pickaxe")
+                    and _pickaxe_effective_durability(bb, "iron_pickaxe") < 35):
+                planks_needed = (0 if inv.get("crafting_table") or making_pick else 4) + (0 if inv.get("stick", 0) >= 2 else 2)
+                if convertible_planks(inv) >= planks_needed:
+                    return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "diamond_pickaxe", 1))
+        has_any_bucket = any(inv.get(item, 0) for item in ("bucket", "water_bucket", "lava_bucket"))
+        if (not self._portal_complete_unlit and self._portal_anchor is None
+                and inv.get("lava_bucket") and inv.get("bucket") and not inv.get("water_bucket")):
+            return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "water_bucket", 1))
         if inv.get("flint_and_steel", 0) < 1:
+            # Mine and smelt the three bucket ingots and one ignition ingot in the same trip.
+            if not self._portal_complete_unlit and not has_any_bucket and _has_pickaxe_tier(inv, "stone_pickaxe"):
+                finishing_iron = isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "iron_ingot"
+                if inv.get("iron_ingot", 0) < 4 or finishing_iron:
+                    return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "iron_ingot", 4))
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "flint_and_steel", 1))
         if not self._portal_complete_unlit:
-            if not _has_pickaxe_tier(inv, "iron_pickaxe"):
-                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "iron_pickaxe", 1))
-            has_any_bucket = (inv.get("water_bucket", 0) + inv.get("lava_bucket", 0) + inv.get("bucket", 0)) >= 1
+            # Stone mines the iron for the bucket and clears the casting mold.
+            if not _has_pickaxe_tier(inv, "stone_pickaxe"):
+                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_pickaxe", 1))
             if not has_any_bucket:
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "water_bucket", 1))
             if inv.get("water_bucket", 0) < 1 and inv.get("lava_bucket", 0) < 1 and self._portal_anchor is None:
@@ -1039,7 +1220,10 @@ class EnterNetherTask(Task):
             for ic in interior:
                 ient = fetched.get(ic)
                 if ient is not None and ient.name not in (AIR_BLOCKS | {"fire", "nether_portal"}):
-                    out = self._dig.dig_block(bb, ic, collect=True)
+                    if ient.name == "obsidian" and not _has_pickaxe_tier(inv, "diamond_pickaxe"):
+                        self._portal_complete_unlit = True
+                        return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "diamond_pickaxe", 1))
+                    out = self._dig.dig_block(bb, ic, collect=self._excavated_worksite != anchor)
                     return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
             # Frame complete & interior clear! Ignite bottom obsidian with flint_and_steel!
             out = self._fluid.ignite(bb, (anchor[0], anchor[1] - 1, anchor[2]))
@@ -1058,6 +1242,10 @@ class EnterNetherTask(Task):
             return out.status
 
         target_cell = missing_frame[0]
+        if inv.get("lava_bucket"):
+            approach = self._approach_work_stair(bb, anchor, target_cell, returning=True)
+            if approach is not None:
+                return approach
         if inv.get("obsidian", 0) > 0:
             out = self._place.place_at(bb, "obsidian", target_cell)
             return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
@@ -1065,7 +1253,24 @@ class EnterNetherTask(Task):
         cur_ent = fetched.get(target_cell)
         # 6a) If target_cell holds uneven terrain or a temporary cobblestone mold block from an adjacent cell, dig it!
         if cur_ent is not None and cur_ent.name not in (AIR_BLOCKS | {"lava", "water", "obsidian"}):
-            out = self._dig.dig_block(bb, target_cell, collect=True)
+            if isinstance(self._active_child, ApproachPortalWorksiteTask):
+                access = self._active_child
+                result = self.run_child(bb, access)
+                if access.is_finished(bb):
+                    self._excavated_worksite = anchor
+                    if self._portal_axis == "x":
+                        save_anchor_landmark(self.ctx.gateway.db, bb, "last_portal_gallery", "portal_gallery", anchor,
+                                             writer=self.name)
+                return result
+            if (cur_ent.name in STABLE_ROCK_BLOCKS and len(missing_frame) == len(frame)
+                    and bb.pos[1] < 54 and abs(bb.pos[1] - target_cell[1]) <= 5
+                    and 4.5 < dist3(bb.pos, target_cell) <= 18 and is_underground(bb, self.ctx.gateway)):
+                ax, ay, az = anchor
+                stand = (ax, ay, az + 2) if self._portal_axis == "x" else (ax + 2, ay, az)
+                return self.run_child(bb, ApproachPortalWorksiteTask(self.ctx, self.catalogue, stand, target_cell))
+            # Leave excavated rock where it drops instead of walking into the
+            # casting trench immediately before water is released there.
+            out = self._dig.dig_block(bb, target_cell, collect=self._excavated_worksite != anchor)
             return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
 
         # 6a.5) Reclaim leftover quench water ONLY if it is NOT orthogonally adjacent to the current target_cell!
@@ -1090,6 +1295,7 @@ class EnterNetherTask(Task):
                 if out.status in {"OK", "PROGRESSED"}:
                     if out.status == "OK":
                         self._quench_water_pos = None
+                        self._quench_reclaimed_at = time.monotonic()
                     return "RUNNING"
                 if out.status == "UNKNOWN":
                     return "UNKNOWN"
@@ -1159,14 +1365,21 @@ class EnterNetherTask(Task):
         if sup is None or sup.name in NON_SOLID_BLOCKS:
             return self._place_cobble_safe(bb, anchor, self._lowest_unfilled_in_column(bb, support_cell, anchor[1] - 1))
 
-        # 6e) Ensure cobblestone side-mold containment walls (y >= ay+1 or uneven drop-offs) before pouring lava!
+        # Protect the doorway and contain the lava before emptying the bucket.
         preferred_quench = self._quench_water_pos if is_adj_quench and self._quench_water_pos is not None else (target_cell[0], target_cell[1], target_cell[2] + 1)
         mold_cell = self._next_mold_cell(bb, anchor, target_cell, preferred_quench)
         if mold_cell is not None:
             return self._place_cobble_safe(bb, anchor, mold_cell)
 
-        # 6f) Water-First -> Lava-Second casting: park water at quench_cell BEFORE fetching lava so lava casts to obsidian instantly!
-        if inv.get("lava_bucket", 0) < 1:
+        # A second bucket lets the excavated gallery stay dry for the return
+        # trip. Release its cooling water only once the lava is on site.
+        has_lava = bool(inv.get("lava_bucket"))
+        carrying_water = self._excavated_worksite == anchor and bool(inv.get("water_bucket"))
+        # On the top beam, a pre-poured water column submerges both the feet
+        # and head of the only high step. Pour lava into the prepared mold
+        # from the dry step first, then quench through the adjacent cell.
+        pre_quench = has_lava and carrying_water and target_cell[1] < anchor[1] + 3
+        if pre_quench or (not has_lava and not (carrying_water and inv.get("bucket"))):
             quench_cell, need_support = self._pick_quench_cell(bb, target_cell)
             if quench_cell is not None:
                 if need_support is not None:
@@ -1206,6 +1419,7 @@ class EnterNetherTask(Task):
                         self._quench_water_pos = quench_cell
                     return _outcome_status(out)
 
+        if not has_lava:
             if inv.get("bucket", 0) < 1:
                 if inv.get("water_bucket", 0) > 0:
                     pit_mode, water_spot = self._find_or_prepare_water_pit(bb, anchor)
@@ -1224,12 +1438,21 @@ class EnterNetherTask(Task):
                             self._water_pit_pos = water_spot
                     return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "bucket", 1))
+            # Water spreading off an upper mold can briefly follow the miner down
+            # the tunnel even after the source is safely back in its bucket.
+            if (carrying_water and bb.status.get("in_water") and not bb.status.get("submerged")
+                    and time.monotonic() - self._quench_reclaimed_at < 12.0):
+                bb.set("mining_shore_goal", (bb.dimension, bb.active_goal_name), writer=self.name)
+                bb.last_action_outcome = "portal:seeking_dry_lava_bank"
+                return "RUNNING"
             if not lava_sources:
                 bb.last_failure_reason = "lava_pool_exhausted"
                 return "NEEDS_AI"
-            out = self._fluid.pickup_liquid(bb, lava_sources[0])
+            source = self._fluid.choose_lava_source(bb, lava_sources)
+            out = self._fluid.pickup_liquid(bb, source)
             if out.status == "FAILED_LOCAL":
-                # Unreachable tracker blacklisted lava_sources[0]; yield RUNNING next tick to try next lava source!
+                bb.last_action_outcome = f"portal:lava_source_blocked@{source}:{out.reason}"
+                # Another surveyed source may have a different accessible bank.
                 if len(lava_sources) > 1:
                     return "RUNNING"
             return _outcome_status(out)
@@ -1239,6 +1462,8 @@ class EnterNetherTask(Task):
 
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
+        self._quench_reclaimed_at = float("-inf")
+        self._weapon_prep_steps = 0
         self._portal_axis = "x"
         self._portal_complete_unlit = False
         self._lava_cave_exhausted = False
