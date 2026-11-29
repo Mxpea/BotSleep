@@ -145,6 +145,31 @@ class TestCombatSafetyAndEating(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_shielded_miner_faces_the_archer_already_inside_the_burrow(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 52, 0.5))
+        sim.fill(-5, 48, -5, 5, 51, 5, "stone")
+        sim.time_of_day, sim.health, sim.food = 13500, 5.3, 17
+        sim.give("cobblestone", 8)
+        sim.give("shield", 1)
+        sim.offhand_item = "shield"
+        sim.add_entity(320, "skeleton", (0.5, 52, 1.3), kind="hostile")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ShaftArcher", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ShaftArcher", "pass")
+            try:
+                client.login()
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                sim.push_event("hurt", source="arrow", source_entity={"id": 320, "name": "skeleton"})
+                for _ in range(3):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual([ep for ep, _ in sim.write_calls], ["posture", "look", "attack"])
+                self.assertTrue(sim.blocking)
+                self.assertEqual(sim.block_name(0, 51, 0), "stone")
+            finally:
+                client.close()
+                db.close()
+
     def test_equips_highest_damage_weapon_before_striking_excluding_tools(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-8, 63, -8, 8, 63, 8, "stone")

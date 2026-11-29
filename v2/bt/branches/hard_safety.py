@@ -420,6 +420,16 @@ class HardSafetyBranch(Node):
         "bedrock", "obsidian", "crafting_table", "furnace", "chest", "blast_furnace", "smoker", "nether_portal",
     })
 
+    def _raise_shield(self, bb: Blackboard, threat_name: str) -> Status:
+        bb.last_action_outcome = f"safety_shield_raise:{threat_name}"
+        status, _, ok = self._write_action(
+            bb, "posture", {"sneak": False, "shield": True, "jump": False},
+            lambda: self.gateway.client.posture(sneak=False, shield=True, jump=False),
+        )
+        if ok:
+            self._shield_raised = True
+        return status
+
     def _lower_shield(self, bb: Blackboard) -> Status:
         self._shield_raised = False
         bb.last_action_outcome = "safety_shield_lower"
@@ -1105,6 +1115,27 @@ class HardSafetyBranch(Node):
         # 4) Actionable nearby hostile threat (hysteresis + night burrow + safe eating + shield + combat/retreat)
         threat = self._find_actionable_threat(bb, recently_hurt=recently_hurt)
 
+        if (threat is not None and bb.health <= 10 and bb.shield_equipped
+                and threat.get("name") in {"skeleton", "stray", "bogged", "pillager"}
+                and dist3(bb.pos, threat["pos"]) <= 3 and not self._is_los_occluded(bb, threat["pos"])):
+            # A shooter sharing the shaft follows each downward dig into the player's cell.
+            self._burrow_origin = None
+            self._burrow_deep = False
+            self._burrow_settle_stalls = 0
+            name = str(threat["name"])
+            if not st.get("blocking", self._shield_raised):
+                return self._raise_shield(bb, name)
+            tx, ty, tz = threat["pos"]
+            facing = math.atan2(bb.pos[0] - tx, bb.pos[2] - tz)
+            if math.cos(facing - float(st.get("yaw") or 0)) < 0.7:
+                bb.last_action_outcome = f"safety_face_shooter:{name}"
+                result, _, _ = self._write_action(
+                    bb, "look", {"x": tx, "y": ty + 1.4, "z": tz},
+                    lambda: self.gateway.client.look_at(tx, ty + 1.4, tz),
+                )
+                return result
+            return self._strike_with_best_weapon(bb, threat, name, max_hits=1)
+
         if (threat is not None and recently_hurt and bb.health <= 12 and self._burrow_origin is None
                 and not st.get("in_water") and st.get("on_ground", True) and self._last_all_near[0][0] <= 6
                 and not self._has_shield(bb) and not self._has_melee_weapon(bb.inventory_counts)):
@@ -1238,14 +1269,7 @@ class HardSafetyBranch(Node):
         # Raise shield via posture(shield=True) against ranged mobs, creepers, or low-HP melee threats
         wants_shield = (tname in RANGED_MOBS or tname == "creeper" or bb.health < 12.0) and self._has_shield(bb)
         if wants_shield and not bool(st.get("blocking", False)) and not self._shield_raised:
-            bb.last_action_outcome = f"safety_shield_raise:{tname}"
-            status_ret, _, ok = self._write_action(
-                bb, "posture", {"sneak": False, "shield": True, "jump": False},
-                lambda: self.gateway.client.posture(sneak=False, shield=True, jump=False),
-            )
-            if ok:
-                self._shield_raised = True
-            return status_ret
+            return self._raise_shield(bb, tname)
 
         # Terrain-aware retreat via Pathfinder3D
         rx, ry, rz, found_path = self._select_terrain_retreat_target(bb, threat, d, urgent_melee=urgent_melee)
