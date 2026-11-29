@@ -23,7 +23,7 @@ _LATERAL_YAW_OFFSETS: Tuple[float, ...] = (
 
 @dataclass(frozen=True)
 class SwimStepResult:
-    status: str  # "SWAM" | "SURFACED" | "UNKNOWN" | "FAILED"
+    status: str  # "SWAM" | "SURFACING" | "SURFACED" | "UNKNOWN" | "FAILED"
     reason: str = ""
     details: Dict[str, Any] | None = None
 
@@ -55,6 +55,7 @@ class SurfaceSwimExecutor:
         status: Dict[str, Any],
         *,
         yaw_offset_rad: Optional[float] = None,
+        sustained_ascent: bool = False,
     ) -> SwimStepResult:
         """Issue one bounded jump+forward swim pulse (or vertical surface-only if low oxygen)."""
         pos = status.get("pos") or [0.0, 64.0, 0.0]
@@ -88,11 +89,12 @@ class SurfaceSwimExecutor:
             yaw = math.atan2(math.sin(yaw + offset), math.cos(yaw + offset))
             lateral_deflected = True
 
-        payload = {"forward": forward, "jump": True, "sprint": False, "yaw": round(yaw, 3), "ms": self.pulse_ms, "stop_on": ["death"]}
+        pulse_ms = max(1500, self.pulse_ms) if sustained_ascent and not forward else self.pulse_ms
+        payload = {"forward": forward, "jump": True, "sprint": False, "yaw": round(yaw, 3), "ms": pulse_ms, "stop_on": ["death"]}
         tx_id = self.journal.begin_write("control", payload, dimension=dim, pos=pos)
         try:
             res = self.client.control(
-                forward=forward, jump=True, sprint=False, yaw=yaw, ms=self.pulse_ms, wait=True, stop_on=["death"]
+                forward=forward, jump=True, sprint=False, yaw=yaw, ms=pulse_ms, wait=True, stop_on=["death"]
             )
         except APIError as err:
             if err.details.get("action_state") == "unknown":
@@ -105,4 +107,7 @@ class SurfaceSwimExecutor:
         details = dict(res.get("result", {}) or {})
         details["yaw"] = round(yaw, 3)
         details["lateral_deflected"] = lateral_deflected
-        return SwimStepResult("SURFACED" if not forward else "SWAM", details=details)
+        if forward:
+            return SwimStepResult("SWAM", details=details)
+        surfaced = details.get("in_water") is False or details.get("submerged") is False
+        return SwimStepResult("SURFACED" if surfaced else "SURFACING", details=details)

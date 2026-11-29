@@ -1193,8 +1193,8 @@ class HardSafetyBranch(Node):
                 escape = self._swim_to_adjacent_air(bb)
                 if escape is not None:
                     return escape
+            fx, fy, fz = block_coord(bb.pos)
             if self._drown_stalls >= 1:
-                fx, fy, fz = block_coord(bb.pos)
                 for dy in (2, 1):
                     c = (fx, fy + dy, fz)
                     ent = self.gateway.get_block(bb.dimension, c, allow_fetch=True)
@@ -1208,7 +1208,11 @@ class HardSafetyBranch(Node):
                             self.gateway.write_through_dig(bb.dimension, c)
                             self._drown_stalls = 0
                         return status_ret
-            res = self._swimmer.swim_step((bb.pos[0], bb.pos[1] + 2.0, bb.pos[2]), st)
+            column = [(fx, fy + dy, fz) for dy in (1, 2, 3, 4)]
+            overhead = self.gateway.prefetch_blocks(bb.dimension, column, max_age=2.0)
+            sustained_ascent = all((entry := overhead.get(c)) is not None and entry.name in AIR_BLOCKS | WATER_BLOCKS
+                                   for c in column)
+            res = self._swimmer.swim_step((bb.pos[0], bb.pos[1] + 2.0, bb.pos[2]), st, sustained_ascent=sustained_ascent)
             bb.writes_this_tick += 1
             if res.status == "UNKNOWN":
                 bb.set("pending_frozen", True, writer=self.name)

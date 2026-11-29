@@ -151,8 +151,13 @@ class TestGatewayL1(unittest.TestCase):
                 st = client.get_status()["result"]
                 self.assertTrue(st["submerged"])
                 res = swim.swim_step((5.0, 64.0, 0.5), st)
-                self.assertEqual(res.status, "SURFACED")
+                self.assertEqual(res.status, "SURFACING")
                 self.assertGreater(sim.pos[1], 62.0)
+                client.control = Mock(return_value={"result": {"in_water": False}})
+                res = swim.swim_step((5.0, 64.0, 0.5), st, sustained_ascent=True)
+                self.assertEqual(res.status, "SURFACED")
+                self.assertGreaterEqual(client.control.call_args.kwargs["ms"], 1500)
+                self.assertFalse(client.control.call_args.kwargs["forward"])
             finally:
                 client.close()
                 db.close()
