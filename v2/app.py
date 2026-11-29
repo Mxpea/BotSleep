@@ -170,7 +170,7 @@ class CompetitionSupervisor:
                     steps += 1
                     self.mining_depths[(dim, item)] = depth, steps
                     self.last_progress_mono = now
-                    if not self.descent_phase_used and steps >= 16:
+                    if steps % 16 == 0 and (self.comp_mgr.unlimited or not self.descent_phase_used):
                         self.descent_phase_used = True
                         self.started_mono = now
                         if self.recorder:

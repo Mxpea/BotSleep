@@ -674,6 +674,27 @@ class TestCompetitionDagAndActions(unittest.TestCase):
         self.assertEqual(sup.started_mono, 55)
         self.assertEqual(sup.start_mono, 0)
 
+    def test_unlimited_miner_earns_time_for_each_new_sixteen_levels_then_times_out_on_a_plateau(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from v2.app import CompetitionSupervisor
+
+        aid = "minecraft:story/form_obsidian"
+        mgr = CompetitionManager(TaskCatalogue(), unlimited=True)
+        self.assertTrue(mgr.select_task(aid)["ok"])
+        sup = CompetitionSupervisor(mgr, start_mono=0)
+        rt = SimpleNamespace(bb=Blackboard(), goal_mount=Mock())
+        for index, y in enumerate(range(76, 21, -1)):
+            rt.bb.begin_tick()
+            rt.bb.set("active_mining_level", (rt.bb.tick_index, "overworld", "raw_iron", y, 16))
+            self.assertIsNone(sup.step(rt, None, now_mono=index * 12))
+        self.assertEqual(sup.started_mono, 48 * 12)
+        self.assertEqual(sup.start_mono, 0)
+        rt.bb.begin_tick()
+        rt.bb.set("active_mining_level", (rt.bb.tick_index, "overworld", "raw_iron", 22, 16))
+        self.assertEqual(sup.step(rt, None, now_mono=1300), "timeout:" + aid)
+        rt.goal_mount.mount.assert_called_once_with(None, rt.bb)
+
     def test_unlimited_surface_return_counts_distinct_grounded_height_records(self) -> None:
         from types import SimpleNamespace
         from unittest.mock import Mock
