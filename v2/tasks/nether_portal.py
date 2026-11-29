@@ -23,6 +23,7 @@ from v2.domain import (
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     PASS_THROUGH_BLOCKS,
+    RANGED_MOBS,
     WATER_BLOCKS,
     block_coord,
     dist2_xz,
@@ -980,9 +981,15 @@ class EnterNetherTask(Task):
             inv.get("raw_iron", 0) and (inv.get("coal", 0) or inv.get("charcoal", 0))
             and (inv.get("furnace", 0) or inv.get("cobblestone", 0) >= 8)
         )
+        archer_on_route = (inv.get("lava_bucket") and (inv.get("water_bucket") or inv.get("bucket"))
+                           and inv.get("iron_ingot", 0) >= 2 and any(
+                               e.get("name") in RANGED_MOBS and isinstance(e.get("pos"), (list, tuple))
+                               and len(e["pos"]) == 3 and abs(e["pos"][1] - bb.pos[1]) <= 6
+                               and dist3(bb.pos, e["pos"]) <= 24 for e in bb.entities))
+        needs_shield = archer_on_route or (bb.health <= 8 and inv.get("water_bucket") and inv.get("flint_and_steel"))
         if (not self._portal_complete_unlit and not self._shield_prep_failed and not bb.shield_equipped
-                and (preparing_shield or (bb.health <= 8 and inv.get("water_bucket") and inv.get("flint_and_steel")
-                     and not inv.get("shield") and inv.get("crafting_table") and spare_iron and convertible_planks(inv) >= 6))):
+                and (preparing_shield or (needs_shield and not inv.get("shield") and inv.get("crafting_table")
+                     and spare_iron and convertible_planks(inv) >= 6))):
             result = self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "shield", 1))
             if result in {"RUNNING", "UNKNOWN"}:
                 return result

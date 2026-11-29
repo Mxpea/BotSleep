@@ -256,6 +256,32 @@ class TestBranchReview(unittest.TestCase):
         self.assertIn("bucket", crafts)
         self.assertNotIn("iron_pickaxe", crafts)
 
+    def test_portal_supplies_reserve_ignition_iron_while_preparing_for_a_visible_archer(self):
+        self.sim.pos = [.5, 72, .5]
+        self.sim.fill(-4, 71, -4, 4, 71, 4, "grass_block")
+        for item in ("bucket", "lava_bucket", "iron_ingot", "crafting_table"):
+            self.sim.give(item, 1)
+        self.sim.give("birch_log", 8)
+        archer = {"name": "skeleton", "pos": [19.5, 75, 5.7]}
+        self.observe()
+        self.bb.entities = [archer]
+        with patch.object(AcquireItemTask, "tick", return_value="RUNNING"):
+            before = EnterNetherTask(self.ctx, self.cat)
+            before.tick(self.bb)
+            self.assertEqual(before._active_child.item, "water_bucket")
+        self.sim.give("iron_ingot", 1)
+        task = EnterNetherTask(self.ctx, self.cat)
+        for _ in range(16):
+            self.observe()
+            self.bb.entities = [archer]
+            task.tick(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.inventory_counts.get("shield"):
+                break
+        self.assertEqual(self.sim.inventory_counts.get("shield"), 1)
+        self.assertEqual(self.sim.inventory_counts.get("iron_ingot"), 1)
+        self.assertEqual(self.sim.inventory_counts.get("lava_bucket"), 1)
+
     def test_carrying_lava_fills_the_spare_bucket_before_leaving_water_for_flint(self):
         self.sim.pos = [0.5, 65, 0.5]
         self.sim.fill(-4, 64, -4, 4, 64, 4, "grass_block")
