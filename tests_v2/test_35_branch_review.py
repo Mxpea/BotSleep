@@ -360,6 +360,25 @@ class TestBranchReview(unittest.TestCase):
         self.assertEqual(self.sim.block_name(0, 67, 1), "air")
         self.assertTrue(all(self.sim.block_name(*cell) == "obsidian" for cell in task._frame_cells(anchor)))
 
+    def test_lit_portal_digs_after_a_read_only_route_failure_and_yields_after_a_failed_move(self):
+        from v2.gateway.multihop_navigator import NavOutcome
+
+        self.sim.pos = [0.5, 63, 3.5]
+        self.sim.fill(-4, 62, -4, 4, 62, 4, "stone")
+        self.sim.set_block(0, 63, 0, "nether_portal")
+        self.sim.set_block(0, 63, 1, "cobblestone")
+        self.sim.give("stone_pickaxe", 1)
+        task = EnterNetherTask(self.ctx, self.cat)
+        for action, expected in (("move_to_fallback_3d", "cobblestone"), ("pathfinder_3d", "air")):
+            with self.subTest(action=action):
+                self.observe()
+                with patch.object(self.ctx.navigator, "step_toward", return_value=NavOutcome(
+                    "BLOCKED", action_taken=action, reason="no_3d_path",
+                )):
+                    self.assertEqual(task.tick(self.bb), "RUNNING")
+                self.assertEqual(self.bb.writes_this_tick, 1)
+                self.assertEqual(self.sim.block_name(0, 63, 1), expected)
+
     def test_portal_makes_bucket_with_stone_spares_after_iron_pick_breaks(self):
         self.sim.pos = [0.5, 65, 0.5]
         self.sim.fill(-4, 64, -4, 4, 64, 4, "grass_block")

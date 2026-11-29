@@ -49,7 +49,7 @@ class NavigatePrimitive:
             avoid_hard_rock_without_pick=avoid_hard_rock_without_pick,
             allow_floor_opening=allow_floor_opening,
         )
-        if out.action_taken != "none":
+        if out.action_taken not in {"none", "pathfinder_3d"}:
             bb.writes_this_tick += 1
         bb.set("fast_tick_once", out.reason == "pillar_jump_launch", writer="navigate")
         bb.last_action_outcome = f"nav:{out.status.lower()}:{out.action_taken}"

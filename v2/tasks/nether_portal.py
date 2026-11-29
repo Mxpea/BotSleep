@@ -1054,6 +1054,8 @@ class EnterNetherTask(Task):
                         return "RUNNING" if dig_out.status in {"OK", "PROGRESSED"} else dig_out.status
             out = self._nav.step_to(bb, (px + 0.5, float(py), pz + 0.5), tolerance=0.3)
             if out.status == "FAILED_LOCAL":
+                if bb.writes_this_tick:
+                    return "RUNNING"
                 # Dig any remaining doorway block if 3D pathfinding failed after obsidian completion
                 for c in door_cells:
                     ent = self.ctx.gateway.get_block(bb.dimension, c, max_age=1.0)
