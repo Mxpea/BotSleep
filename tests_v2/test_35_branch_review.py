@@ -28,6 +28,7 @@ from v2.primitives import PrimitiveContext
 from v2.primitives.base import ActionOutcome
 from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.fluid import FluidPrimitive
+from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.acquire import AcquireItemTask, SmeltItemTask
 from v2.tasks.advancement_actions import CombatAndRangedAdvTask
 from v2.tasks.catalogue import TaskCatalogue
@@ -86,6 +87,23 @@ class TestBranchReview(unittest.TestCase):
         takes = [op for ep, args in self.sim.write_calls if ep == "window/act"
                  for op in args["ops"] if op.get("from") == "output"]
         self.assertEqual(len(takes), 1)
+
+    def test_workstation_placement_tries_new_sites_after_confirmed_server_refusals(self):
+        self.sim.fill(-3, 45, -3, 3, 45, 3, "stone")
+        self.sim.set_block(-2, 46, 0, "torch")
+        self.sim.give("furnace", 1)
+        self.sim.inject_fault("place_failed", "place")
+        self.sim.inject_fault("place_failed", "place")
+        primitive = PlaceBuildPrimitive(self.ctx)
+        with patch.object(self.client, "place_block", wraps=self.client.place_block) as place:
+            for expected in ("PROGRESSED", "PROGRESSED", "OK"):
+                self.observe()
+                self.assertEqual(primitive.place_near_player(self.bb, "furnace").status, expected)
+                self.assertEqual(self.bb.writes_this_tick, 1)
+        self.assertEqual(place.call_args_list[0].args, ("furnace",))
+        self.assertNotEqual(place.call_args_list[1].args, place.call_args_list[2].args)
+        self.assertEqual(self.sim.block_name(*place.call_args_list[2].args[1:]), "furnace")
+        self.assertEqual(self.sim.block_name(-2, 46, 0), "torch")
 
     def _check_partial_batch_harvest(self, *, burning, timeout):
         pos = (1, 46, 0)

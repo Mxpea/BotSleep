@@ -10,6 +10,9 @@ from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
 
 
+_SITE_REJECTIONS = frozenset({"no_support", "no_support_precheck", "blocked_by_self", "occupied", "place_failed"})
+
+
 class PlaceBuildPrimitive:
     def __init__(self, ctx: PrimitiveContext) -> None:
         self.ctx = ctx
@@ -68,7 +71,7 @@ class PlaceBuildPrimitive:
         return out
 
     def place_near_player(self, bb: Blackboard, item: str) -> ActionOutcome:
-        """Use upstream POST /place {item} (1ms autoPlaceSite + auto-sneak) first; fall back to local probing on no_support."""
+        """Try automatic placement, then probe alternative sites after a confirmed site rejection."""
         if bb.inventory_counts.get(item, 0) < 1:
             bb.last_failure_reason = f"place:missing_{item}"
             return ActionOutcome("FAILED_LOCAL", "place", reason=f"missing_{item}")
@@ -80,7 +83,7 @@ class PlaceBuildPrimitive:
         here = (bb.dimension, cur_cell)
         if self._auto_place_failed_at != here:
             self._rejected_sites.clear()
-        # 1) Try upstream 1ms in-memory autoPlaceSite unless it already returned no_support at this exact cell
+        # Try automatic placement once from this position.
         if (
             self._auto_place_failed_at != (bb.dimension, cur_cell)
             and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, cur_cell, "place_auto", min_failures=1)
@@ -104,10 +107,10 @@ class PlaceBuildPrimitive:
                 return out
             if out.status == "UNKNOWN":
                 return out
-            if out.reason in {"no_support", "blocked_by_self", "occupied"}:
+            if out.reason in _SITE_REJECTIONS:
                 self._auto_place_failed_at = (bb.dimension, cur_cell)
                 # Strict Single-Write Macro-Tick: local probe runs on next tick
-                return ActionOutcome("PROGRESSED", "place", reason="auto_place_no_support_fallback")
+                return ActionOutcome("PROGRESSED", "place", reason="try_next_place_site")
             return out
 
         self._auto_place_failed_at = here
@@ -131,7 +134,7 @@ class PlaceBuildPrimitive:
                 b_ent = fetched.get(below)
                 if c_ent is not None and c_ent.name in AIR_BLOCKS and b_ent is not None and b_ent.name not in NON_SOLID_BLOCKS:
                     out = self.place_at(bb, item, cell)
-                    if out.status == "FAILED_LOCAL" and out.reason in {"no_support", "no_support_precheck", "occupied", "blocked_by_self"}:
+                    if out.status == "FAILED_LOCAL" and out.reason in _SITE_REJECTIONS:
                         self._rejected_sites.add(cell)
                         return ActionOutcome("PROGRESSED", "place", reason="try_next_place_site")
                     if out.status == "OK":
