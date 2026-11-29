@@ -31,6 +31,7 @@ from v2.tasks.advancement_actions import CombatAndRangedAdvTask
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
 from v2.tasks.corpse import RecoverDeathDropTask
+from v2.tasks.food import nearby_food_animals
 from v2.tasks.mining import ApproachLavaSourceTask, MineResourceTask
 from v2.tasks.mob_gather import GatherMobDropTask
 from v2.tasks.surface import ReturnToSurfaceTask
@@ -57,6 +58,27 @@ class TestBranchReview(unittest.TestCase):
         self.bb.begin_tick()
         self.bb.status = self.client.get_status()["result"]
         self.bb.inventory_counts = dict(self.sim.inventory_counts)
+
+    def test_wounded_tool_maker_can_reach_seen_food_before_night(self):
+        self.sim.pos = [0.5, 66, 0.5]
+        self.sim.fill(-1, 65, -1, 29, 65, 1, "grass_block")
+        self.sim.health, self.sim.food, self.sim.time_of_day = 4, 16, 9872
+        self.sim.add_entity(67, "chicken", [25.5, 66, 0.5], kind="passive")
+        self.observe()
+        self.bb.entities = [{"id": 67, "name": "chicken", "pos": [25.5, 66, 0.5]}]
+        danger = {"id": 68, "name": "zombie", "pos": [19.5, 66, 0.5]}
+        self.bb.entities.append(danger)
+        self.assertFalse(nearby_food_animals(self.bb))
+        self.bb.entities.pop()
+        task = AcquireItemTask(self.ctx, self.cat, "stone_pickaxe", 1)
+        self.assertEqual(task.tick(self.bb), "RUNNING")
+        self.assertEqual(task._active_child.name, "hunt_food")
+        self.assertEqual(self.bb.writes_this_tick, 1)
+        self.assertGreater(self.sim.pos[0], 0.5)
+        self.sim.time_of_day = 18000
+        self.sim.pos = [0.5, 66, 0.5]
+        self.observe()
+        self.assertFalse(nearby_food_animals(self.bb))
 
     def test_flat_retreat_and_recorded_stairs_skip_failed_edges(self):
         safety = HardSafetyBranch(self.gw, self.ctx.journal)

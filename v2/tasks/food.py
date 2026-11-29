@@ -6,7 +6,7 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import FOOD_ITEMS, PASSIVE_ANIMALS, dist3, needs_food_to_regenerate
+from v2.domain import FOOD_ITEMS, HOSTILE_MOBS, PASSIVE_ANIMALS, dist3, needs_food_to_regenerate
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.combat import CombatPrimitive
 from v2.primitives.navigate import NavigatePrimitive
@@ -21,8 +21,15 @@ def _edible_food_count(counts: Dict[str, int]) -> int:
 def nearby_food_animals(bb: Blackboard, *, radius: Optional[float] = None) -> List[Dict[str, Any]]:
     if radius is None:
         daylight = int(bb.status.get("time_of_day", 1000)) % 24000 < 10000
-        longer_trip = daylight and bb.dimension == "overworld" and bb.pos[1] >= 58 and bb.health >= 10
-        radius = 32.0 if longer_trip and needs_food_to_regenerate(bb.health, bb.food) else 16.0
+        longer_trip = daylight and bb.dimension == "overworld" and bb.pos[1] >= 58 and needs_food_to_regenerate(bb.health, bb.food)
+        if longer_trip and bb.health < 10:
+            longer_trip = not any(
+                (e.get("name") in HOSTILE_MOBS or e.get("type") == "hostile")
+                and isinstance(e.get("pos"), (list, tuple)) and len(e["pos"]) == 3
+                and abs(e["pos"][1] - bb.pos[1]) <= 8 and dist3(bb.pos, e["pos"]) <= 32
+                for e in bb.entities
+            )
+        radius = 32.0 if longer_trip else 16.0
     now = time.time()
     cooldowns = bb.get("failed_combat_entities") or {}
     return [
