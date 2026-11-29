@@ -148,6 +148,9 @@ class CompetitionSupervisor:
             spec = get_advancement_spec(self.active_id)
             if spec and spec.capabilities_req:
                 ready = CompetitionScheduler.owned_capabilities(bb, set()) & spec.capabilities_req
+                if self.active_id == "minecraft:story/enter_the_nether":
+                    ready.update(item for item in ("water_bucket", "lava_bucket", "flint_and_steel", "obsidian")
+                                 if bb.inventory_counts.get(item, 0) > 0)
                 if self.prepared_capabilities is None:
                     self.prepared_capabilities = set(ready)
                 elif ready - self.prepared_capabilities:

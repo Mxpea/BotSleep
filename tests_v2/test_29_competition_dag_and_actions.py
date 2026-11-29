@@ -576,6 +576,35 @@ class TestCompetitionDagAndActions(unittest.TestCase):
         self.assertEqual(sup.started_mono, 610.0)
         self.assertEqual(sup.start_mono, 100.0)
 
+    def test_portal_water_and_lava_each_extend_the_task_once(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from v2.app import CompetitionSupervisor
+
+        mgr = CompetitionManager(TaskCatalogue())
+        target = "minecraft:story/enter_the_nether"
+        mgr.select_task(target)
+        sup = CompetitionSupervisor(mgr, start_mono=0)
+        rt = SimpleNamespace(bb=Blackboard(), goal_mount=Mock())
+        rt.bb.inventory_counts = {"flint_and_steel": 1, "stone_pickaxe": 1, "bucket": 1}
+        sup.step(rt, None, now_mono=0)
+        rt.bb.inventory_counts["cobblestone"] = 8
+        sup.step(rt, None, now_mono=390)
+        rt.bb.inventory_counts["water_bucket"] = 1
+        sup.step(rt, None, now_mono=480)
+        self.assertEqual(sup.started_mono, 480)
+        self.assertIsNone(sup.step(rt, None, now_mono=630))
+        rt.bb.inventory_counts.clear()
+        sup.step(rt, None, now_mono=640)
+        rt.bb.inventory_counts["water_bucket"] = 1
+        sup.step(rt, None, now_mono=680)
+        self.assertEqual(sup.started_mono, 480)
+        rt.bb.inventory_counts["lava_bucket"] = 1
+        sup.step(rt, None, now_mono=750)
+        self.assertEqual(sup.started_mono, 750)
+        self.assertEqual(sup.step(rt, None, now_mono=1400), f"timeout:{target}")
+        self.assertEqual(sup.start_mono, 0)
+
     def test_rebuilding_required_pick_after_death_extends_only_one_task_phase(self) -> None:
         from types import SimpleNamespace
         from v2.app import CompetitionSupervisor
