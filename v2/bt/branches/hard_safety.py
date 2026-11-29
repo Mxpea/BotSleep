@@ -43,6 +43,8 @@ from v2.gateway.world_proxy import VirtualWorldGateway
 from v2.kernel.client import APIError
 from v2.kernel.journal import PendingTransactionJournal
 
+_BOW_MOBS = frozenset({"skeleton", "stray", "bogged", "pillager"})
+
 _WEAPON_BASE_DAMAGE: Dict[str, float] = {
     "netherite_axe": 10.0,
     "diamond_axe": 9.0,
@@ -195,6 +197,21 @@ class HardSafetyBranch(Node):
                 return True
         return False
 
+    def _archer_above_rock_ceiling(self, bb: Blackboard, pos: Sequence[float]) -> bool:
+        """Check the roof above the player and the shot line at two distinct rock layers."""
+        px, py, pz = bb.pos
+        height = pos[1] - py
+        if height < 4 or math.hypot(pos[0] - px, pos[2] - pz) > 6:
+            return False
+        x, y, z = block_coord(bb.pos)
+        cells = set()
+        for layer in (y + 2, y + 3):
+            t = (layer + 0.5 - (py + 1.62)) / height
+            cells.add((x, layer, z))
+            cells.add((math.floor(px + (pos[0] - px) * t), layer, math.floor(pz + (pos[2] - pz) * t)))
+        blocks = self.gateway.prefetch_blocks(bb.dimension, cells, max_age=1.0)
+        return all(blocks.get(c) and blocks[c].name in STABLE_ROCK_BLOCKS for c in cells)
+
     def _burning_with_land_threat(self, bb: Blackboard, recently_hurt: bool) -> bool:
         """Let normal combat or retreat take over after leaving a fire source."""
         if bb.status.get("in_lava") or not self._collect_actionable_threats(bb, self.threat_radius, recently_hurt=recently_hurt):
@@ -246,6 +263,8 @@ class HardSafetyBranch(Node):
             if in_burrow and not hurt:
                 continue
             if not is_ranged and dy >= 3.0 and not hurt:
+                continue
+            if name in _BOW_MOBS and not hurt and self._archer_above_rock_ceiling(bb, epos):
                 continue
             if name == "cave_spider" and py < 0 and bb.dimension == "overworld" and not hurt and self._cave_spider_behind_rock(bb, epos):
                 continue
@@ -1227,7 +1246,7 @@ class HardSafetyBranch(Node):
         # 4) Actionable nearby hostile threat (hysteresis + night burrow + safe eating + shield + combat/retreat)
         threat = self._find_actionable_threat(bb, recently_hurt=recently_hurt)
 
-        archer = threat is not None and threat.get("name") in {"skeleton", "stray", "bogged", "pillager"}
+        archer = threat is not None and threat.get("name") in _BOW_MOBS
         if (archer and bb.health <= 10 and bb.shield_equipped
                 and dist3(bb.pos, threat["pos"]) <= 3 and not self._is_los_occluded(bb, threat["pos"])):
             # A shooter sharing the shaft follows each downward dig into the player's cell.

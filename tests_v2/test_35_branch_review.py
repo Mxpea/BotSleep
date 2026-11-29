@@ -175,6 +175,23 @@ class TestBranchReview(unittest.TestCase):
         self.assertTrue(safety._collect_actionable_threats(self.bb, 12, recently_hurt=False))
         self.assertEqual(self.bb.writes_this_tick, 0)
 
+    def test_overhead_archer_needs_two_intact_rock_layers_and_no_recent_damage(self):
+        self.sim.pos = [0.5, 72, 0.5]
+        self.sim.fill(-2, 74, -2, 2, 75, 2, "diorite")
+        self.observe()
+        safety = HardSafetyBranch(self.gw, self.ctx.journal)
+        shooter = {"id": 12, "name": "skeleton", "pos": [-0.4, 78, -1.7]}
+        lower_archer = {"id": 13, "name": "stray", "pos": [2.2, 73, 0.5]}
+        self.bb.entities = [shooter, lower_archer]
+        threats = safety._collect_actionable_threats(self.bb, 12, recently_hurt=False)
+        self.assertEqual([e["id"] for _, e in threats], [13])
+        self.assertEqual(len(safety._collect_actionable_threats(self.bb, 12, recently_hurt=True)), 2)
+        # The direct roof remains intact, but the upper cell crossed by the arrow is open.
+        self.sim.set_block(0, 75, -1, "air")
+        self.gw.write_through_dig("overworld", (0, 75, -1))
+        self.assertEqual(len(safety._collect_actionable_threats(self.bb, 12, recently_hurt=False)), 2)
+        self.assertEqual(self.bb.writes_this_tick, 0)
+
     def test_portal_makes_bucket_with_stone_spares_after_iron_pick_breaks(self):
         self.sim.pos = [0.5, 65, 0.5]
         self.sim.fill(-4, 64, -4, 4, 64, 4, "grass_block")
