@@ -15,6 +15,7 @@ class PlaceBuildPrimitive:
         self.ctx = ctx
         self._nav = NavigatePrimitive(ctx)
         self._auto_place_failed_at: Optional[tuple[str, Coord3]] = None
+        self._rejected_sites: set[Coord3] = set()
 
     def _has_known_no_support(self, bb: Blackboard, cell: Coord3) -> bool:
         """Return True only when all 6 orthogonal neighbors are known and all are non-solid."""
@@ -76,10 +77,13 @@ class PlaceBuildPrimitive:
             return ActionOutcome("FAILED_LOCAL", "place", reason="in_water_no_support")
 
         cur_cell = block_coord(bb.pos)
+        here = (bb.dimension, cur_cell)
+        if self._auto_place_failed_at != here:
+            self._rejected_sites.clear()
         # 1) Try upstream 1ms in-memory autoPlaceSite unless it already returned no_support at this exact cell
         if (
             self._auto_place_failed_at != (bb.dimension, cur_cell)
-            and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, cur_cell, "place_auto")
+            and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, cur_cell, "place_auto", min_failures=1)
         ):
             out = self.ctx.execute_write(
                 bb,
@@ -100,12 +104,13 @@ class PlaceBuildPrimitive:
                 return out
             if out.status == "UNKNOWN":
                 return out
-            if out.reason == "no_support":
+            if out.reason in {"no_support", "blocked_by_self", "occupied"}:
                 self._auto_place_failed_at = (bb.dimension, cur_cell)
                 # Strict Single-Write Macro-Tick: local probe runs on next tick
                 return ActionOutcome("PROGRESSED", "place", reason="auto_place_no_support_fallback")
             return out
 
+        self._auto_place_failed_at = here
         # 2) Fallback: local block probing around player (fy, fy+1, fy-1) skipping blacklisted cells
         fx, fy, fz = cur_cell
         offsets = [(2, 0), (-2, 0), (0, 2), (0, -2), (1, 1), (-1, 1), (1, -1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -119,14 +124,19 @@ class PlaceBuildPrimitive:
         for oy in dy_order:
             for ox, oz in offsets:
                 cell = (fx + ox, fy + oy, fz + oz)
-                if self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "place"):
+                if cell in self._rejected_sites or self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "place", min_failures=1):
                     continue
                 below = (fx + ox, fy + oy - 1, fz + oz)
                 c_ent = fetched.get(cell)
                 b_ent = fetched.get(below)
                 if c_ent is not None and c_ent.name in AIR_BLOCKS and b_ent is not None and b_ent.name not in NON_SOLID_BLOCKS:
-                    self._auto_place_failed_at = None
-                    return self.place_at(bb, item, cell)
+                    out = self.place_at(bb, item, cell)
+                    if out.status == "FAILED_LOCAL" and out.reason in {"no_support", "no_support_precheck", "occupied", "blocked_by_self"}:
+                        self._rejected_sites.add(cell)
+                        return ActionOutcome("PROGRESSED", "place", reason="try_next_place_site")
+                    if out.status == "OK":
+                        self._auto_place_failed_at = None
+                    return out
 
         # 3) Narrow tunnel / corner fallback: safely dig a 1x1 side alcove with solid floor and zero liquid/hazard neighbors
         protected_blocks = frozenset({
@@ -150,7 +160,7 @@ class PlaceBuildPrimitive:
             cx, cy, cz = cell
             if self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "dig"):
                 continue
-            if self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "place"):
+            if cell in self._rejected_sites or self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "place", min_failures=1):
                 continue
             target_ent = alcove_fetched.get(cell)
             below_ent = alcove_fetched.get((cx, cy - 1, cz))
@@ -183,5 +193,6 @@ class PlaceBuildPrimitive:
                 return ActionOutcome("PROGRESSED", "dig", reason="place_alcove_cleared", details={"pos": list(cell)})
             return dig_out
 
+        self._auto_place_failed_at = None
         bb.last_failure_reason = "place:no_adjacent_clear_spot"
         return ActionOutcome("FAILED_LOCAL", "place", reason="no_adjacent_clear_spot")

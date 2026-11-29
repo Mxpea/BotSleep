@@ -125,6 +125,35 @@ class TestBranchReview(unittest.TestCase):
             self.assertEqual(child.pickup_pending_drop(self.bb).status, "PROGRESSED")
             retry.assert_called_once()
 
+    def test_furnace_order_survives_rejected_workbench_sites_in_a_tight_shaft(self):
+        self.sim.fill(-3, 45, -3, 3, 45, 3, "deepslate")
+        self.sim.give("crafting_table", 1)
+        self.sim.give("cobblestone", 8)
+        normal = self.client.place_block
+        attempts = []
+        def reject_first_sites(item, x=None, y=None, z=None):
+            if item == "crafting_table":
+                pos = (x, y, z)
+                attempts.append(pos)
+                if len(attempts) <= 3:
+                    code = "blocked_by_self" if len(attempts) == 3 else "no_support"
+                    raise APIError(code, "rejected placement")
+            return normal(item, x, y, z)
+        parent = AcquireItemTask(self.ctx, self.cat, "furnace", 1)
+        with patch.object(self.client, "place_block", side_effect=reject_first_sites):
+            for _ in range(15):
+                self.observe()
+                result = parent.tick(self.bb)
+                self.assertIn(result, ("RUNNING", "COMPLETED"))
+                self.assertLessEqual(self.bb.writes_this_tick, 1)
+                if result == "COMPLETED":
+                    break
+        self.assertEqual(result, "COMPLETED")
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(attempts[0], (None, None, None))
+        self.assertEqual(len(set(attempts)), 4)
+        self.assertEqual(self.sim.inventory_counts.get("furnace"), 1)
+
     def test_extinguished_furnace_releases_finished_iron(self):
         self._check_partial_batch_harvest(burning=False, timeout=60)
 
