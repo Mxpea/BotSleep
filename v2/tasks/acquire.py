@@ -670,6 +670,7 @@ class AcquireItemTask(Task):
         self._table_pickup_attempted: bool = False
         self._table_pickup_failures: int = 0
         self._reentry_checked: bool = False
+        self._gravel_replants = 0
         self._trunk_base: Optional[Coord3] = None
         self._trunk_step3_done: bool = False
         self._trunk_step3_attempts: int = 0
@@ -678,6 +679,16 @@ class AcquireItemTask(Task):
         self._surface_wood_steps = 0
         self._surface_wood_highwater = -1
         self._failed_water_bank: Optional[Tuple[Coord3, float]] = None
+
+    def _replant_gravel(self, bb: Blackboard) -> ActionOutcome:
+        out = self._place.place_near_player(bb, "gravel")
+        if out.status == "OK" and self._gravel_replants < 44:
+            # 44 unsuccessful rolls occur less than 1% of the time with a normal tool.
+            # Keep the ordinary stall recovery available after a long dry streak.
+            self._gravel_replants += 1
+            bb.set("planted_gravel_for_flint", (bb.tick_index, bb.active_goal_name,
+                   bb.inventory_counts["gravel"]), writer=self.name)
+        return out
 
     def _should_pickup_placed_table(self, bb: Blackboard) -> bool:
         if self._table_pickup_attempted:
@@ -1352,7 +1363,7 @@ class AcquireItemTask(Task):
                     self.local_failures = 0
                     return "RUNNING"
                 if near_out.reason == "no_exposed_block_found":
-                    place_out = self._place.place_near_player(bb, "gravel")
+                    place_out = self._replant_gravel(bb)
                     if place_out.status in {"OK", "PROGRESSED"}:
                         return "RUNNING"
             mining_gravel = self.item in {"flint", "gravel"} and bb.dimension == "overworld" and bb.pos[1] < 54
@@ -1412,7 +1423,7 @@ class AcquireItemTask(Task):
             if out.reason == "no_exposed_block_found":
                 # Inventory gravel -> place and re-dig in place to farm flint before wandering surface
                 if self.item == "flint" and bb.inventory_counts.get("gravel", 0) >= 1:
-                    place_out = self._place.place_near_player(bb, "gravel")
+                    place_out = self._replant_gravel(bb)
                     if place_out.status in {"OK", "PROGRESSED"}:
                         return "RUNNING"
                 # For underground stone/ores, dig a safe staircase down instead of wandering grassy plains!

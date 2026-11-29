@@ -558,6 +558,34 @@ class TestBranchReview(unittest.TestCase):
             self.assertEqual(self.bb.writes_this_tick, 0)
             self.assertEqual(self.sim.block_name(0, -24, 0), "deepslate")
 
+    def test_only_recovered_gravel_extends_flint_rolls_and_retries_are_bounded(self):
+        task = AcquireItemTask(self.ctx, self.cat, "flint", 1)
+        self.bb.active_goal_name = "enter_nether"
+        watcher = LoopWatchdogNode()
+        with patch.object(task._place, "place_near_player", return_value=ActionOutcome("OK", "place")):
+            for roll in range(52):
+                self.bb.begin_tick()
+                self.bb.inventory_counts = {"gravel": 2}
+                self.bb.last_action_outcome = "dig:ok@(1, 46, 0)"
+                watcher.update(self.bb)
+                if roll <= 44:
+                    self.assertFalse(watcher.stalled)
+                task._replant_gravel(self.bb)
+                self.bb.begin_tick()
+                self.bb.inventory_counts = {"gravel": 1}
+                self.bb.last_action_outcome = "place:ok@(1, 46, 0)"
+                watcher.update(self.bb)
+            self.assertTrue(watcher.stalled)
+        self.assertEqual(task._gravel_replants, 44)
+        watcher.reset()
+        for _ in range(12):
+            self.bb.begin_tick()
+            self.bb.set("planted_gravel_for_flint", (self.bb.tick_index - 1, "enter_nether", 2), writer="test")
+            self.bb.inventory_counts = {"gravel": 1}
+            self.bb.last_action_outcome = "dig:ok@(1, 46, 0)"
+            watcher.update(self.bb)
+        self.assertTrue(watcher.stalled)
+
     def test_flint_maker_recovers_loose_gravel_after_excavating_the_vein(self):
         self.sim.pos = [0.5, -40, 0.5]
         self.observe()

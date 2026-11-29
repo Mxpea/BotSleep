@@ -59,6 +59,13 @@ class LoopWatchdogNode(Node):
             and bb.last_action_outcome.startswith("dig:ok@")
             and not any(previous[4] == bb.last_action_outcome for previous in self._signatures)
         )
+        planted = bb.get("planted_gravel_for_flint")
+        if (planted and 0 < bb.tick_index - planted[0] <= 6 and planted[1] == bb.active_goal_name
+                and bb.last_action_outcome.startswith("dig:ok@") and self._last_inv_sig is not None
+                and bb.inventory_counts.get("gravel", 0) >= planted[2] > dict(self._last_inv_sig).get("gravel", 0)):
+            # The planted block was picked up again. This is one completed loot roll.
+            self._signatures.clear()
+            bb.set("planted_gravel_for_flint", None, writer=self.name)
         self._signatures.append(sig)
 
         # Reset physical stall state whenever inventory changes or player escapes >= 3.5m from unstuck origin
