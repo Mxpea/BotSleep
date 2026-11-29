@@ -26,6 +26,7 @@ from v2.domain import (
     PASS_THROUGH_BLOCKS,
     PICKAXE_TIERS,
     PLANK_ITEMS,
+    RANGED_MOBS,
     SCAFFOLD_BLOCKS,
     SOFT_OCCLUDERS,
     WATER_BLOCKS,
@@ -343,11 +344,29 @@ class LocalRecoveryBranch(Node):
         avail.sort(reverse=True)
         return avail[0][1]
 
+    def _shelter_shield_recipe(self, bb: Blackboard) -> Optional[str]:
+        inv = bb.inventory_counts
+        if (bb.health > 8 or bb.shield_equipped or inv.get("shield") or not inv.get("iron_ingot")
+                or not (inv.get("crafting_table") or self._shelter_bench)):
+            return None
+        if not any(e.get("name") in RANGED_MOBS and isinstance(e.get("pos"), (tuple, list))
+                   and len(e["pos"]) == 3 and dist3(bb.pos, e["pos"]) <= 16 for e in bb.entities):
+            return None
+        planks = sum(inv.get(p, 0) for p in PLANK_ITEMS)
+        if planks >= 6:
+            return "shield"
+        if planks + 4 * sum(inv.get(log, 0) for log in LOG_BLOCKS) >= 6:
+            log = pick_best_item(inv, sorted(LOG_BLOCKS))
+            if log:
+                return log.removesuffix("_log") + "_planks"
+        return None
+
     def _prepare_shelter_workbench(self, bb: Blackboard, *, collect_only: bool = False) -> None:
         inv = bb.inventory_counts
         if time.monotonic() < self._shelter_craft_after:
             return
         armed = any(n and item.endswith(("_sword", "_axe")) for item, n in inv.items())
+        shield_recipe = self._shelter_shield_recipe(bb) if armed and not collect_only else None
         if self._shelter_bench is not None:
             pos = self._shelter_bench
             if dist3(bb.pos, pos) > 4.0:
@@ -359,7 +378,7 @@ class LocalRecoveryBranch(Node):
                 clear_owned_station(bb, self.gateway.db, "crafting_table", writer=self.name)
                 self._shelter_bench = None
                 return
-            if armed or collect_only:
+            if (armed and not shield_recipe) or collect_only:
                 bb.last_action_outcome = "shelter_recover_workbench"
                 res = self._write_action(bb, "dig", {"pos": list(pos), "collect": True}, lambda: self.gateway.client.dig(pos))
                 if res == Status.RUNNING and not bb.get("pending_frozen"):
@@ -369,7 +388,12 @@ class LocalRecoveryBranch(Node):
                 else:
                     self._shelter_craft_after = time.monotonic() + 60.0
                 return
-            item = "stone_sword" if inv.get("stick") else "stick"
+            item = shield_recipe or ("stone_sword" if inv.get("stick") else "stick")
+        elif shield_recipe:
+            if shield_recipe == "shield":
+                self._place_sheltered_workbench(bb)
+                return
+            item = shield_recipe
         elif armed or max(inv.get("cobblestone", 0), inv.get("cobbled_deepslate", 0)) < 2:
             return
         elif inv.get("crafting_table"):

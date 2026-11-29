@@ -384,6 +384,33 @@ class TestBranchReview(unittest.TestCase):
         self.assertEqual((children[0].item, children[0].count), ("birch_log", 7))
         scan.assert_called_once()
 
+    def test_wounded_sheltered_swordsman_makes_shield_before_leaving_archers(self):
+        self.sim.fill(-3, 44, -3, 3, 49, 3, "stone")
+        self.sim.fill(0, 46, 0, 0, 47, 0, "air")
+        self.sim.health, self.sim.food = 5, 15
+        for item, qty in {"stone_pickaxe": 1, "stone_sword": 1, "crafting_table": 1,
+                          "iron_ingot": 1, "birch_log": 4, "birch_planks": 5}.items():
+            self.sim.give(item, qty)
+        rec = LocalRecoveryBranch(self.gw, self.ctx.journal, enable_auto_sleep=False)
+        self.bb.set("in_sealed_burrow", True)
+        self.bb.set("sealed_burrow_cap", ("overworld", (0, 48, 0)))
+        self.observe()
+        self.bb.entities = [{"name": "skeleton", "pos": [25, 46, 0]}]
+        rec.update(self.bb)
+        self.assertEqual(self.bb.writes_this_tick, 0)
+        self.bb.entities = [{"name": "skeleton", "pos": [10, 45, 0]}]
+        for _ in range(8):
+            self.observe()
+            self.bb.inventory = self.client.get_inventory()["result"]
+            rec.update(self.bb)
+            self.assertLessEqual(self.bb.writes_this_tick, 1)
+            if self.sim.offhand_item == "shield" and self.sim.inventory_counts.get("crafting_table"):
+                break
+        self.assertEqual(self.sim.offhand_item, "shield")
+        self.assertEqual(self.sim.inventory_counts.get("crafting_table"), 1)
+        self.assertEqual(self.sim.block_name(0, 48, 0), "stone")
+        self.assertFalse(self.sim.inventory_counts.get("iron_ingot"))
+
     def test_healed_player_recovers_shelter_bench_after_restart_and_makes_sticks(self):
         self.sim.fill(-3, 44, -3, 3, 49, 3, "stone")
         self.sim.fill(0, 46, 0, 0, 47, 0, "air")
