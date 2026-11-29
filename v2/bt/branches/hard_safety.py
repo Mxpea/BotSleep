@@ -308,10 +308,14 @@ class HardSafetyBranch(Node):
 
         closest_dist, closest_ent = all_near[0]
         if closest_dist > self.threat_radius:
+            vulnerable = bb.health <= 8 and not self._has_shield(bb) and not self._has_melee_weapon(bb.inventory_counts)
             urgent = next((
                 ent for distance, ent in all_near
                 if (projectile_hit and ent.get("name") in RANGED_MOBS)
                 or (ent.get("name") == "creeper" and distance <= self.threat_exit_radius)
+                or (vulnerable and ent.get("name") in {"zombie", "husk", "zombie_villager"}
+                    and distance <= self.threat_exit_radius and abs(ent["pos"][1] - bb.pos[1]) <= 2
+                    and not self._is_los_occluded(bb, ent["pos"]))
             ), None)
             if urgent is not None:
                 self._evasion_active = True

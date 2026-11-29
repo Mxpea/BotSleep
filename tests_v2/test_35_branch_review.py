@@ -213,6 +213,28 @@ class TestBranchReview(unittest.TestCase):
         self.assertTrue(safety._collect_actionable_threats(self.bb, 12, recently_hurt=False))
         self.assertEqual(self.bb.writes_this_tick, 0)
 
+    def test_unarmed_wounded_miner_reacts_to_an_exposed_zombie_before_contact(self):
+        self.sim.pos = [0.5, 70, 0.5]
+        self.observe()
+        self.bb.status["health"] = 7
+        zombie = {"name": "zombie", "id": 11, "pos": [11.5, 70, 0.5]}
+        self.bb.entities = [zombie]
+
+        def detect():
+            safety = HardSafetyBranch(self.gw, self.ctx.journal)
+            return safety._find_actionable_threat(self.bb, recently_hurt=False)
+
+        self.assertEqual(detect(), zombie)
+        self.bb.inventory_counts = {"shield": 1}
+        self.assertIsNone(detect())
+        self.bb.inventory_counts = {}
+        self.bb.status["health"] = 18
+        self.assertIsNone(detect())
+        self.bb.status["health"] = 7
+        self.sim.fill(4, 70, 0, 4, 72, 0, "stone")
+        self.gw.invalidate_unknown_radius("overworld", (4, 71, 0), radius=1)
+        self.assertIsNone(detect())
+
     def test_overhead_archer_needs_two_intact_rock_layers_and_no_recent_damage(self):
         self.sim.pos = [0.5, 72, 0.5]
         self.sim.fill(-2, 74, -2, 2, 75, 2, "diorite")
