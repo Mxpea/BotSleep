@@ -39,6 +39,7 @@ from v2.tasks.food import HuntFoodTask, nearby_food_animals
 from v2.tasks.surface import (
     ReturnToSurfaceTask,
     is_underground,
+    nearby_surface_height,
     load_anchor_landmark,
     save_anchor_landmark,
 )
@@ -753,7 +754,8 @@ class AcquireItemTask(Task):
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "bucket", 1, _depth=self._depth + 1))
         if isinstance(self._active_child, ApproachLavaSourceTask):
             return self.run_child(bb, self._active_child)
-        underground_water = liquid_name == "water" and is_underground(bb, self.ctx.gateway)
+        surface_y = nearby_surface_height(bb, self.ctx.gateway) if liquid_name == "water" else 62
+        underground_water = liquid_name == "water" and is_underground(bb, self.ctx.gateway, min_surface_y=surface_y)
         rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
             [liquid_name],
@@ -788,7 +790,7 @@ class AcquireItemTask(Task):
                     if out.status == "PROGRESSED" or bb.writes_this_tick:
                         return "RUNNING"
                 self._failed_water_bank = (current, time.monotonic() + 30)
-            return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+            return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=surface_y))
         if not sources and liquid_name == "lava" and bb.dimension == "overworld" and bb.pos[1] < 54:
             known = load_anchor_landmark(self.ctx.gateway.db, bb, "last_lava_cave_anchor", "lava_cave", writer=self.name)
             if known and dist3(bb.pos, known) <= 64 and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, known, "fluid_pickup"):

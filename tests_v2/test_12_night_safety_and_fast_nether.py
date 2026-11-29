@@ -14,6 +14,7 @@ from v2.planner import HorizonSelector
 from v2.primitives import PrimitiveContext
 from v2.tasks import AcquireItemTask, EnterNetherTask, ReturnToSurfaceTask, TaskCatalogue, is_underground
 from v2.tasks.competition import CompetitionManager
+from v2.tasks.explore import ExploreUntilTask
 
 
 class TestNightSafetyAndFastNether(unittest.TestCase):
@@ -400,6 +401,37 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                     finally:
                         client.close()
                         db.close()
+
+    def test_water_seeker_finishes_the_shaft_below_a_hillside_pond(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 58, 0.5))
+        sim.fill(-3, 56, -3, 15, 62, 4, "stone")
+        sim.fill(-1, 58, 0, 1, 59, 0, "air")
+        sim.set_block(10, 63, 0, "water", {"level": "0"})
+        sim.give("stone_pickaxe", 1)
+        sim.give("bucket", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "PondExit", "w1")
+            client = MinecraftAgentClient(srv.base_url, "PondExit", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                bb = Blackboard()
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                bb.inventory_counts = dict(sim.inventory_counts)
+                bb.set("last_surface_anchor", (0, 67, 2), writer="surface")
+                task = AcquireItemTask(ctx, TaskCatalogue(), "water_bucket", 1)
+                task.on_tick(bb)
+                self.assertIsInstance(task._active_child, ReturnToSurfaceTask)
+                self.assertEqual(task._active_child.target_y, 67)
+                bb.begin_tick()
+                explore = ExploreUntilTask(ctx, lambda *_: False, name="find_lava")
+                explore.on_tick(bb)
+                self.assertIsInstance(explore._active_child, ReturnToSurfaceTask)
+                self.assertEqual(explore._active_child.target_y, 67)
+            finally:
+                client.close()
+                db.close()
 
     def test_acquire_water_bucket_underground_returns_to_surface_and_flint_uses_carried_gravel(self) -> None:
         # 1) Underground with bucket and distant cave water pocket -> must trigger ReturnToSurfaceTask first!

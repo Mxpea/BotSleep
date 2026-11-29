@@ -73,6 +73,12 @@ _SOFT_SURFACE_DIG_BLOCKS = SOFT_OCCLUDERS | LEAF_BLOCKS | frozenset({
 })
 
 
+def nearby_surface_height(bb: Blackboard, gateway: VirtualWorldGateway) -> int:
+    """Use the known elevation of a nearby mine entrance when leaving a hillside."""
+    entry = load_anchor_landmark(gateway.db, bb, "last_surface_anchor", "surface_entry")
+    return max(62, entry[1]) if entry is not None and dist2_xz(bb.pos, entry) <= 64 else 62
+
+
 def is_underground(bb: Blackboard, gateway: VirtualWorldGateway, *, min_surface_y: int = 58) -> bool:
     """Return True when overworld bot sits below min_surface_y beneath a solid ceiling."""
     if bb.dimension != "overworld":
