@@ -364,6 +364,34 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_underground_flint_opens_a_gallery_to_gravel(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 48, 0.5))
+        sim.fill(-3, 44, -3, 12, 52, 3, "diorite")
+        sim.fill(0, 48, 0, 0, 49, 0, "air")
+        sim.fill(7, 48, 0, 8, 48, 0, "gravel")
+        sim.fill(7, 48, 1, 8, 49, 1, "air")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "GravelGallery", "w1")
+            client = MinecraftAgentClient(srv.base_url, "GravelGallery", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "flint", 1))
+                for _ in range(60):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    self.assertEqual(sim.pos[1], 48)
+                    if sim.inventory_counts.get("flint"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("flint"), 1)
+                self.assertEqual(sim.block_name(1, 48, 0), "air")
+            finally:
+                client.close()
+                db.close()
+
     def test_lava_bucket_rechecks_a_deep_remembered_source_before_returning_to_surface(self) -> None:
         from v2.tasks.mining import ApproachLavaSourceTask
 

@@ -559,6 +559,11 @@ class MineResourceTask(Task):
                 return "UNKNOWN"
         return None
 
+    def has_local_gravel(self, bb: Blackboard) -> bool:
+        origin = block_coord(bb.pos)
+        self._orient_tunnel_to_ore(bb, origin, ("gravel",))
+        return self._survey_ore is not None and dist3(origin, self._survey_ore) <= 12
+
     def vein_behind_wall(self, bb: Blackboard, cell: Optional[Coord3] = None) -> bool:
         """A surveyed near vein behind rock is best reached by the active tunnel."""
         ore = self._survey_ore

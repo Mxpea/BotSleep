@@ -1336,6 +1336,15 @@ class AcquireItemTask(Task):
                     place_out = self._place.place_near_player(bb, "gravel")
                     if place_out.status in {"OK", "PROGRESSED"}:
                         return "RUNNING"
+            mining_gravel = self.item in {"flint", "gravel"} and bb.dimension == "overworld" and bb.pos[1] < 54
+            if mining_gravel and not bb.inventory_counts.get("gravel") and _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe"):
+                from v2.tasks.mining import MineResourceTask
+
+                miner = self._active_child
+                if not isinstance(miner, MineResourceTask) or miner.item != "gravel":
+                    miner = MineResourceTask(self.ctx, self.catalogue, "gravel", 1, target_y=block_coord(bb.pos)[1])
+                if miner.has_local_gravel(bb):
+                    return self.run_child(bb, miner)
             underground_ore = gather.preferred_y is not None and self.item != "obsidian" and bb.pos[1] < 54.0
             if underground_ore and self._active_child is not None:
                 from v2.tasks.mining import MineResourceTask
@@ -1345,7 +1354,7 @@ class AcquireItemTask(Task):
             gather_radius = 6 if underground_ore else 32
             max_dy = 2.0 if underground_ore else (4.0 if (gather.preferred_y is not None or self.item in OVERWORLD_LOG_TYPES) else None)
             ore_filter = None
-            if gather.preferred_y is not None and self.item != "obsidian":
+            if mining_gravel or (gather.preferred_y is not None and self.item != "obsidian"):
                 def ore_filter(c: Coord3) -> bool:
                     return _ore_neighbors_safe(self.ctx, bb, c)
             out = self._dig.dig_nearest_of_types(
