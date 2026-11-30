@@ -1366,7 +1366,13 @@ class AcquireItemTask(Task):
                             return "RUNNING"
                         if near_log.status == "UNKNOWN":
                             return "UNKNOWN"
-                    return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=max(62, surface_y)))
+                    if "return_to_surface" in getattr(bb, "_active_task_stack", ()):
+                        bb.last_failure_reason = f"underground_surface_gather:{self.item}"
+                        return "NEEDS_AI"
+                    return self.run_child(
+                        bb,
+                        ReturnToSurfaceTask(self.ctx, target_y=max(62, surface_y), catalogue=self.catalogue),
+                    )
             if self.item in OVERWORLD_LOG_TYPES:
                 trunk_status = self._harvest_surface_logs(bb, gather)
                 if trunk_status is not None:

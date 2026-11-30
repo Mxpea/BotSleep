@@ -246,6 +246,8 @@ class TestAuditP0P1Fixes(unittest.TestCase):
         self.assertTrue(surf._escape_pick_failed)
 
     def test_local_recovery_declutters_inventory_when_full_or_craft_blocked(self) -> None:
+        self.sim.pos = (0.5, 64.0, 0.5)
+        self.sim.fill(-2, 60, -2, 2, 63, 2, "dirt")
         self.sim.give("rotten_flesh", 12)
         self.sim.give("diorite", 77)
         self.sim.give("cobblestone", 320)
@@ -254,21 +256,193 @@ class TestAuditP0P1Fixes(unittest.TestCase):
         self.bb.last_failure_reason = "craft:inventory_full"
         rec = LocalRecoveryBranch(self.gw, self.journal, enable_auto_sleep=False)
 
+        # Tick 1: dig top cell of adjacent pit (pit_x, 63, pit_z)
         self.assertEqual(rec.update(self.bb), Status.RUNNING)
         self.assertEqual(self.bb.writes_this_tick, 1)
-        self.assertEqual(self.sim.write_calls[-1], ("drop", {"item": "rotten_flesh", "count": 12}))
-        self.assertEqual(self.bb.last_failure_reason, "")
+        ep1, p1 = self.sim.write_calls[-1]
+        self.assertEqual(ep1, "dig")
+        pit_x, pit_z = int(round(p1["x"])), int(round(p1["z"]))
+        self.assertEqual(int(round(p1["y"])), 63)
 
-        # Now test >33-slot pressure with only filler rock and excess cobble/deepslate left
-        self.bb.begin_tick()
-        self.bb.inventory_counts = dict(self.sim.inventory_counts)
-        self.bb.inventory = {"items": [{"name": "cobblestone", "count": 64}] * 34}
+        # Tick 2: dig second cell (pit_x, 62, pit_z) -> 2 blocks deep
+        self._sync()
         self.assertEqual(rec.update(self.bb), Status.RUNNING)
-        self.assertEqual(self.sim.write_calls[-1], ("drop", {"item": "diorite", "count": 64}))
+        self.assertEqual(self.bb.writes_this_tick, 1)
+        ep2, p2 = self.sim.write_calls[-1]
+        self.assertEqual(ep2, "dig")
+        self.assertEqual((int(round(p2["x"])), int(round(p2["y"])), int(round(p2["z"]))), (pit_x, 62, pit_z))
+
+        # Tick 3: aim straight into pit
+        self._sync()
+        self.assertEqual(rec.update(self.bb), Status.RUNNING)
+        self.assertEqual(self.bb.writes_this_tick, 1)
+        self.assertEqual(self.sim.write_calls[-1][0], "look")
+
+        # Ticks 4..N: batch drop queued trash/rock stacks until queue hits bury
+        dropped = []
+        buried = False
+        for _ in range(10):
+            self._sync()
+            res = rec.update(self.bb)
+            self.assertEqual(res, Status.RUNNING)
+            self.assertEqual(self.bb.writes_this_tick, 1)
+            ep, payload = self.sim.write_calls[-1]
+            if ep == "drop":
+                dropped.append((payload["item"], payload["count"]))
+                self.assertEqual(self.bb.last_failure_reason, "")
+            elif ep == "place":
+                self.assertEqual((int(round(payload["x"])), int(round(payload["y"])), int(round(payload["z"]))), (pit_x, 63, pit_z))
+                buried = True
+                break
+        self.assertTrue(buried)
+        self.assertIn(("rotten_flesh", 12), dropped)
+        self.assertIn(("diorite", 64), dropped)
         self.assertGreaterEqual(
             self.sim.inventory_counts.get("cobblestone", 0) + self.sim.inventory_counts.get("cobbled_deepslate", 0),
             128,
         )
+        self.assertEqual(rec._declutter_stage, "")
+
+        # Immediately next tick: 30s declutter cooldown prevents immediate re-digging
+        self._sync()
+        self.bb.inventory = {"items": [{"name": "cobblestone", "count": 64}] * 34}
+        self.assertEqual(rec.update(self.bb), Status.FAILURE)
+
+        # No-pit environment sets 180s spot cooldown so 34-slot pressure without inventory_full never drop-loops
+        rec2 = LocalRecoveryBranch(self.gw, self.journal, enable_auto_sleep=False)
+        self.sim.fill(-2, 60, -2, 2, 63, 2, "air")
+        self.sim.set_block(0, 63, 0, "bedrock")
+        self._sync()
+        self.bb.inventory = {"items": [{"name": "cobblestone", "count": 64}] * 34}
+        self.bb.last_failure_reason = ""
+        self.assertEqual(rec2.update(self.bb), Status.FAILURE)
+        self.assertIn((0, 64, 0), rec2._declutter_spot_cooldowns)
+
+    def test_cross_task_cycle_guard_and_escape_pick_single_species_check(self) -> None:
+        # 1) Global Task.tick call-stack guard stops cross-Task cycles cleanly without RecursionError
+        self.sim.pos = (0.5, 20.0, 0.5)
+        self.sim.fill(-3, 18, -3, 3, 25, 3, "stone")
+        self.sim.set_block(0, 20, 0, "air")
+        self.sim.set_block(0, 21, 0, "air")
+        self._sync()
+
+        oak_task = AcquireItemTask(self.ctx, self.cat, "oak_log", 1)
+        with patch.object(
+            ReturnToSurfaceTask,
+            "is_finished",
+            return_value=False,
+        ), patch.object(
+            ReturnToSurfaceTask,
+            "on_tick",
+            lambda surf_self, bb: surf_self.run_child(bb, AcquireItemTask(self.ctx, self.cat, "oak_log", 1)),
+        ):
+            res = oak_task.tick(self.bb)
+        self.assertEqual(res, "NEEDS_AI")
+        self.assertTrue(self.bb.last_failure_reason.startswith(("task_cycle:", "underground_surface_gather:")))
+        self.assertEqual(self.bb._active_task_stack, [])
+
+        # Even inside ReturnToSurfaceTask stack directly, underground AcquireItemTask refuses nested ReturnToSurfaceTask
+        self._sync()
+        surf_task = ReturnToSurfaceTask(self.ctx, catalogue=self.cat)
+        with patch.object(ReturnToSurfaceTask, "is_finished", return_value=False), patch.object(
+            ReturnToSurfaceTask, "on_tick", lambda _s, bb: oak_task.tick(bb)
+        ):
+            res2 = surf_task.tick(self.bb)
+        self.assertEqual(res2, "NEEDS_AI")
+        self.assertEqual(self.bb.last_failure_reason, "underground_surface_gather:oak_log")
+
+        # 2) _craft_escape_pick rejects mixed planks (3 oak + 3 birch cannot make crafting_table in 2x2)
+        self.sim.inventory_counts = {"oak_planks": 3, "birch_planks": 3, "cobblestone": 3}
+        self._sync()
+        surf_mixed = ReturnToSurfaceTask(self.ctx, catalogue=self.cat)
+        self.assertIsNone(surf_mixed._craft_escape_pick(self.bb))
+
+        # 4 oak + 2 birch + 3 cobblestone DOES satisfy table + sticks + stone_pickaxe in-place
+        self.sim.inventory_counts = {"oak_planks": 4, "birch_planks": 2, "cobblestone": 3}
+        self._sync()
+        surf_ok = ReturnToSurfaceTask(self.ctx, catalogue=self.cat)
+        with patch.object(surf_ok, "run_child", return_value="RUNNING") as mock_child:
+            self.assertEqual(surf_ok._craft_escape_pick(self.bb), "RUNNING")
+            self.assertEqual(mock_child.call_args[0][1].item, "stone_pickaxe")
+
+    def test_waiting_in_shelter_respects_180s_wall_clock_cap_despite_credit_resets(self) -> None:
+        self.sim.pos = (0.5, 64.0, 0.5)
+        self.sim.time_of_day = 18000
+        self.sim.health = 10.0  # injured at night (normally stays inside)
+        self.sim.fill(-1, 63, -1, 1, 67, 1, "stone")
+        self.sim.set_block(0, 64, 0, "air")
+        self.sim.set_block(0, 65, 0, "air")
+        self._sync()
+
+        hs = HardSafetyBranch(self.gw, self.journal)
+        rec = LocalRecoveryBranch(self.gw, self.journal, enable_auto_sleep=False)
+        self.bb.set("in_sealed_burrow", True)
+        self.bb.set("sealed_burrow_cap", ("overworld", (0, 66, 0)))
+        self.bb.set("burrow_entered_mono", time.monotonic() - 10.0)
+        self.bb.set("shelter_wait_credit_exhausted", False)
+
+        # Within 180s -> LocalRecovery waits inside shelter
+        self.assertEqual(rec.update(self.bb), Status.RUNNING)
+        self.assertEqual(self.bb.last_action_outcome, "waiting_in_shelter")
+
+        # After >=180s -> even if scheduler/task switches reset shelter_wait_credit_exhausted to False, both exit!
+        self._sync()
+        self.bb.set("burrow_entered_mono", time.monotonic() - 185.0)
+        self.bb.set("shelter_wait_credit_exhausted", False)
+        self.assertNotEqual(rec.update(self.bb), Status.RUNNING)
+        self._sync()
+        hs.update(self.bb)
+        self.assertFalse(bool(self.bb.get("in_sealed_burrow")))
+        self.assertIsNone(self.bb.get("burrow_entered_mono"))
+
+    def test_lava_approach_preps_surface_wood_and_no_pick_return_climbs_open_tread(self) -> None:
+        # 1) ApproachLavaSourceTask on surface gathers logs first when wood_eq < 24 and logs are nearby
+        self.sim.pos = (0.5, 64.0, 0.5)
+        self.sim.fill(-6, 63, -6, 6, 63, 6, "grass_block")
+        for y in range(64, 67):
+            self.sim.set_block(3, y, 0, "birch_log")
+        self.sim.give("stone_pickaxe", 1)
+        self._sync()
+        lava_task = ApproachLavaSourceTask(self.ctx, self.cat, (0, 11, 0))
+        self.assertEqual(lava_task.on_tick(self.bb), "RUNNING")
+        self.assertIsInstance(lava_task._active_child, AcquireItemTask)
+        self.assertEqual(lava_task._active_child.item, "birch_log")
+
+        # 2) ReturnToSurfaceTask underground with 0 pickaxes climbs open stepped anchor stairs immediately
+        self.sim = VirtualMcApiServer(spawn_pos=(0.5, 50.0, 0.5))
+        self.sim.fill(-2, 48, -2, 4, 54, 2, "stone")
+        self.sim.set_block(0, 50, 0, "air")
+        self.sim.set_block(0, 51, 0, "air")
+        self.sim.set_block(0, 52, 0, "air")
+        self.sim.set_block(1, 51, 0, "air")
+        self.sim.set_block(1, 52, 0, "air")
+        self.sim.set_block(1, 53, 0, "air")
+        srv2 = VirtualMcHttpServer(self.sim)
+        with srv2, TemporaryDirectory() as td2:
+            db2 = UnifiedWorldDB.for_scope(td2, srv2.base_url, "ClimbBot", "w2")
+            cli2 = MinecraftAgentClient(srv2.base_url, "ClimbBot", "pw")
+            try:
+                cli2.login()
+                gw2 = VirtualWorldGateway(cli2, db=db2)
+                ctx2 = PrimitiveContext(gw2, PendingTransactionJournal(db2))
+                bb2 = Blackboard()
+                bb2.begin_tick()
+                bb2.status = cli2.get_status()["result"]
+                bb2.inventory = {"items": []}
+                bb2.inventory_counts = {}
+                bb2.set("last_surface_anchor", (2, 62, 0))
+                surf = ReturnToSurfaceTask(ctx2, target_y=62)
+                def _fake_step(bb, *_a, **_kw):
+                    bb.writes_this_tick += 1
+                    return ActionOutcome("PROGRESSED", "navigate")
+                with patch.object(surf._nav, "step_to", side_effect=_fake_step) as nav_spy:
+                    res = surf.on_tick(bb2)
+                self.assertEqual(res, "RUNNING")
+                nav_spy.assert_called_once()
+                self.assertEqual(nav_spy.call_args[0][1], (1.5, 51.0, 0.5))
+            finally:
+                cli2.close()
+                db2.close()
 
     def test_mining_no_proper_tool_clears_reason_and_does_not_spam_stone_pickaxes(self) -> None:
         self.sim.pos = (0.5, 20.0, 0.5)

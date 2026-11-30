@@ -21,6 +21,7 @@ from v2.domain import (
     needs_food_to_regenerate,
     HAZARD_BLOCKS,
     LEAF_BLOCKS,
+    LIQUID_BLOCKS,
     LOG_BLOCKS,
     NON_SOLID_BLOCKS,
     PASS_THROUGH_BLOCKS,
@@ -120,17 +121,30 @@ class LocalRecoveryBranch(Node):
         self._open_water_bearing_idx: int = 0
         self._open_water_bearing_steps: int = 0
         self._equip_cooldown_until: Dict[str, float] = {}
-        self._drop_cooldown_until: Dict[str, float] = {}
+        self._declutter_pit: Optional[Coord3] = None
+        self._declutter_stand: Optional[Coord3] = None
+        self._declutter_stage: str = ""
+        self._declutter_queue: List[Tuple[str, int]] = []
+        self._declutter_cooldown_until: float = 0.0
+        self._declutter_spot_cooldowns: Dict[Coord3, float] = {}
         self._bed_attempts: Dict[Coord3, int] = {}
         self._shelter_craft_after = 0.0
         self._shelter_bench: Optional[Coord3] = None
 
+    def _reset_declutter_state(self) -> None:
+        self._declutter_pit = None
+        self._declutter_stand = None
+        self._declutter_stage = ""
+        self._declutter_queue.clear()
+
     def stop(self, bb: Blackboard) -> None:
-        self._drop_cooldown_until.clear()
+        self._reset_declutter_state()
+        self._declutter_cooldown_until = 0.0
+        self._declutter_spot_cooldowns.clear()
         super().stop(bb)
 
-    def _pick_declutter_drop(self, bb: Blackboard, now: float) -> Optional[Tuple[str, int]]:
-        """Choose one trash/surplus stack to drop when slots are nearly full or crafting hit inventory_full."""
+    def _collect_declutter_batch(self, bb: Blackboard, max_stacks: int = 6) -> List[Tuple[str, int]]:
+        """Collect up to max_stacks trash/surplus (item, count) stacks when slots are nearly full."""
         inv = bb.inventory_counts
         raw_items = bb.inventory.get("items") if isinstance(bb.inventory.get("items"), list) else ()
         occupied_slots = max(
@@ -138,65 +152,251 @@ class LocalRecoveryBranch(Node):
             sum((int(v) + 63) // 64 for v in inv.values() if int(v) > 0),
         )
         inv_full_err = str(bb.last_failure_reason or "").endswith(":inventory_full")
-        if occupied_slots < 33 and not inv_full_err:
-            return None
+        if occupied_slots < 34 and not inv_full_err:
+            return []
 
-        def _ready(name: str) -> bool:
-            return inv.get(name, 0) > 0 and now >= self._drop_cooldown_until.get(name, 0.0)
+        batch: List[Tuple[str, int]] = []
+        seen: Set[str] = set()
+
+        def _add(item: str, qty: int) -> None:
+            if qty > 0 and item not in seen and len(batch) < max_stacks:
+                seen.add(item)
+                batch.append((item, qty))
 
         for item in _DECLUTTER_TRASH_ITEMS:
-            if _ready(item):
-                return item, min(64, int(inv[item]))
+            if inv.get(item, 0) > 0:
+                _add(item, min(64, int(inv[item])))
 
         for item in _DECLUTTER_FILLER_ROCK:
-            if _ready(item):
-                return item, min(64, int(inv[item]))
+            if inv.get(item, 0) > 0:
+                _add(item, min(64, int(inv[item])))
 
         gravel_keep = 32 if (inv.get("flint_and_steel", 0) > 0 or inv.get("flint", 0) >= 2) else 64
-        if _ready("gravel") and inv["gravel"] > gravel_keep:
-            return "gravel", min(64, int(inv["gravel"]) - gravel_keep)
+        if inv.get("gravel", 0) > gravel_keep:
+            _add("gravel", min(64, int(inv["gravel"]) - gravel_keep))
 
         for item, keep in _DECLUTTER_BULK_RESERVES:
-            if _ready(item) and inv[item] > keep:
-                return item, min(64, int(inv[item]) - keep)
+            if inv.get(item, 0) > keep:
+                _add(item, min(64, int(inv[item]) - keep))
 
         for item in sorted(inv):
-            if item.endswith("_sapling") and _ready(item) and inv[item] > 2:
-                return item, min(64, int(inv[item]) - 2)
+            if item.endswith("_sapling") and inv[item] > 2:
+                _add(item, min(64, int(inv[item]) - 2))
 
         cobble = int(inv.get("cobblestone", 0))
         deepslate = int(inv.get("cobbled_deepslate", 0))
         if cobble + deepslate > 192:
-            if _ready("cobbled_deepslate") and deepslate > 64:
-                return "cobbled_deepslate", min(64, deepslate - 64)
-            if _ready("cobblestone") and cobble > 128:
-                return "cobblestone", min(64, cobble - 128)
+            drop_deep = 0
+            if deepslate > 64:
+                drop_deep = min(64, deepslate - 64, cobble + deepslate - 128)
+                _add("cobbled_deepslate", drop_deep)
+            if cobble > 128:
+                drop_cob = min(64, cobble - 128, (cobble + deepslate - drop_deep) - 128)
+                _add("cobblestone", drop_cob)
 
-        if _ready("stone_pickaxe") and inv["stone_pickaxe"] > 3:
-            return "stone_pickaxe", 1
-        if _ready("wooden_pickaxe") and any(inv.get(t, 0) >= 1 for t in ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe")):
-            return "wooden_pickaxe", 1
-        if _ready("wooden_sword") and any(inv.get(t, 0) >= 1 for t in ("stone_sword", "iron_sword", "diamond_sword")):
-            return "wooden_sword", 1
+        if inv.get("stone_pickaxe", 0) > 3:
+            _add("stone_pickaxe", 1)
+        if inv.get("wooden_pickaxe", 0) > 0 and any(inv.get(t, 0) >= 1 for t in ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe")):
+            _add("wooden_pickaxe", 1)
+        if inv.get("wooden_sword", 0) > 0 and any(inv.get(t, 0) >= 1 for t in ("stone_sword", "iron_sword", "diamond_sword")):
+            _add("wooden_sword", 1)
+        return batch
+
+    def _find_declutter_pit(self, bb: Blackboard, stand: Coord3) -> Optional[Coord3]:
+        """Find a safe adjacent 2-block-deep dry column to bury decluttered items away from pickup range."""
+        fx, fy, fz = stand
+        candidates: List[Coord3] = [(fx + dx, fy, fz + dz) for dx, dz in _CARDINAL_OFFSETS_2D]
+        probe_set: Set[Coord3] = set()
+        for cx, cy, cz in candidates:
+            probe_set.update(((cx, cy, cz), (cx, cy - 1, cz), (cx, cy - 2, cz), (cx, cy - 3, cz)))
+            for sdx, sdz in _CARDINAL_OFFSETS_2D:
+                probe_set.add((cx + sdx, cy - 1, cz + sdz))
+                probe_set.add((cx + sdx, cy - 2, cz + sdz))
+        fetched = self.gateway.prefetch_blocks(bb.dimension, sorted(probe_set), max_age=2.0)
+
+        protected: Set[Coord3] = set()
+        for slot in ("protected_cells", "mining_protected_treads"):
+            raw = bb.get(slot)
+            if raw:
+                for c in raw:
+                    if isinstance(c, (list, tuple)) and len(c) == 3:
+                        protected.add((int(c[0]), int(c[1]), int(c[2])))
+        for st in load_owned_stations(bb, self.gateway.db).values():
+            if isinstance(st, dict) and st.get("dim") == bb.dimension:
+                pos = st.get("pos")
+                if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                    protected.add((int(pos[0]), int(pos[1]), int(pos[2])))
+
+        has_pick = pick_best_item(bb.inventory_counts, PICKAXE_TIERS) is not None
+        forbidden_dig = HAZARD_BLOCKS | LIQUID_BLOCKS | {
+            "bedrock", "obsidian", "crafting_table", "furnace", "blast_furnace",
+            "smoker", "chest", "trapped_chest", "barrel", "spawner",
+        }
+        for cx, cy, cz in candidates:
+            top = fetched.get((cx, cy, cz))
+            if (
+                top is None
+                or top.name not in PASS_THROUGH_BLOCKS
+                or top.name in HAZARD_BLOCKS
+                or str(top.properties.get("waterlogged", "")).lower() == "true"
+            ):
+                continue
+            p1 = (cx, cy - 1, cz)
+            p2 = (cx, cy - 2, cz)
+            p3 = (cx, cy - 3, cz)
+            floor = fetched.get(p3)
+            if floor is None or floor.name in NON_SOLID_BLOCKS or floor.name in HAZARD_BLOCKS:
+                continue
+            cell_ok = True
+            for p in (p1, p2):
+                if p in protected or self.gateway.unreachable.is_blocked(bb.dimension, p, "dig"):
+                    cell_ok = False
+                    break
+                ent = fetched.get(p)
+                if (
+                    ent is None
+                    or ent.name in NON_SOLID_BLOCKS
+                    or ent.name in forbidden_dig
+                    or ent.name.endswith("_bed")
+                    or (ent.name in STABLE_ROCK_BLOCKS and not has_pick)
+                ):
+                    cell_ok = False
+                    break
+                for sdx, sdz in _CARDINAL_OFFSETS_2D:
+                    nbr = fetched.get((p[0] + sdx, p[1], p[2] + sdz))
+                    if nbr is not None and nbr.name in (HAZARD_BLOCKS | LIQUID_BLOCKS):
+                        cell_ok = False
+                        break
+                if not cell_ok:
+                    break
+            if cell_ok:
+                return (cx, cy, cz)
         return None
 
     def _try_declutter_inventory(self, bb: Blackboard) -> Optional[Status]:
         now = time.monotonic()
-        choice = self._pick_declutter_drop(bb, now)
-        if choice is None:
+        stand = block_coord(bb.pos)
+        if self._declutter_stage:
+            if (
+                self._declutter_stand is None
+                or dist3(
+                    bb.pos,
+                    (self._declutter_stand[0] + 0.5, float(self._declutter_stand[1]), self._declutter_stand[2] + 0.5),
+                ) > 1.8
+            ):
+                self._reset_declutter_state()
+
+        if not self._declutter_stage:
+            if now < self._declutter_cooldown_until or now < self._declutter_spot_cooldowns.get(stand, 0.0):
+                return None
+            batch = self._collect_declutter_batch(bb, max_stacks=6)
+            if not batch:
+                return None
+            pit = self._find_declutter_pit(bb, stand)
+            if pit is None:
+                self._declutter_spot_cooldowns[stand] = now + 180.0
+                if str(bb.last_failure_reason or "").endswith(":inventory_full"):
+                    item, cnt = batch[0]
+                    bb.last_action_outcome = f"recovery_declutter:{item}x{cnt}"
+                    res = self._write_action(
+                        bb, "drop", {"item": item, "count": cnt},
+                        lambda _i=item, _c=cnt: self.gateway.client.drop(_i, _c),
+                    )
+                    if res == Status.RUNNING and not bb.get("pending_frozen"):
+                        bb.last_failure_reason = ""
+                    return res
+                return None
+            self._declutter_pit = pit
+            self._declutter_stand = stand
+            self._declutter_queue = batch
+            self._declutter_stage = "dig1"
+
+        assert self._declutter_pit is not None
+        cx, fy, cz = self._declutter_pit
+
+        if self._declutter_stage == "dig1":
+            p1 = (cx, fy - 1, cz)
+            bb.last_action_outcome = "recovery_declutter_dig_pit"
+            res = self._write_action(
+                bb, "dig", {"pos": list(p1), "collect": False},
+                lambda _c=p1: self.gateway.client.dig(list(_c), collect=False),
+            )
+            if res == Status.RUNNING and not bb.get("pending_frozen"):
+                self.gateway.write_through_dig(bb.dimension, p1)
+                self._declutter_stage = "dig2"
+            elif res == Status.FAILURE:
+                self.gateway.unreachable.record_failure(bb.dimension, p1, "dig", bb.last_action_outcome)
+                self._reset_declutter_state()
+                self._declutter_spot_cooldowns[stand] = now + 60.0
+            return res
+
+        if self._declutter_stage == "dig2":
+            p2 = (cx, fy - 2, cz)
+            bb.last_action_outcome = "recovery_declutter_dig_pit"
+            res = self._write_action(
+                bb, "dig", {"pos": list(p2), "collect": False},
+                lambda _c=p2: self.gateway.client.dig(list(_c), collect=False),
+            )
+            if res == Status.RUNNING and not bb.get("pending_frozen"):
+                self.gateway.write_through_dig(bb.dimension, p2)
+                self._declutter_stage = "look"
+            elif res == Status.FAILURE:
+                self.gateway.unreachable.record_failure(bb.dimension, p2, "dig", bb.last_action_outcome)
+                self._declutter_queue.clear()
+                self._declutter_stage = "bury"
+                self._declutter_spot_cooldowns[stand] = now + 60.0
+            return res
+
+        if self._declutter_stage == "look":
+            tx, ty, tz = cx + 0.5, float(fy) - 1.5, cz + 0.5
+            bb.last_action_outcome = "recovery_declutter_aim_pit"
+            res = self._write_action(
+                bb, "look", {"x": tx, "y": ty, "z": tz},
+                lambda _x=tx, _y=ty, _z=tz: self.gateway.client.look_at(_x, _y, _z),
+            )
+            if res == Status.RUNNING and not bb.get("pending_frozen"):
+                self._declutter_stage = "drop"
+            elif res == Status.FAILURE:
+                self._declutter_queue.clear()
+                self._declutter_stage = "bury"
+            return res
+
+        if self._declutter_stage == "drop":
+            while self._declutter_queue:
+                item, cnt = self._declutter_queue.pop(0)
+                have = int(bb.inventory_counts.get(item, 0))
+                if have <= 0:
+                    continue
+                qty = min(cnt, have)
+                bb.last_action_outcome = f"recovery_declutter:{item}x{qty}"
+                res = self._write_action(
+                    bb, "drop", {"item": item, "count": qty},
+                    lambda _i=item, _q=qty: self.gateway.client.drop(_i, _q),
+                )
+                if res == Status.RUNNING and not bb.get("pending_frozen") and str(bb.last_failure_reason or "").endswith(":inventory_full"):
+                    bb.last_failure_reason = ""
+                if not self._declutter_queue or res == Status.FAILURE:
+                    self._declutter_stage = "bury"
+                return res
+            self._declutter_stage = "bury"
+
+        if self._declutter_stage == "bury":
+            cap = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
+            self._reset_declutter_state()
+            self._declutter_cooldown_until = now + 30.0
+            if cap is not None:
+                p1 = (cx, fy - 1, cz)
+                bb.last_action_outcome = f"recovery_declutter_bury:{cap}"
+                res = self._write_action(
+                    bb, "place", {"item": cap, "pos": list(p1)},
+                    lambda _cap=cap, _c=p1: self.gateway.client.place_block(_cap, _c[0], _c[1], _c[2]),
+                )
+                if res == Status.RUNNING and not bb.get("pending_frozen"):
+                    self.gateway.write_through_place(bb.dimension, p1, cap)
+                return res
             return None
-        item, cnt = choice
-        self._drop_cooldown_until[item] = now + 15.0
-        bb.last_action_outcome = f"recovery_declutter:{item}x{cnt}"
-        res = self._write_action(
-            bb,
-            "drop",
-            {"item": item, "count": cnt},
-            lambda _i=item, _c=cnt: self.gateway.client.drop(_i, _c),
-        )
-        if res == Status.RUNNING and not bb.get("pending_frozen") and str(bb.last_failure_reason or "").endswith(":inventory_full"):
-            bb.last_failure_reason = ""
-        return res
+
+        return None
 
     def _find_open_water_bank(self, bb: Blackboard) -> Optional[Coord3]:
         """Find dry footing at the waterline beyond the local shore search."""
@@ -681,14 +881,17 @@ class LocalRecoveryBranch(Node):
 
         owned = load_owned_stations(bb, self.gateway.db).get("crafting_table", {})
         self._shelter_bench = tuple(owned["pos"]) if owned.get("shelter") and owned.get("dim") == bb.dimension else None
+        burrow_entered = bb.get("burrow_entered_mono")
+        burrow_age = (time.monotonic() - float(burrow_entered)) if burrow_entered is not None else 0.0
         if (
             not in_water
             and bb.get("in_sealed_burrow")
             and bb.get("sealed_burrow_cap")
             and not bb.get("shelter_wait_credit_exhausted")
+            and burrow_age < 180.0
             and not bb.get("unstuck_needed")
         ):
-            if str(bb.last_failure_reason or "").endswith(":inventory_full"):
+            if self._declutter_stage or str(bb.last_failure_reason or "").endswith(":inventory_full"):
                 declutter_res = self._try_declutter_inventory(bb)
                 if declutter_res is not None:
                     return declutter_res

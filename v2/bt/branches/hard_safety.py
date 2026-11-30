@@ -1014,6 +1014,8 @@ class HardSafetyBranch(Node):
         cap_ent = self.gateway.get_block(bb.dimension, cap_cell, max_age=2.0, allow_fetch=True)
         if cap_ent is not None and cap_ent.name not in NON_SOLID_BLOCKS:
             bb.set("in_sealed_burrow", True, writer=self.name)
+            if bb.get("burrow_entered_mono") is None:
+                bb.set("burrow_entered_mono", time.monotonic(), writer=self.name)
             bb.set("sealed_burrow_cap", (bb.dimension, cap_cell), writer=self.name)
             bb.set("placed_burrow_roof", None, writer=self.name)
             bb.last_action_outcome = "safety_burrow_sealed"
@@ -1038,6 +1040,8 @@ class HardSafetyBranch(Node):
         if ok:
             self.gateway.write_through_place(bb.dimension, cap_cell, scaffold)
             bb.set("in_sealed_burrow", True, writer=self.name)
+            if bb.get("burrow_entered_mono") is None:
+                bb.set("burrow_entered_mono", time.monotonic(), writer=self.name)
             bb.set("sealed_burrow_cap", (bb.dimension, cap_cell), writer=self.name)
             bb.set("placed_burrow_roof", (bb.dimension, cap_cell, scaffold), writer=self.name)
             bb.last_action_outcome = "safety_burrow_sealed"
@@ -1388,12 +1392,17 @@ class HardSafetyBranch(Node):
                 extended = self._extend_burrow_away_from_mobs(bb, close_hostiles)
                 if extended is not None:
                     return extended
-            safe_to_leave = not close_hostiles and (not is_night or (not recently_hurt and (in_side_gallery or bb.health >= 14.0)))
+            entered = bb.get("burrow_entered_mono")
+            burrow_age = (time.monotonic() - float(entered)) if entered is not None else 0.0
+            safe_to_leave = not close_hostiles and (
+                not is_night or (not recently_hurt and (in_side_gallery or bb.health >= 14.0 or burrow_age >= 180.0))
+            )
             if exposed or safe_to_leave:
                 reopened = None if exposed else self._reopen_burrow(bb)
                 if not exposed and (reopened == Status.FAILURE or (reopened is not None and bb.get("pending_frozen"))):
                     return reopened
                 bb.set("in_sealed_burrow", False, writer=self.name)
+                bb.set("burrow_entered_mono", None, writer=self.name)
                 bb.set("sealed_burrow_cap", None, writer=self.name)
                 bb.set("placed_burrow_roof", None, writer=self.name)
                 self._burrow_origin = None
@@ -1402,6 +1411,8 @@ class HardSafetyBranch(Node):
                     return reopened
 
         if not bb.get("in_sealed_burrow"):
+            if bb.get("burrow_entered_mono") is not None:
+                bb.set("burrow_entered_mono", None, writer=self.name)
             self._burrow_side_after = None
             self._burrow_side_target = None
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.domain import (
@@ -15,6 +15,7 @@ from v2.domain import (
     NON_SOLID_BLOCKS,
     PASS_THROUGH_BLOCKS,
     PICKAXE_TIERS,
+    PLANK_ITEMS,
     SCAFFOLD_BLOCKS,
     SOFT_OCCLUDERS,
     WATER_BLOCKS,
@@ -104,6 +105,7 @@ class ReturnToSurfaceTask(Task):
         *,
         target_y: int = 62,
         max_steps: Optional[int] = None,
+        catalogue: Optional[Any] = None,
     ) -> None:
         super().__init__("return_to_surface")
         self.ctx = ctx
@@ -124,7 +126,7 @@ class ReturnToSurfaceTask(Task):
         self._surface_route_last_pos: Optional[Tuple[float, float, float]] = None
         self._no_pick_hard_digs: int = 0
         self._escape_pick_failed: bool = False
-        self._escape_catalogue: Optional[Any] = None
+        self._escape_catalogue: Optional[Any] = catalogue
         self._open_pillar_stalls: int = 0
         self._open_pillar_last_y: Optional[int] = None
 
@@ -143,34 +145,69 @@ class ReturnToSurfaceTask(Task):
 
     def _craft_escape_pick(self, bb: Blackboard) -> Optional[str]:
         from v2.primitives.craft import CraftPrimitive
-        from v2.tasks.acquire import AcquireItemTask, convertible_planks
+        from v2.tasks.acquire import AcquireItemTask
         from v2.tasks.catalogue import TaskCatalogue
 
         if self._escape_pick_failed:
             return None
-        inv = bb.inventory_counts
-        stone = any(inv.get(item, 0) >= 3 for item in ("cobblestone", "cobbled_deepslate", "blackstone"))
-        planks = convertible_planks(inv)
-        if not stone and inv.get("iron_ingot", 0) < 3 and planks < 3:
-            return None
-        handles = 0 if inv.get("stick", 0) >= 2 else 2
-        if planks < handles:
-            return None
-        has_table = inv.get("crafting_table") or CraftPrimitive(self.ctx).find_nearby_table(bb) is not None
-        spare_planks = planks - handles - (0 if has_table else 4)
-        if spare_planks < 0:
-            return None
-        if stone:
-            pick = "stone_pickaxe"
-        elif inv.get("iron_ingot", 0) >= 3:
-            pick = "iron_pickaxe"
-        elif spare_planks >= 3:
-            pick = "wooden_pickaxe"
-        else:
-            return None
         if self._escape_catalogue is None:
             self._escape_catalogue = TaskCatalogue()
-        res = self.run_child(bb, AcquireItemTask(self.ctx, self._escape_catalogue, pick, 1))
+        inv = bb.inventory_counts
+        rem_planks: Dict[str, int] = {}
+        for plank in PLANK_ITEMS:
+            species = plank.removesuffix("_planks")
+            log_item = f"{species}_stem" if species in {"crimson", "warped"} else f"{species}_log"
+            total = int(inv.get(plank, 0)) + 4 * int(inv.get(log_item, 0))
+            if total > 0:
+                rem_planks[plank] = total
+
+        def _reserve_single_species_planks(needed: int) -> bool:
+            cand = min((p for p, cnt in rem_planks.items() if cnt >= needed), key=lambda p: rem_planks[p], default=None)
+            if cand is None:
+                return False
+            rem_planks[cand] -= needed
+            return True
+
+        has_table = bool(inv.get("crafting_table", 0) > 0 or CraftPrimitive(self.ctx).find_nearby_table(bb) is not None)
+        if not has_table and not _reserve_single_species_planks(4):
+            return None
+        need_sticks = max(0, 2 - int(inv.get("stick", 0)))
+        if need_sticks > 0 and not _reserve_single_species_planks(2):
+            return None
+
+        check_inv: Dict[str, int] = dict(inv)
+        for plank in PLANK_ITEMS:
+            species = plank.removesuffix("_planks")
+            log_item = f"{species}_stem" if species in {"crimson", "warped"} else f"{species}_log"
+            check_inv[plank] = rem_planks.get(plank, 0)
+            check_inv[log_item] = 0
+        check_inv["stick"] = max(int(inv.get("stick", 0)), 2)
+
+        chosen_pick: Optional[str] = None
+        for pick in ("stone_pickaxe", "iron_pickaxe", "wooden_pickaxe"):
+            rec = self._escape_catalogue.get_best_recipe(pick, check_inv)
+            if rec is None:
+                continue
+            ok = True
+            for ing, qty in rec.ingredients.items():
+                if ing == "stick":
+                    if check_inv.get("stick", 0) < qty:
+                        ok = False
+                        break
+                elif ing.endswith("_planks"):
+                    if rem_planks.get(ing, 0) < qty:
+                        ok = False
+                        break
+                elif int(inv.get(ing, 0)) < qty:
+                    ok = False
+                    break
+            if ok:
+                chosen_pick = pick
+                break
+
+        if chosen_pick is None:
+            return None
+        res = self.run_child(bb, AcquireItemTask(self.ctx, self._escape_catalogue, chosen_pick, 1))
         if res in {"FAILED_LOCAL", "NEEDS_AI"}:
             self._clear_child(bb)
             self._escape_pick_failed = True
@@ -364,13 +401,14 @@ class ReturnToSurfaceTask(Task):
             anchor = load_anchor_landmark(self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer="surface")
             if anchor is not None and dist3(bb.pos, anchor) <= 160.0:
                 anchor_center = (anchor[0] + 0.5, float(anchor[1]), anchor[2] + 0.5)
+                has_any_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
                 if not self._surface_relay_failed and self._relay_starts_downhill(bb, anchor):
                     self._surface_relay_failed = True
-                if self._surface_relay_failed:
+                if self._surface_relay_failed or not has_any_pick:
                     ascent = self._follow_open_tread(bb, anchor)
                     if ascent is not None:
                         return ascent
-                    if anchor[1] >= bb.pos[1] + 3 and any(bb.inventory_counts.get(p) for p in PICKAXE_TIERS):
+                    if self._surface_relay_failed and anchor[1] >= bb.pos[1] + 3 and has_any_pick:
                         # A failed horizontal relay cannot clear this rising tunnel. Cut toward the exit locally.
                         self._surface_route_exhausted = True
                         ox, oz = anchor[0] - bb.pos[0], anchor[2] - bb.pos[2]

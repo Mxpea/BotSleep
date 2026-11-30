@@ -46,6 +46,7 @@ class Blackboard:
         # Namespaced arbitrary key-value slots
         self._data: Dict[str, Any] = {}
         self.activity: Deque[ActivityEntry] = deque(maxlen=max_activity)
+        self._active_task_stack: List[str] = []
 
     def set(self, key: str, value: Any, *, writer: str = "system") -> None:
         self._data[key] = value
@@ -60,6 +61,7 @@ class Blackboard:
     def begin_tick(self) -> None:
         self.tick_index += 1
         self.writes_this_tick = 0
+        self._active_task_stack.clear()
 
     @property
     def shield_equipped(self) -> bool:

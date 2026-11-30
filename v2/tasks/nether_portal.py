@@ -39,7 +39,12 @@ from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, convertible_planks
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
-from v2.tasks.mining import ApproachPortalWorksiteTask, _pickaxe_effective_durability, deep_mining_ready
+from v2.tasks.mining import (
+    ApproachPortalWorksiteTask,
+    _pickaxe_effective_durability,
+    deep_mining_ready,
+    ensure_surface_descent_wood,
+)
 from v2.tasks.surface import is_underground, load_anchor_landmark, save_anchor_landmark
 
 
@@ -1139,6 +1144,10 @@ class EnterNetherTask(Task):
                 if convertible_planks(inv) >= planks_needed:
                     return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "diamond_pickaxe", 1))
         has_any_bucket = any(inv.get(item, 0) for item in ("bucket", "water_bucket", "lava_bucket"))
+        if not self._portal_complete_unlit and not has_any_bucket:
+            prep_res = ensure_surface_descent_wood(self, self.ctx, self.catalogue, bb, block_coord(bb.pos)[1], 24)
+            if prep_res is not None:
+                return prep_res
         if (not self._portal_complete_unlit and self._portal_anchor is None
                 and inv.get("lava_bucket") and inv.get("bucket") and not inv.get("water_bucket")):
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "water_bucket", 1))

@@ -1031,23 +1031,10 @@ class MineResourceTask(Task):
             return "NEEDS_AI"
 
         # 1b) Surface descent prep (fy >= 58, target_y <= 32): >= 24 plank-eq (32 when target_y < 0) using nearest log species
-        wood_eq = wood_equivalents(inv)
         if fy >= 58 and self.target_y <= 32 and self.item in _DEEP_OPPORTUNISTIC_ITEMS:
-            req_wood = 32 if self.target_y < 0 else 24
-            if wood_eq < req_wood:
-                if (
-                    self._active_child is not None
-                    and self._active_child.name.startswith("acquire:")
-                    and self._active_child.name.split("x", 1)[0][8:] in OVERWORLD_LOG_TYPES
-                ):
-                    return self.run_child(bb, self._active_child)
-                log_name, has_nearby_logs = nearest_overworld_log(self.ctx, bb)
-                if has_nearby_logs:
-                    need_logs = max(1, (req_wood - wood_eq + 3) // 4)
-                    return self.run_child(
-                        bb,
-                        AcquireItemTask(self.ctx, self.catalogue, log_name, inv.get(log_name, 0) + need_logs),
-                    )
+            prep_res = ensure_surface_descent_wood(self, self.ctx, self.catalogue, bb, fy, 32 if self.target_y < 0 else 24)
+            if prep_res is not None:
+                return prep_res
 
         diamond_descent = self.item == "diamond" and self.target_y < fy <= 16
         iron_descent = self.item == "raw_iron" and self.target_y < fy < 58
@@ -1056,6 +1043,7 @@ class MineResourceTask(Task):
 
         # 1c) Deep deepslate gate (target_y < 0 and fy >= 0)
         if self.target_y < 0 and fy >= 0:
+            wood_eq = wood_equivalents(inv)
             plank_potential = convertible_planks(inv)
             # Four loose planks can supply the bench while sixteen remain for the descent.
             bench_available = inv.get("crafting_table", 0) > 0 or plank_potential >= 20
@@ -1278,6 +1266,41 @@ class MineResourceTask(Task):
         return "NEEDS_AI"
 
 
+def ensure_surface_descent_wood(
+    task: Task,
+    ctx: PrimitiveContext,
+    catalogue: TaskCatalogue,
+    bb: Blackboard,
+    fy: int,
+    req_wood: int,
+) -> Optional[str]:
+    """Gather nearby overworld logs before descending from surface when carried plank-eq is low."""
+    active_log_child = (
+        isinstance(task._active_child, AcquireItemTask)
+        and task._active_child.item in OVERWORLD_LOG_TYPES
+    )
+    if fy < 58:
+        if active_log_child:
+            task._clear_child(bb)
+        return None
+    inv = bb.inventory_counts
+    wood_eq = wood_equivalents(inv)
+    if wood_eq >= req_wood:
+        if active_log_child:
+            task._clear_child(bb)
+        return None
+    if active_log_child:
+        return task.run_child(bb, task._active_child)
+    log_name, has_nearby_logs = nearest_overworld_log(ctx, bb)
+    if not has_nearby_logs:
+        return None
+    need_logs = max(1, (req_wood - wood_eq + 3) // 4)
+    return task.run_child(
+        bb,
+        AcquireItemTask(ctx, catalogue, log_name, inv.get(log_name, 0) + need_logs),
+    )
+
+
 class ApproachPortalWorksiteTask(MineResourceTask):
     """Excavate a dry access gallery to a build site embedded in underground rock."""
 
@@ -1366,9 +1389,12 @@ class ApproachLavaSourceTask(MineResourceTask):
         return abs(bb.pos[1] - self.target_y) <= 1.5 and dist3(bb.pos, (x + 0.5, y + 0.85, z + 0.5)) <= 3.5
 
     def on_tick(self, bb: Blackboard) -> str:
+        fx, fy, fz = block_coord(bb.pos)
+        prep_res = ensure_surface_descent_wood(self, self.ctx, self.catalogue, bb, fy, 24)
+        if prep_res is not None:
+            return prep_res
         if not _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe"):
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_pickaxe", 1))
-        fx, fy, fz = block_coord(bb.pos)
         self._ensure_trail_loaded(bb)
         self._record_step_and_protect(fx, fy, fz)
         self._sync_trail_to_bb_and_db(bb)
