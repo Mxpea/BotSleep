@@ -44,6 +44,8 @@ from v2.kernel.client import APIError
 from v2.kernel.journal import PendingTransactionJournal
 
 _BOW_MOBS = frozenset({"skeleton", "stray", "bogged", "pillager"})
+_FAST_DIG_SOILS = frozenset({"grass_block", "dirt", "coarse_dirt", "rooted_dirt", "podzol", "mud"})
+_BURROW_CAP_BLOCKS: Tuple[str, ...] = SCAFFOLD_BLOCKS + ("coarse_dirt", "rooted_dirt", "podzol", "mud")
 
 _WEAPON_BASE_DAMAGE: Dict[str, float] = {
     "netherite_axe": 10.0,
@@ -149,6 +151,8 @@ class HardSafetyBranch(Node):
         self._retreat_blocked_eid: Optional[int] = None
         self._swim_retreat_stalls: Dict[int, int] = {}
         self._swim_retreat_check: Optional[Tuple[int, Tuple[float, float, float], float]] = None
+        self._recent_death_records: Deque[Tuple[float, str, Tuple[float, float, float]]] = deque(maxlen=20)
+        self._seen_death_count: int = 0
 
     def stop(self, bb: Blackboard) -> None:
         """Pure-memory reset on preemption (zero HTTP calls)."""
@@ -175,6 +179,50 @@ class HardSafetyBranch(Node):
         if hp_dropped or any(e.get("type") == "hurt" for e in bb.recent_events):
             return True
         return bb.last_hurt_at > 0.0 and (time.time() - bb.last_hurt_at) <= 6.0
+
+    def _sync_recent_deaths(self, bb: Blackboard, now_mono: float) -> None:
+        deaths = bb.death_positions
+        if len(deaths) < self._seen_death_count:
+            self._recent_death_records.clear()
+            self._seen_death_count = 0
+        while self._seen_death_count < len(deaths):
+            dim, pos = deaths[self._seen_death_count]
+            self._seen_death_count += 1
+            if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                self._recent_death_records.append((now_mono, str(dim), (float(pos[0]), float(pos[1]), float(pos[2]))))
+        while self._recent_death_records and (now_mono - self._recent_death_records[0][0]) > 120.0:
+            self._recent_death_records.popleft()
+
+    def _recent_nearby_deaths(
+        self,
+        bb: Blackboard,
+        now_mono: float,
+        *,
+        window_s: float = 120.0,
+        max_dist: float = 48.0,
+    ) -> int:
+        count = sum(
+            1
+            for ts, dim, pos in self._recent_death_records
+            if (now_mono - ts) <= window_s and dim == bb.dimension and dist3(bb.pos, pos) <= max_dist
+        )
+        extra = bb.get("recent_death_records")
+        if isinstance(extra, (list, tuple)):
+            now_wall = time.time()
+            extra_count = 0
+            for entry in extra:
+                if isinstance(entry, (list, tuple)) and len(entry) == 3:
+                    ts, dim, pos = entry
+                    if (
+                        (now_wall - float(ts)) <= window_s
+                        and str(dim) == bb.dimension
+                        and isinstance(pos, (list, tuple))
+                        and len(pos) == 3
+                        and dist3(bb.pos, pos) <= max_dist
+                    ):
+                        extra_count += 1
+            count = max(count, extra_count)
+        return count
 
     def _cave_spider_behind_rock(self, bb: Blackboard, pos: Sequence[float]) -> bool:
         """Check for a thick rock barrier across both body heights in a deep mineshaft."""
@@ -682,7 +730,7 @@ class HardSafetyBranch(Node):
         d: float,
         *,
         urgent_melee: bool = False,
-    ) -> Tuple[float, Optional[float], float, bool]:
+    ) -> Optional[Tuple[float, Optional[float], float, bool]]:
         """Compute multi-threat repulsion points and select dry retreat using bounded single-batch probes."""
         px, py, pz = bb.pos
         fy = math.floor(py)
@@ -810,7 +858,12 @@ class HardSafetyBranch(Node):
         if best is not None:
             return best[0], best[1], best[2], True
 
-        return round(px + ux * retreat_step, 1), None, round(pz + uz * retreat_step, 1), False
+        for step_dist in (2.5, 2.0):
+            best = _probe_pass(step_dist, (-2, -1, 0, 1, 2), (0, 1, -1), angles)
+            if best is not None:
+                return best[0], best[1], best[2], True
+
+        return None
 
     def _nearby_rock_cover(self, bb: Blackboard, shooter: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
         """Use observed terrain within two steps when a close archer has a clear shot."""
@@ -909,6 +962,9 @@ class HardSafetyBranch(Node):
             return None
         if cell in (bb.get("protected_cells") or ()) or self._is_los_occluded(bb, shooter["pos"]):
             return None
+        if self._has_known_no_support(bb, cell):
+            self._arrow_cover_retry_after = time.monotonic() + 8.0
+            return None
         bb.last_action_outcome = "safety_arrow_cover"
         status, _, ok = self._write_action(
             bb, "place", {"item": material, "pos": list(cell)},
@@ -920,35 +976,198 @@ class HardSafetyBranch(Node):
             self._arrow_cover_retry_after = time.monotonic() + 8.0
         return status
 
-    def _can_safe_burrow(self, bb: Blackboard) -> bool:
-        needs_soil = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is None
-        if needs_soil and (not self._last_all_near or self._last_all_near[0][0] < 6):
+    def _has_known_no_support(self, bb: Blackboard, cell: Coord3) -> bool:
+        """Return True when all 6 orthogonal neighbors are known and non-solid."""
+        cx, cy, cz = cell
+        nbs = (
+            (cx + 1, cy, cz),
+            (cx - 1, cy, cz),
+            (cx, cy + 1, cz),
+            (cx, cy - 1, cz),
+            (cx, cy, cz + 1),
+            (cx, cy, cz - 1),
+        )
+        fetched = self.gateway.prefetch_blocks(bb.dimension, nbs, max_age=2.0)
+        ents = [fetched.get(c) for c in nbs]
+        if any(e is None for e in ents):
             return False
-        fx, fy, fz = block_coord(bb.pos)
+        return all(e.name in NON_SOLID_BLOCKS for e in ents if e is not None)
+
+    def _burrow_threat_dist_ok(
+        self,
+        bb: Blackboard,
+        *,
+        nearby_threats: Optional[Sequence[Tuple[float, Dict[str, Any]]]] = None,
+        from_pos: Optional[Sequence[float]] = None,
+    ) -> bool:
+        threats = nearby_threats if nearby_threats is not None else self._last_all_near
+        if not threats:
+            threats = self._collect_actionable_threats(bb, 8.0)
+        for dist_val, ent in threats:
+            d_check = dist3(from_pos, ent["pos"]) if from_pos is not None else dist_val
+            min_req = 6.0 if ent.get("name") == "creeper" else 4.5
+            if d_check < min_req:
+                return False
+        return True
+
+    def _inspect_burrow_column(
+        self,
+        bb: Blackboard,
+        origin: Coord3,
+        *,
+        needs_soil: bool,
+        blocks: Optional[Dict[Coord3, Any]] = None,
+    ) -> Tuple[bool, bool]:
+        fx, fy, fz = origin
         column = [(fx, fy - dy, fz) for dy in (1, 2, 3)]
         sides = [(fx + dx, fy - dy, fz + dz) for dy in (1, 2) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
-        blocks = self.gateway.prefetch_blocks(bb.dimension, column + sides)
+        if blocks is None:
+            blocks = self.gateway.prefetch_blocks(bb.dimension, column + sides)
         d1, d2, floor = (blocks.get(cell) for cell in column)
         if d1 is None or d1.name in (AIR_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | self._BURROW_PROTECTED) or d1.name.endswith("_bed"):
-            return False
+            return False, False
         if d2 is None or d2.name in (LIQUID_BLOCKS | HAZARD_BLOCKS | self._BURROW_PROTECTED) or d2.name.endswith("_bed"):
-            return False
+            return False, False
         if floor is None or floor.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS):
-            return False
+            return False, False
+        if any((nb := blocks.get(cell)) is None or nb.name in (LIQUID_BLOCKS | HAZARD_BLOCKS) for cell in sides):
+            return False, False
         if needs_soil:
-            # Digging these blocks by hand supplies the dirt needed to close the roof.
-            if any(block.name not in {"grass_block", "dirt"} for block in (d1, d2)):
-                return False
+            # Digging fast non-gravity soils by hand supplies the block needed to close the roof.
+            if any(block.name not in _FAST_DIG_SOILS for block in (d1, d2)):
+                return False, False
             if any((nb := blocks.get(cell)) is None or nb.name in NON_SOLID_BLOCKS for cell in sides):
-                return False
-        return all((nb := blocks.get(cell)) is not None and nb.name not in (LIQUID_BLOCKS | HAZARD_BLOCKS) for cell in sides)
+                return False, True
+        return True, False
 
-    def _step_emergency_burrow(self, bb: Blackboard) -> Optional[Status]:
+    def _can_safe_burrow(
+        self,
+        bb: Blackboard,
+        *,
+        nearby_threats: Optional[Sequence[Tuple[float, Dict[str, Any]]]] = None,
+    ) -> bool:
+        needs_soil = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is None
+        if needs_soil and not self._burrow_threat_dist_ok(bb, nearby_threats=nearby_threats):
+            return False
+        valid, _ = self._inspect_burrow_column(bb, block_coord(bb.pos), needs_soil=needs_soil)
+        return valid
+
+    def _find_adjacent_burrow_step(
+        self,
+        bb: Blackboard,
+        *,
+        nearby_threats: Optional[Sequence[Tuple[float, Dict[str, Any]]]] = None,
+    ) -> Optional[Coord3]:
+        st = bb.status
+        if st.get("in_water") or st.get("submerged") or not st.get("on_ground", True):
+            return None
+        if pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is not None:
+            return None
+        if not self._burrow_threat_dist_ok(bb, nearby_threats=nearby_threats):
+            return None
+        fx, fy, fz = block_coord(bb.pos)
+        origin = (fx, fy, fz)
+        valid_here, slope_sides_only = self._inspect_burrow_column(bb, origin, needs_soil=True)
+        if valid_here or not slope_sides_only:
+            return None
+
+        coords = [
+            (fx + ox, yy, fz + oz)
+            for ox in range(-2, 3)
+            for oz in range(-2, 3)
+            for yy in range(fy - 4, fy + 3)
+        ]
+        blocks = self.gateway.prefetch_blocks(bb.dimension, coords, max_age=2.0)
+        passable = PASS_THROUGH_BLOCKS - HAZARD_BLOCKS
+        threats = nearby_threats if nearby_threats is not None else self._last_all_near
+        if not threats:
+            threats = self._collect_actionable_threats(bb, 18.0)
+
+        best_score: Optional[Tuple[float, int, int, Coord3]] = None
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+            cardinal = abs(dx) + abs(dz) == 1
+            for dy in (0, -1, 1):
+                cand = (fx + dx, fy + dy, fz + dz)
+                if self._retreat_blocked(bb, cand) or self.gateway.unreachable.is_blocked(bb.dimension, cand, "burrow_step"):
+                    continue
+                if not self._is_dry_ground_cell(bb.dimension, cand, allow_fetch=False):
+                    continue
+                if dy == 1:
+                    head_jump = blocks.get((fx, fy + 2, fz))
+                    if head_jump is None or head_jump.name not in passable:
+                        continue
+                elif dy == -1:
+                    drop_top = blocks.get((cand[0], fy + 1, cand[2]))
+                    if drop_top is None or drop_top.name not in passable:
+                        continue
+                if not cardinal:
+                    top_y = max(fy, cand[1])
+                    c1 = all((b := blocks.get((fx + dx, top_y + h, fz))) is not None and b.name in passable for h in (0, 1))
+                    c2 = all((b := blocks.get((fx, top_y + h, fz + dz))) is not None and b.name in passable for h in (0, 1))
+                    if not (c1 or c2):
+                        continue
+                col_ok, _ = self._inspect_burrow_column(bb, cand, needs_soil=True, blocks=blocks)
+                if not col_ok:
+                    continue
+                center = (cand[0] + 0.5, float(cand[1]), cand[2] + 0.5)
+                if not self._burrow_threat_dist_ok(bb, nearby_threats=threats, from_pos=center):
+                    continue
+                min_d = min((dist3(center, ent["pos"]) for _, ent in threats), default=18.0)
+                score = (round(min_d, 3), 1 if cardinal else 0, 1 if dy == 0 else 0, cand)
+                if best_score is None or score[:3] > best_score[:3]:
+                    best_score = score
+        return best_score[3] if best_score is not None else None
+
+    def _try_deepen_burrow(self, bb: Blackboard, bx: int, target_y: int) -> bool:
+        if self._burrow_origin is None:
+            return False
+        bz = self._burrow_origin[2]
+        d3 = self.gateway.get_block(bb.dimension, (bx, target_y - 1, bz), allow_fetch=True)
+        f3 = self.gateway.get_block(bb.dimension, (bx, target_y - 2, bz), allow_fetch=True)
+        if (
+            d3 is not None and d3.name not in (NON_SOLID_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | self._BURROW_PROTECTED)
+            and f3 is not None and f3.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS)
+        ):
+            self._burrow_deep = True
+            return True
+        return False
+
+    def _step_emergency_burrow(
+        self,
+        bb: Blackboard,
+        *,
+        nearby_threats: Optional[Sequence[Tuple[float, Dict[str, Any]]]] = None,
+    ) -> Optional[Status]:
         if self._burrow_origin is None:
             if time.monotonic() < self._burrow_cooldown_until:
                 return None
-            if not self._can_safe_burrow(bb):
-                return None
+            if not self._can_safe_burrow(bb, nearby_threats=nearby_threats):
+                step_cell = self._find_adjacent_burrow_step(bb, nearby_threats=nearby_threats)
+                if step_cell is None:
+                    return None
+                bb.last_action_outcome = "safety_burrow_step"
+                target = {
+                    "x": step_cell[0] + 0.5,
+                    "y": float(step_cell[1]),
+                    "z": step_cell[2] + 0.5,
+                    "range": 0.35,
+                    "timeout_ms": 1500,
+                    "stop_on": ["hurt", "death"],
+                }
+                status_ret, _, ok = self._write_action(
+                    bb,
+                    "move_to",
+                    target,
+                    lambda _t=target: self.gateway.client.move_to(**_t),
+                )
+                if not ok and not bb.get("pending_frozen"):
+                    self.gateway.unreachable.record_failure(
+                        bb.dimension,
+                        step_cell,
+                        "burrow_step",
+                        self._last_write_error_code or "move_failed",
+                    )
+                return status_ret
             self._burrow_origin = block_coord(bb.pos)
             self._burrow_deep = False
             self._burrow_settle_stalls = 0
@@ -1024,10 +1243,31 @@ class HardSafetyBranch(Node):
             self._last_retreat_failed = False
             return Status.FAILURE
 
-        scaffold = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
+        scaffold = pick_best_item(bb.inventory_counts, _BURROW_CAP_BLOCKS)
         if scaffold is None:
             self._burrow_origin = None
             self._burrow_deep = False
+            return None
+
+        if self._has_known_no_support(bb, cap_cell):
+            if not self._burrow_deep and self._try_deepen_burrow(bb, bx, target_y):
+                dig_cell = (bx, target_y - 1, bz)
+                bb.last_action_outcome = "safety_burrow_dig"
+                status_ret, _, ok = self._write_action(
+                    bb,
+                    "dig",
+                    {"pos": list(dig_cell), "collect": True},
+                    lambda _c=dig_cell: self.gateway.client.dig(list(_c), collect=True),
+                )
+                if ok:
+                    self.gateway.write_through_dig(bb.dimension, dig_cell)
+                else:
+                    self._burrow_origin = None
+                    self._burrow_deep = False
+                return status_ret
+            self._burrow_origin = None
+            self._burrow_deep = False
+            self._burrow_cooldown_until = time.monotonic() + 10.0
             return None
 
         bb.last_action_outcome = "safety_burrow_cap"
@@ -1051,14 +1291,7 @@ class HardSafetyBranch(Node):
             self._evasion_active = False
             bb.set("threat_hysteresis_active", False, writer=self.name)
         elif "no_support" in bb.last_action_outcome and not self._burrow_deep:
-            d3 = self.gateway.get_block(bb.dimension, (bx, target_y - 1, bz), allow_fetch=True)
-            f3 = self.gateway.get_block(bb.dimension, (bx, target_y - 2, bz), allow_fetch=True)
-            if (
-                d3 is not None and d3.name not in (NON_SOLID_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | self._BURROW_PROTECTED)
-                and f3 is not None and f3.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS)
-            ):
-                self._burrow_deep = True
-            else:
+            if not self._try_deepen_burrow(bb, bx, target_y):
                 self._burrow_origin = None
         else:
             self._burrow_origin = None
@@ -1184,10 +1417,10 @@ class HardSafetyBranch(Node):
 
     def update(self, bb: Blackboard) -> Status:
         st = bb.status
+        now_mono = time.monotonic()
+        self._sync_recent_deaths(bb, now_mono)
         if not st.get("alive", True):
             return Status.RUNNING
-
-        now_mono = time.monotonic()
         if st.get("on_ground") and not any(st.get(k) for k in ("in_lava", "on_fire", "in_water", "submerged")):
             self._last_dry_footing = (bb.dimension, block_coord(bb.pos), now_mono)
         hp_dropped = self._prev_health is not None and bb.health < self._prev_health
@@ -1495,6 +1728,29 @@ class HardSafetyBranch(Node):
             and not st.get("in_water")
             and not st.get("submerged")
         ):
+            fy = block_coord(bb.pos)[1]
+            unarmed_unshielded = not self._has_shield(bb) and not self._has_melee_weapon(bb.inventory_counts)
+            death_spiral = self._recent_nearby_deaths(bb, now_mono, window_s=120.0, max_dist=48.0) >= 2
+            night_near = (
+                self._collect_actionable_threats(bb, 18.0, recently_hurt=recently_hurt)
+                if (fy >= 58 and (unarmed_unshielded or death_spiral))
+                else self._last_all_near
+            )
+            unoccluded_night_near = (
+                night_near
+                if recently_hurt
+                else [
+                    (dist, mob)
+                    for dist, mob in night_near
+                    if not self._is_los_occluded(bb, mob["pos"])
+                ]
+            )
+            early_night_shelter = (
+                fy >= 58
+                and (unarmed_unshielded or death_spiral)
+                and bool(unoccluded_night_near)
+                and (bb.health <= 16.0 or any(4.5 <= dist <= 14.0 for dist, _ in unoccluded_night_near))
+            )
             # At a shaft mouth a wounded, hungry miner can still dig while a group is approaching.
             # Once a pursuer is within striking distance, leave the immediate response to combat.
             exposed_to_group = (
@@ -1508,7 +1764,7 @@ class HardSafetyBranch(Node):
             )
             has_ranged = any(str(e.get("name") or "") in RANGED_MOBS for _, e in self._last_all_near)
             should_burrow = (
-                self._burrow_origin is not None or exposed_to_group
+                self._burrow_origin is not None or exposed_to_group or early_night_shelter
                 or (
                     bb.health <= 10 and bool(self._last_all_near)
                     and (
@@ -1520,7 +1776,10 @@ class HardSafetyBranch(Node):
                 )
             )
             if should_burrow:
-                burrow_res = self._step_emergency_burrow(bb)
+                burrow_res = self._step_emergency_burrow(
+                    bb,
+                    nearby_threats=night_near if early_night_shelter else None,
+                )
                 if burrow_res is not None:
                     return burrow_res
 
@@ -1585,7 +1844,11 @@ class HardSafetyBranch(Node):
             return self._raise_shield(bb, tname)
 
         # Terrain-aware retreat via Pathfinder3D
-        rx, ry, rz, found_path = self._select_terrain_retreat_target(bb, threat, d, urgent_melee=urgent_melee)
+        retreat_target = self._select_terrain_retreat_target(bb, threat, d, urgent_melee=urgent_melee)
+        if retreat_target is None:
+            rx, ry, rz, found_path = px, None, pz, False
+        else:
+            rx, ry, rz, found_path = retreat_target
         if not found_path and (not occluded or recently_hurt):
             if tname != "creeper" and ((d <= 3.5 and has_weapon) or d <= 2.5):
                 return self._strike_with_best_weapon(bb, threat, tname, max_hits=2 if has_weapon else 1)

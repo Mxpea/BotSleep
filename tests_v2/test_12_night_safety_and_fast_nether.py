@@ -113,13 +113,13 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                                 break
                         self.assertEqual(bool(rt.bb.get("in_sealed_burrow")), sealed)
                         if sealed:
-                            self.assertEqual(sim.block_name(0, 64, 0), "dirt")
-                            self.assertEqual(sim.pos[1], 62)
+                            self.assertEqual(sim.block_name(0, 63, 0), "dirt")
+                            self.assertEqual(sim.pos[1], 61)
                             sim.entities.clear()
                             sim.time_of_day = 500
                             rt.tick_once()
                             self.assertFalse(rt.bb.get("in_sealed_burrow"))
-                            self.assertEqual(sim.block_name(0, 64, 0), "air")
+                            self.assertEqual(sim.block_name(0, 63, 0), "air")
                             self.assertLessEqual(rt.bb.writes_this_tick, 1)
                         else:
                             self.assertEqual(sim.block_name(0, 63, 0), "stone")
@@ -154,8 +154,8 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                         break
 
                 self.assertTrue(rt.bb.get("in_sealed_burrow"))
-                self.assertEqual(sim.pos[1], 62.0)  # dug down 2 blocks (63, 62)
-                self.assertEqual(sim.block_name(0, 64, 0), "cobblestone")  # capped overhead!
+                self.assertEqual(sim.pos[1], 61.0)  # dug down 3 blocks (63, 62, 61) for solid side support
+                self.assertEqual(sim.block_name(0, 63, 0), "cobblestone")  # capped overhead with side support!
 
                 # While night and health < 14.0, burrow stays sealed and HardSafety yields to LocalRecovery (eat)
                 rt.tick_once()
@@ -173,7 +173,7 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                     rt.tick_once()
                     self.assertEqual(rt.bb.last_action_outcome, "waiting_in_shelter")
                     self.assertEqual(rt.bb.writes_this_tick, 0)
-                self.assertEqual(sim.block_name(0, 64, 0), "cobblestone")
+                self.assertEqual(sim.block_name(0, 63, 0), "cobblestone")
                 rt.mount_goal(None)
 
                 # Once threats move away (safe) and health >= 14.0, clear in_sealed_burrow!
