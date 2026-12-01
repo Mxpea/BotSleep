@@ -8,7 +8,7 @@ from typing import Deque, Optional, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.bt.kernel import Node, Status
-from v2.domain import dist2_xz, dist3
+from v2.domain import block_coord, dist2_xz, dist3
 
 
 class LoopWatchdogNode(Node):
@@ -89,9 +89,10 @@ class LoopWatchdogNode(Node):
             unstuck_level = 0
         self._last_inv_sig = inv_sig
 
-        # Bounding-Sphere progress invariant (ignores idle, sleeping, frozen, furnace wait, or active safety preemption;
-        # stays active when in_water/submerged even between goals so bobbing still escalates PhysicalUnstuckBranch)
+        # Bounding-Sphere progress invariant (ignores surface idle, sleeping, frozen, furnace wait, or active safety preemption;
+        # stays active when in_water/submerged or underground in overworld (fy < 54) even between goals)
         in_water = bool(bb.status.get("in_water") or bb.status.get("submerged"))
+        underground_overworld = bb.dimension == "overworld" and block_coord(bb.pos)[1] < 54
         waiting_in_shelter = bb.last_action_outcome == "waiting_in_shelter" and not bb.get("shelter_wait_credit_exhausted")
         skip_sphere = (
             bb.paused
@@ -99,7 +100,7 @@ class LoopWatchdogNode(Node):
             or bool(bb.status.get("is_sleeping", False))
             or waiting_in_shelter or bb.last_action_outcome in {"smelt_waiting_furnace", "nether_portal_waiting"}
             or bb.active_branch in {"HardSafetyBranch", "PendingUnknownGuard"}
-            or (not bb.active_goal_name and unstuck_level == 0 and not in_water)
+            or (not bb.active_goal_name and unstuck_level == 0 and not in_water and not underground_overworld)
         )
         sphere_stalled = False
         if not skip_sphere:

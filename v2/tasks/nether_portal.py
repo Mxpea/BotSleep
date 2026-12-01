@@ -23,6 +23,7 @@ from v2.domain import (
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     PASS_THROUGH_BLOCKS,
+    PICKAXE_TIERS,
     RANGED_MOBS,
     STABLE_ROCK_BLOCKS,
     WATER_BLOCKS,
@@ -47,7 +48,13 @@ from v2.tasks.mining import (
     ensure_surface_descent_wood,
     ensure_surface_portable_stations,
 )
-from v2.tasks.surface import is_underground, load_anchor_landmark, save_anchor_landmark
+from v2.tasks.surface import (
+    check_underground_tool_and_wood_guard,
+    handle_active_tool_or_surface_child,
+    is_underground,
+    load_anchor_landmark,
+    save_anchor_landmark,
+)
 
 
 class EnterNetherTask(Task):
@@ -1005,6 +1012,21 @@ class EnterNetherTask(Task):
         if bb.dimension == "the_nether":
             return "COMPLETED"
 
+        if (
+            self._active_child is not None
+            and (
+                self._active_child.name == "return_to_surface"
+                or (
+                    not self._portal_complete_unlit
+                    and isinstance(self._active_child, AcquireItemTask)
+                    and self._active_child.item in PICKAXE_TIERS
+                )
+            )
+        ):
+            child_res = handle_active_tool_or_surface_child(self, bb)
+            if child_res is not None:
+                return child_res
+
         # A material trip may travel well beyond the portal's work radius.
         if isinstance(self._active_child, AcquireItemTask) and (
             self._active_child.item == "cobblestone" or
@@ -1099,6 +1121,30 @@ class EnterNetherTask(Task):
                 self._portal_complete_unlit = True
             elif obs_anchor is not None and obs_count >= 4:
                 partial_ruined = (obs_anchor, obs_count)
+
+        # 1.75) Underground overworld tool/wood stop-loss before approaching/excavating without a portal frame
+        if not self._portal_complete_unlit and bb.dimension == "overworld":
+            _, fy, _ = block_coord(bb.pos)
+            if fy < 54:
+                frame_has_obsidian = False
+                if self._portal_anchor is not None:
+                    f_cells = self._frame_cells(self._portal_anchor, axis=self._portal_axis)
+                    f_blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, f_cells, max_age=3.0)
+                    frame_has_obsidian = any(
+                        (ent := f_blocks.get(c)) is not None and ent.name == "obsidian"
+                        for c in f_cells
+                    )
+                if (
+                    self._portal_anchor is None
+                    or not frame_has_obsidian
+                    or isinstance(self._active_child, ApproachPortalWorksiteTask)
+                    or bb.last_failure_reason == "dig:no_proper_tool"
+                ):
+                    guard_res = check_underground_tool_and_wood_guard(
+                        self, self.ctx, self.catalogue, bb, fy, "stone_pickaxe",
+                    )
+                    if guard_res is not None:
+                        return guard_res
 
         # 2) Ensure speedrun portal kit: flint_and_steel always; pickaxe/bucket only if casting needed
         inv = bb.inventory_counts
@@ -1236,13 +1282,19 @@ class EnterNetherTask(Task):
                         return "UNKNOWN"
                 self._quench_water_pos = None
             # Clear any temporary mold/scaffold blocks left inside the 2x3 portal interior before lighting!
+            has_any_pick = any(inv.get(p, 0) > 0 for p in PICKAXE_TIERS)
             for ic in interior:
                 ient = fetched.get(ic)
                 if ient is not None and ient.name not in (AIR_BLOCKS | {"fire", "nether_portal"}):
                     if ient.name == "obsidian" and not _has_pickaxe_tier(inv, "diamond_pickaxe"):
                         self._portal_complete_unlit = True
                         return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "diamond_pickaxe", 1))
-                    out = self._dig.dig_block(bb, ic, collect=self._excavated_worksite != anchor)
+                    out = self._dig.dig_block(
+                        bb,
+                        ic,
+                        collect=self._excavated_worksite != anchor,
+                        allow_barehand_escape=(ient.name != "obsidian" and not has_any_pick),
+                    )
                     return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
             # Frame complete & interior clear! Ignite bottom obsidian with flint_and_steel!
             out = self._fluid.ignite(bb, (anchor[0], anchor[1] - 1, anchor[2]))

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.domain import (
@@ -14,6 +14,7 @@ from v2.domain import (
     LEAF_BLOCKS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
+    OVERWORLD_LOG_TYPES,
     PASS_THROUGH_BLOCKS,
     PICKAXE_TIERS,
     PLANK_ITEMS,
@@ -23,6 +24,8 @@ from v2.domain import (
     block_coord,
     dist2_xz,
     dist3,
+    has_in_place_wood_for_pickaxe,
+    is_corpse_recovery_exempt,
     pick_best_item,
 )
 from v2.gateway.world_proxy import VirtualWorldGateway
@@ -95,6 +98,307 @@ def is_underground(bb: Blackboard, gateway: VirtualWorldGateway, *, min_surface_
         (ent := fetched.get(c)) is not None and ent.name not in (AIR_BLOCKS | LEAF_BLOCKS | NON_SOLID_BLOCKS)
         for c in column
     )
+
+
+_PICKAXE_MAX_DURABILITY: Dict[str, int] = {
+    "netherite_pickaxe": 2031,
+    "diamond_pickaxe": 1561,
+    "iron_pickaxe": 250,
+    "stone_pickaxe": 131,
+    "golden_pickaxe": 32,
+    "wooden_pickaxe": 59,
+}
+_PICKAXE_DEFAULT_DURABILITY: Dict[str, int] = {
+    "netherite_pickaxe": 1800,
+    "diamond_pickaxe": 1400,
+    "iron_pickaxe": 220,
+    "stone_pickaxe": 110,
+    "golden_pickaxe": 28,
+    "wooden_pickaxe": 50,
+}
+
+
+def convertible_planks(inv: Dict[str, int]) -> int:
+    """Count total planks available directly or by converting carried overworld logs."""
+    return (
+        4 * sum(inv.get(log, 0) for log in OVERWORLD_LOG_TYPES)
+        + sum(inv.get(plank, 0) for plank in PLANK_ITEMS)
+    )
+
+
+def wood_equivalents(inv: Dict[str, int]) -> int:
+    """Count carried mining supplies in planks, including convertible logs and sticks."""
+    return convertible_planks(inv) + inv.get("stick", 0) // 2
+
+
+def qualifying_pickaxes(min_tier: Optional[str]) -> Tuple[str, ...]:
+    if min_tier and min_tier in PICKAXE_TIERS:
+        return PICKAXE_TIERS[: PICKAXE_TIERS.index(min_tier) + 1]
+    return PICKAXE_TIERS
+
+
+def _extract_item_durability(entry: Dict[str, Any], name: str) -> Optional[int]:
+    dur = entry.get("durability")
+    if isinstance(dur, (list, tuple)) and len(dur) >= 1 and dur[0] is not None:
+        return max(0, int(dur[0]))
+    if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+        return max(0, int(dur))
+    used = entry.get("durability_used")
+    if isinstance(used, (int, float)) and not isinstance(used, bool):
+        max_d = _PICKAXE_MAX_DURABILITY.get(name, 100)
+        return max(0, max_d - int(used))
+    return None
+
+
+def pickaxe_effective_durability(bb: Blackboard, min_tier: Optional[str] = None) -> int:
+    """Sum remaining durability across qualifying pickaxes from bb.inventory['items'] & 'held'."""
+    qualifying = set(qualifying_pickaxes(min_tier))
+    inv_raw = bb.inventory if isinstance(bb.inventory, dict) else {}
+    items = inv_raw.get("items") if isinstance(inv_raw.get("items"), list) else []
+    held = inv_raw.get("held") if isinstance(inv_raw.get("held"), dict) else None
+
+    records: List[List[Any]] = []  # [name, slot, count, dur_or_none]
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        if name not in qualifying:
+            continue
+        cnt = max(1, int(entry.get("count", 1) or 1))
+        slot = entry.get("slot")
+        dur = _extract_item_durability(entry, name)
+        records.append([name, int(slot) if slot is not None else None, cnt, dur])
+
+    if held is not None:
+        h_name = str(held.get("name") or "")
+        if h_name in qualifying:
+            h_slot = int(held["slot"]) if held.get("slot") is not None else None
+            h_dur = _extract_item_durability(held, h_name)
+            matched = False
+            if h_slot is not None:
+                for rec in records:
+                    if rec[0] == h_name and rec[1] == h_slot:
+                        if rec[3] is None and h_dur is not None:
+                            rec[3] = h_dur
+                        matched = True
+                        break
+            else:
+                for rec in records:
+                    if rec[0] == h_name:
+                        if rec[3] is None and h_dur is not None:
+                            rec[3] = h_dur
+                        matched = True
+                        break
+            if not matched:
+                records.append([h_name, h_slot, max(1, int(held.get("count", 1) or 1)), h_dur])
+
+    total = 0
+    counted_by_name: Dict[str, int] = {}
+    for name, _slot, cnt, dur in records:
+        counted_by_name[name] = counted_by_name.get(name, 0) + cnt
+        eff = dur if dur is not None else _PICKAXE_DEFAULT_DURABILITY.get(name, 100)
+        total += eff * cnt
+
+    for name in qualifying:
+        inv_cnt = int(bb.inventory_counts.get(name, 0) or 0)
+        rem_cnt = inv_cnt - counted_by_name.get(name, 0)
+        if rem_cnt > 0:
+            total += rem_cnt * _PICKAXE_DEFAULT_DURABILITY.get(name, 100)
+    return total
+
+
+def has_explicit_pickaxe_durability(bb: Blackboard, min_tier: Optional[str] = None) -> bool:
+    """Return True when inventory/held includes explicit durability metadata for a qualifying pickaxe."""
+    qualifying = set(qualifying_pickaxes(min_tier))
+    inv_raw = bb.inventory if isinstance(bb.inventory, dict) else {}
+    items = inv_raw.get("items") if isinstance(inv_raw.get("items"), list) else []
+    held = inv_raw.get("held") if isinstance(inv_raw.get("held"), dict) else None
+    for entry in items:
+        if isinstance(entry, dict) and str(entry.get("name") or "") in qualifying:
+            if _extract_item_durability(entry, str(entry["name"])) is not None:
+                return True
+    if held is not None and str(held.get("name") or "") in qualifying:
+        return _extract_item_durability(held, str(held["name"])) is not None
+    return False
+
+
+def underground_return_durability_margin(
+    bb: Blackboard,
+    gateway: VirtualWorldGateway,
+    fy: int,
+    min_tier: str,
+    *,
+    target_y: Optional[int] = None,
+) -> int:
+    """Compute depth-scaled pickaxe durability margin needed to climb safely back to the surface."""
+    surface_y = nearby_surface_height(bb, gateway)
+    depth = max(0, surface_y - fy)
+    descent_extra = min(20, max(0, fy - target_y)) if target_y is not None else 0
+    inv = bb.inventory_counts
+    high_tier = (
+        min_tier in {"diamond_pickaxe", "iron_pickaxe", "netherite_pickaxe"}
+        or int(inv.get("iron_pickaxe", 0) or 0) > 0
+        or int(inv.get("diamond_pickaxe", 0) or 0) > 0
+        or int(inv.get("netherite_pickaxe", 0) or 0) > 0
+    )
+    if high_tier:
+        return min(180, max(50, 3 * depth + 15 + descent_extra))
+    stone_held = int(inv.get("stone_pickaxe", 0) or 0) > 0
+    if not stone_held and int(inv.get("wooden_pickaxe", 0) or 0) > 0:
+        return min(40, max(25, 2 * depth + 10))
+    return min(100, max(40, 3 * depth + 12 + descent_extra))
+
+
+def select_in_place_replacement_pickaxe(bb: Blackboard, ctx: PrimitiveContext, min_tier: str) -> Optional[str]:
+    """Return pickaxe item name to craft in place underground if wood + iron/cobble exist, else None."""
+    from v2.primitives.craft import CraftPrimitive
+
+    inv = bb.inventory_counts
+    has_table = inv.get("crafting_table", 0) >= 1 or CraftPrimitive(ctx).find_nearby_table(bb) is not None
+    if not has_in_place_wood_for_pickaxe(inv, has_nearby_table=has_table):
+        return None
+    if inv.get("iron_ingot", 0) >= 3 or (min_tier == "iron_pickaxe" and inv.get("stone_pickaxe", 0) > 0):
+        return "iron_pickaxe"
+    has_stone = inv.get("cobblestone", 0) >= 3 or inv.get("cobbled_deepslate", 0) >= 3
+    if has_stone:
+        if min_tier != "iron_pickaxe":
+            return "stone_pickaxe"
+        if inv.get("stone_pickaxe", 0) < 1:
+            return "stone_pickaxe"
+    return None
+
+
+def handle_active_tool_or_surface_child(
+    task: Task,
+    bb: Blackboard,
+    *,
+    durability_fn: Optional[Callable[[Blackboard, Optional[str]], int]] = None,
+) -> Optional[str]:
+    """Advance or clear active return_to_surface / pickaxe AcquireItemTask child tasks."""
+    child = task._active_child
+    if child is not None and child.name == "return_to_surface":
+        if "return_to_surface" in getattr(bb, "_active_task_stack", ()):
+            task._clear_child(bb)
+        elif child.is_finished(bb):
+            task._clear_child(bb)
+            if bb.last_failure_reason == "dig:no_proper_tool":
+                bb.last_failure_reason = ""
+        else:
+            return task.run_child(bb, child)
+
+    child_item = getattr(child, "item", None)
+    if child is not None and child_item in PICKAXE_TIERS:
+        dur_reader = durability_fn or pickaxe_effective_durability
+        if getattr(child, "count", 1) > 1:
+            have = bb.inventory_counts.get(child_item, 0)
+            if have < child.count - 1:
+                healthy = dur_reader(bb, child_item) >= 25
+                child.count = max(1, have if healthy else have + 1)
+        if child.is_finished(bb):
+            task._clear_child(bb)
+            if bb.last_failure_reason == "dig:no_proper_tool":
+                bb.last_failure_reason = ""
+        else:
+            return task.run_child(bb, child)
+    return None
+
+
+def check_underground_tool_and_wood_guard(
+    task: Task,
+    ctx: PrimitiveContext,
+    catalogue: Any,
+    bb: Blackboard,
+    fy: int,
+    min_tier: str = "wooden_pickaxe",
+    *,
+    target_y: Optional[int] = None,
+    durability_fn: Optional[Callable[[Blackboard, Optional[str]], int]] = None,
+    craft_pick_fn: Optional[Callable[[Blackboard, str], Optional[str]]] = None,
+) -> Optional[str]:
+    """Enforce cross-task underground low-wood abort and depth-scaled pickaxe return margin."""
+    if bb.dimension != "overworld" or fy >= 54:
+        if bb.get("underground_low_wood"):
+            bb.set("underground_low_wood", False, writer=task.name)
+        return None
+    if "return_to_surface" in getattr(bb, "_active_task_stack", ()):
+        return None
+
+    from v2.primitives.craft import CraftPrimitive
+    from v2.tasks.acquire import AcquireItemTask
+
+    inv = bb.inventory_counts
+    dur_reader = durability_fn or pickaxe_effective_durability
+    qual_dur = dur_reader(bb, min_tier)
+    no_proper_tool = bb.last_failure_reason == "dig:no_proper_tool"
+    corpse_exempt = is_corpse_recovery_exempt(bb)
+    has_nearby_table = CraftPrimitive(ctx).find_nearby_table(bb) is not None
+    has_wood = has_in_place_wood_for_pickaxe(inv, has_nearby_table=has_nearby_table)
+    craft_pick = (
+        craft_pick_fn(bb, min_tier)
+        if craft_pick_fn is not None
+        else select_in_place_replacement_pickaxe(bb, ctx, min_tier)
+    )
+    surface_y = max(62, nearby_surface_height(bb, ctx.gateway))
+    explicit_dur = has_explicit_pickaxe_durability(bb, min_tier)
+
+    if not has_wood:
+        bb.set("underground_low_wood", not corpse_exempt, writer=task.name)
+        last_warn = int(getattr(task, "_last_low_wood_warn_tick", -100))
+        if (bb.tick_index - last_warn) >= 20 or last_warn < 0:
+            setattr(task, "_last_low_wood_warn_tick", bb.tick_index)
+            evt = "underground_low_wood_corpse_exempt" if corpse_exempt else "underground_low_wood_warning"
+            bb.log_event(task.name, evt, f"y={fy} wood_eq={wood_equivalents(inv)} dur={qual_dur}")
+    elif bb.get("underground_low_wood"):
+        bb.set("underground_low_wood", False, writer=task.name)
+
+    min_safe_dur = (
+        25
+        if (craft_pick is not None or has_wood)
+        else underground_return_durability_margin(bb, ctx.gateway, fy, min_tier, target_y=target_y)
+    )
+
+    if (
+        not has_wood
+        and not corpse_exempt
+        and craft_pick is None
+        and explicit_dur
+        and wood_equivalents(inv) < 16
+        and qual_dur >= min_safe_dur
+        and not no_proper_tool
+    ):
+        bb.log_event(
+            task.name,
+            "underground_low_wood_abort",
+            f"y={fy} surface_y={surface_y} wood_eq={wood_equivalents(inv)} dur={qual_dur}",
+        )
+        return task.run_child(
+            bb,
+            ReturnToSurfaceTask(ctx, target_y=surface_y, catalogue=catalogue),
+        )
+
+    if qual_dur < min_safe_dur or no_proper_tool:
+        if craft_pick is not None:
+            if no_proper_tool and inv.get(craft_pick, 0) >= 2 and qual_dur >= 25:
+                bb.last_failure_reason = ""
+                return None
+            res = task.run_child(
+                bb,
+                AcquireItemTask(ctx, catalogue, craft_pick, inv.get(craft_pick, 0) + 1),
+            )
+            if res == "COMPLETED" and bb.last_failure_reason == "dig:no_proper_tool":
+                bb.last_failure_reason = ""
+            return res
+        if not corpse_exempt or qual_dur < 25 or no_proper_tool:
+            bb.log_event(
+                task.name,
+                "underground_return_margin_abort",
+                f"y={fy} surface_y={surface_y} dur={qual_dur} margin={min_safe_dur} wood_eq={wood_equivalents(inv)}",
+            )
+            return task.run_child(
+                bb,
+                ReturnToSurfaceTask(ctx, target_y=surface_y, catalogue=catalogue),
+            )
+    return None
 
 
 class ReturnToSurfaceTask(Task):
@@ -392,17 +696,40 @@ class ReturnToSurfaceTask(Task):
         return None
 
     def _load_known_mining_trail(self, bb: Blackboard) -> Tuple[Set[Coord3], Set[Coord3]]:
-        """Read bounded recorded mining treads and visited tunnel air cells from Blackboard or DB."""
+        """Read bounded recorded mining treads, visited air, and persistent ascent spine from Blackboard or DB."""
         treads: Set[Coord3] = set()
         visited_air: Set[Coord3] = set()
         raw_treads = bb.get("mining_protected_treads")
         raw_air = bb.get("mining_visited_air")
-        if (not raw_treads and not raw_air) and self.ctx.gateway.db is not None and hasattr(self.ctx.gateway.db, "load_checkpoint"):
-            saved = self.ctx.gateway.db.load_checkpoint(f"mining_trail:{bb.dimension}")
+        raw_spine = bb.get("mine_ascent_spine")
+        db = self.ctx.gateway.db
+        if (not raw_treads and not raw_air) and db is not None and hasattr(db, "load_checkpoint"):
+            saved = db.load_checkpoint(f"mining_trail:{bb.dimension}")
             if isinstance(saved, dict):
                 raw_treads = saved.get("protected_treads")
                 raw_air = saved.get("visited_air")
-        for src, dst in ((raw_treads, treads), (raw_air, visited_air)):
+                if not raw_spine:
+                    raw_spine = saved.get("ascent_spine")
+
+        sources: List[Tuple[Any, Set[Coord3]]] = [
+            (raw_treads, treads),
+            (raw_air, visited_air),
+            (raw_spine, visited_air),
+        ]
+
+        trail_state = bb.get("mine_trail_state")
+        if not isinstance(trail_state, dict) and db is not None and hasattr(db, "load_checkpoint"):
+            loaded_state = db.load_checkpoint("mine_trail")
+            if isinstance(loaded_state, dict):
+                trail_state = loaded_state
+        if isinstance(trail_state, dict):
+            dim_data = trail_state.get(bb.dimension)
+            if isinstance(dim_data, dict):
+                sources.append((dim_data.get("protected_treads"), treads))
+                sources.append((dim_data.get("visited_air"), visited_air))
+                sources.append((dim_data.get("ascent_spine"), visited_air))
+
+        for src, dst in sources:
             if not src:
                 continue
             for item in src:
@@ -483,6 +810,8 @@ class ReturnToSurfaceTask(Task):
 
     def on_tick(self, bb: Blackboard) -> str:
         height = min(block_coord(bb.pos)[1], self.target_y)
+        if bb.dimension == "overworld" and block_coord(bb.pos)[1] >= 58 and bb.get("underground_unstuck_escape_needed"):
+            bb.set("underground_unstuck_escape_needed", False, writer=self.name)
         if bb.dimension == "overworld" and bb.status.get("on_ground") and bb.health > 0:
             bb.set("active_surface_level", (bb.tick_index, height), writer=self.name)
         if self._credit_ascent and (self._highest_y is None or height > self._highest_y):
@@ -557,6 +886,11 @@ class ReturnToSurfaceTask(Task):
                             if bb.writes_this_tick >= 1 or not self._surface_route_exhausted:
                                 return "RUNNING"
             else:
+                has_any_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+                if not has_any_pick:
+                    trail_ascent = self._follow_recorded_trail_upward(bb, anchor)
+                    if trail_ascent is not None:
+                        return trail_ascent
                 self._surface_route_exhausted = True
 
         # 2) Conservative 3-high staircase fallback (+ fast water plug before rotating direction)
@@ -749,7 +1083,12 @@ class ReturnToSurfaceTask(Task):
                                 bb.set("surface_no_pick_origin", bb.pos, writer="surface")
                                 bb.last_failure_reason = "surface_escape:no_pickaxe"
                                 return "NEEDS_AI"
-                        d_out = self._dig.dig_block(bb, cell, collect=False)
+                        d_out = self._dig.dig_block(
+                            bb,
+                            cell,
+                            collect=False,
+                            allow_barehand_escape=bool(not is_soft_or_wood and not has_pick),
+                        )
                         if not is_soft_or_wood and not has_pick and d_out.status == "OK":
                             if sealed_underground_no_pick:
                                 self._sealed_barehand_level_digs += 1

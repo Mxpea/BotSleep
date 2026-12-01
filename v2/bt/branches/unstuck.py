@@ -535,6 +535,10 @@ class PhysicalUnstuckBranch(Node):
         if self._l4_consecutive_fails >= 2:
             self._l4_consecutive_fails = 0
             self._l4_last_pos = None
+            has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+            if bb.dimension == "overworld" and block_coord(bb.pos)[1] < 54 and not has_pick:
+                self._l4_bearing_idx = (self._l4_bearing_idx + 1) % len(_RELOCATE_BEARINGS)
+                bb.set("underground_unstuck_escape_needed", True, writer=self.name)
             if bb.active_goal_name:
                 bb.goal_status = "NEEDS_AI"
             bb.last_failure_reason = "unstuck_l4_exhausted"

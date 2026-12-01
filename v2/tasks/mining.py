@@ -42,7 +42,18 @@ from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, convertible_pla
 from v2.tasks.base import Task
 from v2.tasks.catalogue import OVERWORLD_LOG_TYPES, TaskCatalogue
 from v2.tasks.food import HuntFoodTask, nearby_food_animals
-from v2.tasks.surface import ReturnToSurfaceTask, is_underground, load_anchor_landmark, nearby_surface_height, save_anchor_landmark
+from v2.tasks.surface import (
+    ReturnToSurfaceTask,
+    check_underground_tool_and_wood_guard,
+    handle_active_tool_or_surface_child,
+    has_explicit_pickaxe_durability,
+    is_underground,
+    load_anchor_landmark,
+    nearby_surface_height,
+    pickaxe_effective_durability,
+    save_anchor_landmark,
+    underground_return_durability_margin,
+)
 
 
 _DEEP_OPPORTUNISTIC_ITEMS = frozenset({
@@ -77,89 +88,14 @@ def _qualifying_pickaxes(min_tier: Optional[str]) -> Tuple[str, ...]:
     return PICKAXE_TIERS
 
 
-def _extract_item_durability(entry: Dict[str, Any], name: str) -> Optional[int]:
-    dur = entry.get("durability")
-    if isinstance(dur, (list, tuple)) and len(dur) >= 1 and dur[0] is not None:
-        return max(0, int(dur[0]))
-    if isinstance(dur, (int, float)) and not isinstance(dur, bool):
-        return max(0, int(dur))
-    used = entry.get("durability_used")
-    if isinstance(used, (int, float)) and not isinstance(used, bool):
-        max_d = _PICKAXE_MAX_DURABILITY.get(name, 100)
-        return max(0, max_d - int(used))
-    return None
-
-
 def _pickaxe_effective_durability(bb: Blackboard, min_tier: Optional[str] = None) -> int:
     """Sum remaining durability across qualifying pickaxes from bb.inventory['items'] & 'held'."""
-    qualifying = set(_qualifying_pickaxes(min_tier))
-    inv_raw = bb.inventory if isinstance(bb.inventory, dict) else {}
-    items = inv_raw.get("items") if isinstance(inv_raw.get("items"), list) else []
-    held = inv_raw.get("held") if isinstance(inv_raw.get("held"), dict) else None
-
-    records: List[List[Any]] = []  # [name, slot, count, dur_or_none]
-    for entry in items:
-        if not isinstance(entry, dict):
-            continue
-        name = str(entry.get("name") or "")
-        if name not in qualifying:
-            continue
-        cnt = max(1, int(entry.get("count", 1) or 1))
-        slot = entry.get("slot")
-        dur = _extract_item_durability(entry, name)
-        records.append([name, int(slot) if slot is not None else None, cnt, dur])
-
-    if held is not None:
-        h_name = str(held.get("name") or "")
-        if h_name in qualifying:
-            h_slot = int(held["slot"]) if held.get("slot") is not None else None
-            h_dur = _extract_item_durability(held, h_name)
-            matched = False
-            if h_slot is not None:
-                for rec in records:
-                    if rec[0] == h_name and rec[1] == h_slot:
-                        if rec[3] is None and h_dur is not None:
-                            rec[3] = h_dur
-                        matched = True
-                        break
-            else:
-                for rec in records:
-                    if rec[0] == h_name:
-                        if rec[3] is None and h_dur is not None:
-                            rec[3] = h_dur
-                        matched = True
-                        break
-            if not matched:
-                records.append([h_name, h_slot, max(1, int(held.get("count", 1) or 1)), h_dur])
-
-    total = 0
-    counted_by_name: Dict[str, int] = {}
-    for name, _slot, cnt, dur in records:
-        counted_by_name[name] = counted_by_name.get(name, 0) + cnt
-        eff = dur if dur is not None else _PICKAXE_DEFAULT_DURABILITY.get(name, 100)
-        total += eff * cnt
-
-    for name in qualifying:
-        inv_cnt = int(bb.inventory_counts.get(name, 0) or 0)
-        rem_cnt = inv_cnt - counted_by_name.get(name, 0)
-        if rem_cnt > 0:
-            total += rem_cnt * _PICKAXE_DEFAULT_DURABILITY.get(name, 100)
-    return total
+    return pickaxe_effective_durability(bb, min_tier)
 
 
 def _has_explicit_pickaxe_durability(bb: Blackboard, min_tier: Optional[str] = None) -> bool:
     """Return True when inventory/held includes explicit durability metadata for a qualifying pickaxe."""
-    qualifying = set(_qualifying_pickaxes(min_tier))
-    inv_raw = bb.inventory if isinstance(bb.inventory, dict) else {}
-    items = inv_raw.get("items") if isinstance(inv_raw.get("items"), list) else []
-    held = inv_raw.get("held") if isinstance(inv_raw.get("held"), dict) else None
-    for entry in items:
-        if isinstance(entry, dict) and str(entry.get("name") or "") in qualifying:
-            if _extract_item_durability(entry, str(entry["name"])) is not None:
-                return True
-    if held is not None and str(held.get("name") or "") in qualifying:
-        return _extract_item_durability(held, str(held["name"])) is not None
-    return False
+    return has_explicit_pickaxe_durability(bb, min_tier)
 
 
 def _underground_return_durability_margin(
@@ -171,22 +107,7 @@ def _underground_return_durability_margin(
     target_y: Optional[int] = None,
 ) -> int:
     """Compute depth-scaled pickaxe durability margin needed to climb safely back to the surface."""
-    surface_y = nearby_surface_height(bb, gateway)
-    depth = max(0, surface_y - fy)
-    descent_extra = min(20, max(0, fy - target_y)) if target_y is not None else 0
-    inv = bb.inventory_counts
-    high_tier = (
-        min_tier in {"diamond_pickaxe", "iron_pickaxe", "netherite_pickaxe"}
-        or int(inv.get("iron_pickaxe", 0) or 0) > 0
-        or int(inv.get("diamond_pickaxe", 0) or 0) > 0
-        or int(inv.get("netherite_pickaxe", 0) or 0) > 0
-    )
-    if high_tier:
-        return min(180, max(50, 3 * depth + 15 + descent_extra))
-    stone_held = int(inv.get("stone_pickaxe", 0) or 0) > 0
-    if not stone_held and int(inv.get("wooden_pickaxe", 0) or 0) > 0:
-        return min(40, max(25, 2 * depth + 10))
-    return min(100, max(40, 3 * depth + 12 + descent_extra))
+    return underground_return_durability_margin(bb, gateway, fy, min_tier, target_y=target_y)
 
 
 def deep_mining_ready(bb: Blackboard) -> bool:
@@ -214,6 +135,8 @@ class MineResourceTask(Task):
     TORCH_INTERVAL_STEPS = 6
     PROTECTED_TRAIL_MAX = 64
     VISITED_AIR_MAX = 128
+    ASCENT_SPINE_MAX = 512
+    MAX_SAVED_SHAFTS = 3
     TRAIL_CHECKPOINT_INTERVAL = 8
     LAVA_SCAN_INTERVAL = 16
     CAVE_BFS_MAX_CELLS = 24
@@ -256,11 +179,16 @@ class MineResourceTask(Task):
         self._entry_reached: bool = False
         self._mine_shaft_stalls: int = 0
         self._mine_shaft_last_pos: Optional[Tuple[float, float, float]] = None
+        self._shaft_candidate_idx: int = 0
+        self._avoided_primary_shaft: bool = False
         self._surface_anchor_saved: bool = False
         self._protected_treads: Set[Coord3] = set()
         self._protected_tread_order: deque[Coord3] = deque()
         self._visited_air: Set[Coord3] = set()
         self._visited_air_order: deque[Coord3] = deque()
+        self._ascent_spine: List[Coord3] = []
+        self._ascent_spine_set: Set[Coord3] = set()
+        self._cached_surface_entry: Optional[Coord3] = None
         self._last_pos_cell: Optional[Coord3] = None
         self._last_step_cell: Optional[Coord3] = None
         self._steps_since_torch: int = 0
@@ -289,6 +217,8 @@ class MineResourceTask(Task):
         self._entry_reached = False
         self._mine_shaft_stalls = 0
         self._mine_shaft_last_pos = None
+        self._shaft_candidate_idx = 0
+        self._avoided_primary_shaft = False
         self._surface_anchor_saved = False
         self._last_pos_cell = None
         self._last_step_cell = None
@@ -315,6 +245,32 @@ class MineResourceTask(Task):
         while len(order) > limit:
             seen.discard(order.popleft())
 
+    def _track_ascent_spine_cell(self, cell: Coord3) -> None:
+        """Keep a persistent bounded return staircase spine (<=512), evicting deep low-Y branches first."""
+        if cell in self._ascent_spine_set:
+            return
+        self._ascent_spine_set.add(cell)
+        self._ascent_spine.append(cell)
+        if len(self._ascent_spine) <= self.ASCENT_SPINE_MAX:
+            return
+        y_counts: Dict[int, int] = {}
+        for c in self._ascent_spine:
+            y_counts[c[1]] = y_counts.get(c[1], 0) + 1
+        has_surplus_y = any(cnt > 2 for cnt in y_counts.values())
+        anchor = self._cached_surface_entry
+        best_idx = 0
+        best_key: Optional[Tuple[int, float, int]] = None
+        for idx, c in enumerate(self._ascent_spine):
+            if has_surplus_y and y_counts[c[1]] <= 2:
+                continue
+            a_dist = dist3(c, anchor) if anchor is not None else float(idx)
+            key = (c[1], -a_dist, -idx)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = idx
+        evicted = self._ascent_spine.pop(best_idx)
+        self._ascent_spine_set.discard(evicted)
+
     def _hydrate_trail_dict(self, dim_data: Any) -> None:
         if not isinstance(dim_data, dict):
             return
@@ -334,6 +290,9 @@ class MineResourceTask(Task):
                     (int(raw[0]), int(raw[1]), int(raw[2])),
                     self.VISITED_AIR_MAX,
                 )
+        for raw in (dim_data.get("ascent_spine") or [])[-self.ASCENT_SPINE_MAX:]:
+            if isinstance(raw, (list, tuple)) and len(raw) == 3:
+                self._track_ascent_spine_cell((int(raw[0]), int(raw[1]), int(raw[2])))
 
     def _ensure_trail_loaded(self, bb: Blackboard) -> None:
         if self._trail_loaded_dim == bb.dimension:
@@ -343,6 +302,11 @@ class MineResourceTask(Task):
             self._protected_tread_order.clear()
             self._visited_air.clear()
             self._visited_air_order.clear()
+            self._ascent_spine.clear()
+            self._ascent_spine_set.clear()
+        self._cached_surface_entry = load_anchor_landmark(
+            self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer=self.name
+        )
         raw = bb.get("mine_trail_state")
         bb_state = raw if isinstance(raw, dict) else {}
         if bb.dimension not in bb_state and self.ctx.gateway.db is not None:
@@ -353,16 +317,22 @@ class MineResourceTask(Task):
         dim_data = bb_state.get(bb.dimension)
         if isinstance(dim_data, dict):
             self._hydrate_trail_dict(dim_data)
+        raw_spine = bb.get("mine_ascent_spine")
+        if isinstance(raw_spine, list) and not self._ascent_spine:
+            self._hydrate_trail_dict({"ascent_spine": raw_spine})
         self._trail_loaded_dim = bb.dimension
 
     def _sync_trail_to_bb_and_db(self, bb: Blackboard) -> None:
         raw_state = bb.get("mine_trail_state")
         bb_state: Dict[str, Any] = dict(raw_state) if isinstance(raw_state, dict) else {}
+        spine_payload = [list(c) for c in self._ascent_spine]
         bb_state[bb.dimension] = {
             "protected_treads": [list(c) for c in self._protected_tread_order],
             "visited_air": [list(c) for c in self._visited_air_order],
+            "ascent_spine": spine_payload,
         }
         bb.set("mine_trail_state", bb_state, writer="mining")
+        bb.set("mine_ascent_spine", spine_payload, writer="mining")
         if self._trail_dirty_steps >= self.TRAIL_CHECKPOINT_INTERVAL:
             db = self.ctx.gateway.db
             if db is not None and hasattr(db, "save_checkpoint"):
@@ -394,9 +364,11 @@ class MineResourceTask(Task):
         self._track_bounded(self._visited_air, self._visited_air_order, cur, self.VISITED_AIR_MAX)
         self._track_bounded(self._visited_air, self._visited_air_order, (fx, fy + 1, fz), self.VISITED_AIR_MAX)
         self._track_bounded(self._protected_treads, self._protected_tread_order, (fx, fy - 1, fz), self.PROTECTED_TRAIL_MAX)
+        self._track_ascent_spine_cell(cur)
         if self._last_pos_cell is not None and self._last_pos_cell != cur:
             px, py, pz = self._last_pos_cell
             self._track_bounded(self._protected_treads, self._protected_tread_order, (px, py - 1, pz), self.PROTECTED_TRAIL_MAX)
+            self._track_ascent_spine_cell(self._last_pos_cell)
             if (px, pz) != (fx, fz):
                 self._last_step_cell = self._last_pos_cell
                 if underground if underground is not None else fy < 58:
@@ -898,6 +870,88 @@ class MineResourceTask(Task):
                 return "RUNNING" if (out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick) else None
         return None
 
+    def _load_shaft_slots(self, db: Any, dimension: str) -> List[Tuple[Optional[Coord3], Optional[Coord3]]]:
+        """Return up to MAX_SAVED_SHAFTS (surface_entry_i, mine_shaft_i) pairs from SQLite."""
+        if db is None or not hasattr(db, "list_landmarks"):
+            return []
+        entries_by_name = {
+            r.get("name"): (int(r["pos"][0]), int(r["pos"][1]), int(r["pos"][2]))
+            for r in db.list_landmarks(dimension, kind="surface_entry")
+            if isinstance(r.get("pos"), (list, tuple)) and len(r["pos"]) == 3
+        }
+        shafts_by_name = {
+            r.get("name"): (int(r["pos"][0]), int(r["pos"][1]), int(r["pos"][2]))
+            for r in db.list_landmarks(dimension, kind="mine_shaft")
+            if isinstance(r.get("pos"), (list, tuple)) and len(r["pos"]) == 3
+        }
+        slots: List[Tuple[Optional[Coord3], Optional[Coord3]]] = []
+        for idx in range(self.MAX_SAVED_SHAFTS):
+            e = entries_by_name.get(f"surface_entry_{idx}")
+            s = shafts_by_name.get(f"mine_shaft_{idx}")
+            if e is not None or s is not None:
+                slots.append((e, s))
+        return slots
+
+    def _push_shaft_slot(self, db: Any, bb: Blackboard, entry: Coord3, shaft: Optional[Coord3] = None) -> None:
+        """Record a new (surface_entry, mine_shaft) pair in slot 0 (shifting older slots 0..2) and latest."""
+        coord = (int(entry[0]), int(entry[1]), int(entry[2]))
+        save_anchor_landmark(db, bb, "last_surface_anchor", "surface_entry", coord, writer="mining")
+        self._cached_surface_entry = coord
+        shaft_coord = (int(shaft[0]), int(shaft[1]), int(shaft[2])) if shaft is not None else coord
+        save_anchor_landmark(db, bb, "last_mine_anchor", "mine_shaft", shaft_coord, writer="mining")
+        if db is None or not hasattr(db, "save_landmark"):
+            return
+        existing = self._load_shaft_slots(db, bb.dimension)
+        # Preserve legacy 'latest' pair into slot 1 if slot 0 wasn't populated yet
+        if not existing:
+            prev_e = next(
+                (
+                    (int(r["pos"][0]), int(r["pos"][1]), int(r["pos"][2]))
+                    for r in db.list_landmarks(bb.dimension, kind="surface_entry")
+                    if r.get("name") == "latest" and isinstance(r.get("pos"), (list, tuple)) and len(r["pos"]) == 3
+                ),
+                None,
+            )
+            prev_s = next(
+                (
+                    (int(r["pos"][0]), int(r["pos"][1]), int(r["pos"][2]))
+                    for r in db.list_landmarks(bb.dimension, kind="mine_shaft")
+                    if r.get("name") == "latest" and isinstance(r.get("pos"), (list, tuple)) and len(r["pos"]) == 3
+                ),
+                None,
+            )
+            if prev_e is not None and dist3(prev_e, coord) > 8.0:
+                existing = [(prev_e, prev_s)]
+        if existing and existing[0][0] is not None and dist3(existing[0][0], coord) <= 8.0:
+            db.save_landmark(bb.dimension, "surface_entry", "surface_entry_0", coord)
+            if shaft is not None:
+                db.save_landmark(bb.dimension, "mine_shaft", "mine_shaft_0", shaft_coord)
+            return
+        new_slots = [(coord, shaft_coord)] + existing[: self.MAX_SAVED_SHAFTS - 1]
+        for idx, (e, s) in enumerate(new_slots):
+            if e is not None:
+                db.save_landmark(bb.dimension, "surface_entry", f"surface_entry_{idx}", e)
+            if s is not None:
+                db.save_landmark(bb.dimension, "mine_shaft", f"mine_shaft_{idx}", s)
+
+    def _update_active_shaft_slot(self, db: Any, bb: Blackboard, shaft: Coord3) -> None:
+        """Update mine_shaft for the currently active shaft slot in SQLite alongside 'latest'."""
+        coord = (int(shaft[0]), int(shaft[1]), int(shaft[2]))
+        save_anchor_landmark(db, bb, "last_mine_anchor", "mine_shaft", coord, writer="mining")
+        if db is None or not hasattr(db, "save_landmark"):
+            return
+        slots = self._load_shaft_slots(db, bb.dimension)
+        cur_surf = load_anchor_landmark(db, bb, "last_surface_anchor", "surface_entry", writer="mining")
+        target_idx = 0
+        if cur_surf is not None:
+            for idx, (e, _s) in enumerate(slots):
+                if e is not None and dist3(e, cur_surf) <= 8.0:
+                    target_idx = idx
+                    break
+        if cur_surf is not None and not slots:
+            db.save_landmark(bb.dimension, "surface_entry", "surface_entry_0", cur_surf)
+        db.save_landmark(bb.dimension, "mine_shaft", f"mine_shaft_{target_idx}", coord)
+
     def _update_mining_anchors(self, bb: Blackboard, fx: int, fy: int, fz: int) -> None:
         db = self.ctx.gateway.db
         if fy >= 58:
@@ -907,12 +961,12 @@ class MineResourceTask(Task):
                 far_from_surf = prev_surf is None or dist3(prev_surf, (fx, fy, fz)) > 160.0
                 far_from_shaft = prev_shaft is None or dist3(prev_shaft, (fx, fy, fz)) > 160.0
                 if far_from_surf and far_from_shaft:
-                    save_anchor_landmark(db, bb, "last_surface_anchor", "surface_entry", (fx, fy, fz), writer="mining")
+                    self._push_shaft_slot(db, bb, (fx, fy, fz))
                 self._surface_anchor_saved = True
         else:
             prev = load_anchor_landmark(db, bb, "last_mine_anchor", "mine_shaft", writer="mining")
             if prev is None or dist3(prev, (fx, fy, fz)) >= 4.0:
-                save_anchor_landmark(db, bb, "last_mine_anchor", "mine_shaft", (fx, fy, fz), writer="mining")
+                self._update_active_shaft_slot(db, bb, (fx, fy, fz))
 
     def _mine_opportunistic_ores(self, bb: Blackboard, fy: int) -> Optional[str]:
         """Use nearby safe ores for equipment upgrades and fuel while mining underground."""
@@ -1398,104 +1452,25 @@ class MineResourceTask(Task):
 
     def _check_underground_tool_and_wood_guard(self, bb: Blackboard, fy: int, min_tier: str) -> Optional[str]:
         """Enforce underground low-wood warning/abort and depth-scaled pickaxe return margin."""
-        if fy >= 54:
-            if bb.get("underground_low_wood"):
-                bb.set("underground_low_wood", False, writer=self.name)
-            return None
-
-        inv = bb.inventory_counts
-        qual_dur = _pickaxe_effective_durability(bb, min_tier)
-        no_proper_tool = bb.last_failure_reason == "dig:no_proper_tool"
-        corpse_exempt = is_corpse_recovery_exempt(bb)
-        has_nearby_table = self._craft.find_nearby_table(bb) is not None
-        has_wood = has_in_place_wood_for_pickaxe(inv, has_nearby_table=has_nearby_table)
-        craft_pick = self._select_in_place_replacement_pickaxe(bb, min_tier)
-        surface_y = max(62, nearby_surface_height(bb, self.ctx.gateway))
-        explicit_dur = _has_explicit_pickaxe_durability(bb, min_tier)
-
-        if not has_wood:
-            bb.set("underground_low_wood", not corpse_exempt, writer=self.name)
-            if (bb.tick_index - self._last_low_wood_warn_tick) >= 20 or self._last_low_wood_warn_tick < 0:
-                self._last_low_wood_warn_tick = bb.tick_index
-                evt = "underground_low_wood_corpse_exempt" if corpse_exempt else "underground_low_wood_warning"
-                bb.log_event(self.name, evt, f"y={fy} wood_eq={wood_equivalents(inv)} dur={qual_dur}")
-        elif bb.get("underground_low_wood"):
-            bb.set("underground_low_wood", False, writer=self.name)
-
-        min_safe_dur = (
-            25
-            if (craft_pick is not None or has_wood)
-            else _underground_return_durability_margin(bb, self.ctx.gateway, fy, min_tier, target_y=self.target_y)
+        return check_underground_tool_and_wood_guard(
+            self,
+            self.ctx,
+            self.catalogue,
+            bb,
+            fy,
+            min_tier,
+            target_y=self.target_y,
+            durability_fn=_pickaxe_effective_durability,
+            craft_pick_fn=self._select_in_place_replacement_pickaxe,
         )
-
-        # Disallow continuing normal underground mining without replacement wood (exempt during corpse recovery).
-        if (
-            not has_wood
-            and not corpse_exempt
-            and craft_pick is None
-            and explicit_dur
-            and wood_equivalents(inv) < 16
-            and qual_dur >= min_safe_dur
-            and not no_proper_tool
-        ):
-            bb.log_event(
-                self.name,
-                "underground_low_wood_abort",
-                f"y={fy} surface_y={surface_y} wood_eq={wood_equivalents(inv)} dur={qual_dur}",
-            )
-            return self.run_child(
-                bb,
-                ReturnToSurfaceTask(self.ctx, target_y=surface_y, catalogue=self.catalogue),
-            )
-
-        if qual_dur < min_safe_dur or no_proper_tool:
-            if craft_pick is not None:
-                if no_proper_tool and inv.get(craft_pick, 0) >= 2 and qual_dur >= 25:
-                    bb.last_failure_reason = ""
-                    return None
-                res = self.run_child(
-                    bb,
-                    AcquireItemTask(self.ctx, self.catalogue, craft_pick, inv.get(craft_pick, 0) + 1),
-                )
-                if res == "COMPLETED" and bb.last_failure_reason == "dig:no_proper_tool":
-                    bb.last_failure_reason = ""
-                return res
-            if not corpse_exempt or qual_dur < 25 or no_proper_tool:
-                bb.log_event(
-                    self.name,
-                    "underground_return_margin_abort",
-                    f"y={fy} surface_y={surface_y} dur={qual_dur} margin={min_safe_dur} wood_eq={wood_equivalents(inv)}",
-                )
-                return self.run_child(
-                    bb,
-                    ReturnToSurfaceTask(self.ctx, target_y=surface_y, catalogue=self.catalogue),
-                )
-        return None
 
     def _handle_active_tool_or_surface_child(self, bb: Blackboard) -> Optional[str]:
         """Finish or advance active return_to_surface / pickaxe AcquireItemTask children."""
-        if self._active_child is not None and self._active_child.name == "return_to_surface":
-            if self._active_child.is_finished(bb):
-                self._clear_child(bb)
-                if bb.last_failure_reason == "dig:no_proper_tool":
-                    bb.last_failure_reason = ""
-            else:
-                return self.run_child(bb, self._active_child)
-
-        if isinstance(self._active_child, AcquireItemTask):
-            child = self._active_child
-            if child.item in PICKAXE_TIERS and child.count > 1:
-                have = bb.inventory_counts.get(child.item, 0)
-                if have < child.count - 1:
-                    healthy = _pickaxe_effective_durability(bb, child.item) >= 25
-                    child.count = max(1, have if healthy else have + 1)
-            if self._active_child.is_finished(bb):
-                self._clear_child(bb)
-                if bb.last_failure_reason == "dig:no_proper_tool":
-                    bb.last_failure_reason = ""
-            elif self._active_child.item in PICKAXE_TIERS:
-                return self.run_child(bb, self._active_child)
-        return None
+        return handle_active_tool_or_surface_child(
+            self,
+            bb,
+            durability_fn=_pickaxe_effective_durability,
+        )
 
     def _scan_opportunistic_lava_cave(self, bb: Blackboard, fy: int) -> None:
         if fy > 24 or self._steps_since_lava_scan < self.LAVA_SCAN_INTERVAL:
@@ -1715,38 +1690,108 @@ class MineResourceTask(Task):
         if opp is not None:
             return opp
 
-        # 2.5) Above y >= 58: walk back into remembered surface_entry shaft mouth first, then reuse mine_shaft (160m)
+        # 2.5) Above y >= 58: try primary + up to 3 saved (surface_entry, mine_shaft) pairs before digging a new shaft
         if fy >= 58 and not self._tried_mine_shaft:
             db = self.ctx.gateway.db
-            entry = load_anchor_landmark(db, bb, "last_surface_anchor", "surface_entry", writer="mining")
-            shaft = load_anchor_landmark(db, bb, "last_mine_anchor", "mine_shaft", writer="mining")
-            if (entry is not None and db is not None and not bb.shield_equipped and not inv.get("shield")
-                    and dist2_xz(bb.pos, entry) <= 64 and fy >= entry[1] - 8):
-                cutoff = time.time() - 600
-                if any(row["updated_at"] >= cutoff and dist3(row["pos"], entry) <= 16
-                       for row in db.list_landmarks(bb.dimension, "death_drop")):
-                    bb.log_event(self.name, "avoided_recent_death_at_shaft", str(entry))
-                    entry = shaft = None
+            primary_entry = load_anchor_landmark(db, bb, "last_surface_anchor", "surface_entry", writer="mining")
+            primary_shaft = load_anchor_landmark(db, bb, "last_mine_anchor", "mine_shaft", writer="mining")
+            candidates: List[Tuple[Optional[Coord3], Optional[Coord3]]] = []
+            if primary_entry is not None or primary_shaft is not None:
+                candidates.append((primary_entry, primary_shaft))
+            for slot_e, slot_s in self._load_shaft_slots(db, bb.dimension):
+                if (slot_e, slot_s) not in candidates:
+                    candidates.append((slot_e, slot_s))
+
+            def _shaft_safe_from_deaths(c_entry: Optional[Coord3], c_shaft: Optional[Coord3]) -> bool:
+                if bb.shield_equipped or inv.get("shield") or db is None:
+                    return True
+                ref = c_entry or c_shaft
+                if ref is None or dist2_xz(bb.pos, ref) > 64 or fy < ref[1] - 8:
+                    return True
+                cutoff = time.time() - 180.0
+                for row in db.list_landmarks(bb.dimension, "death_drop"):
+                    if row["updated_at"] < cutoff:
+                        continue
+                    dpos = row["pos"]
+                    near_mouth = c_entry is not None and dist3(dpos, c_entry) <= 6.0
+                    near_shaft = c_shaft is not None and dist3(dpos, c_shaft) <= 6.0
+                    underground_in_shaft = dpos[1] < 54 and (
+                        (c_entry is not None and dist2_xz(dpos, c_entry) <= 32.0)
+                        or (c_shaft is not None and dist2_xz(dpos, c_shaft) <= 32.0)
+                    )
+                    if near_mouth or near_shaft or underground_in_shaft:
+                        return False
+                return True
+
+            def _advance_shaft_candidate() -> None:
+                self._shaft_candidate_idx += 1
+                self._entry_reached = False
+                self._mine_shaft_stalls = 0
+                self._mine_shaft_last_pos = None
+
             reuse_target: Optional[Coord3] = None
             entering_mouth = False
-            if entry is not None and shaft is not None and not self._entry_reached and dist3(bb.pos, entry) <= 160.0:
-                below_mouth = (shaft[1] < fy <= entry[1] - 4
-                               and dist2_xz(bb.pos, entry) <= entry[1] - fy + 8
-                               and is_underground(bb, self.ctx.gateway, min_surface_y=entry[1]))
-                if dist3(bb.pos, entry) <= 3.0 or below_mouth:
-                    self._entry_reached = True
-                    self._mine_shaft_stalls = 0
-                    self._mine_shaft_last_pos = None
-                else:
-                    reuse_target = entry
-                    entering_mouth = True
-            if reuse_target is None and shaft is not None and dist3(bb.pos, shaft) <= 160.0:
-                if self._entry_reached and shaft[1] < fy - 1 and self._mine_shaft_stalls >= 1:
-                    open_down = self._follow_open_descent_tread(bb, fx, fy, fz, shaft)
-                    if open_down is not None:
-                        return open_down
-                reuse_target = shaft
+            selected_pair: Optional[Tuple[Optional[Coord3], Optional[Coord3]]] = None
+
+            while self._shaft_candidate_idx < len(candidates):
+                c_entry, c_shaft = candidates[self._shaft_candidate_idx]
+                if not _shaft_safe_from_deaths(c_entry, c_shaft):
+                    bb.log_event(self.name, "avoided_recent_death_at_shaft", str(c_entry or c_shaft))
+                    if self._shaft_candidate_idx == 0:
+                        self._avoided_primary_shaft = True
+                    _advance_shaft_candidate()
+                    continue
+                entry_in_range = c_entry is not None and dist3(bb.pos, c_entry) <= 160.0
+                shaft_in_range = c_shaft is not None and dist3(bb.pos, c_shaft) <= 160.0
+                if not entry_in_range and not shaft_in_range:
+                    _advance_shaft_candidate()
+                    continue
+                entry_blocked = c_entry is not None and (
+                    self.ctx.gateway.unreachable.is_blocked(bb.dimension, c_entry, "navigate")
+                    or self.ctx.gateway.unreachable.is_blocked(bb.dimension, c_entry, "move_to")
+                )
+                shaft_blocked = c_shaft is not None and (
+                    self.ctx.gateway.unreachable.is_blocked(bb.dimension, c_shaft, "navigate")
+                    or self.ctx.gateway.unreachable.is_blocked(bb.dimension, c_shaft, "move_to")
+                )
+                if (entry_blocked or not entry_in_range) and (shaft_blocked or not shaft_in_range):
+                    _advance_shaft_candidate()
+                    continue
+
+                rt_cand: Optional[Coord3] = None
+                ent_mouth = False
+                if c_entry is not None and c_shaft is not None and not self._entry_reached and entry_in_range and not entry_blocked:
+                    below_mouth = (c_shaft[1] < fy <= c_entry[1] - 4
+                                   and dist2_xz(bb.pos, c_entry) <= c_entry[1] - fy + 8
+                                   and is_underground(bb, self.ctx.gateway, min_surface_y=c_entry[1]))
+                    if dist3(bb.pos, c_entry) <= 3.0 or below_mouth:
+                        self._entry_reached = True
+                        self._mine_shaft_stalls = 0
+                        self._mine_shaft_last_pos = None
+                    else:
+                        rt_cand = c_entry
+                        ent_mouth = True
+                if rt_cand is None and c_shaft is not None and shaft_in_range and not shaft_blocked:
+                    if self._entry_reached and c_shaft[1] < fy - 1 and self._mine_shaft_stalls >= 1:
+                        open_down = self._follow_open_descent_tread(bb, fx, fy, fz, c_shaft)
+                        if open_down is not None:
+                            return open_down
+                    rt_cand = c_shaft
+                if rt_cand is None:
+                    _advance_shaft_candidate()
+                    continue
+                reuse_target = rt_cand
+                entering_mouth = ent_mouth
+                selected_pair = (c_entry, c_shaft)
+                break
+
             if reuse_target is not None:
+                if self._shaft_candidate_idx > 0 and selected_pair is not None:
+                    if selected_pair[0] is not None:
+                        save_anchor_landmark(db, bb, "last_surface_anchor", "surface_entry", selected_pair[0], writer="mining")
+                        self._cached_surface_entry = selected_pair[0]
+                    if selected_pair[1] is not None:
+                        save_anchor_landmark(db, bb, "last_mine_anchor", "mine_shaft", selected_pair[1], writer="mining")
                 if (entering_mouth and bb.status.get("in_water") and reuse_target[1] - fy >= 4
                         and time.monotonic() >= float(bb.get("mining_shore_cooldown_until") or 0.0)):
                     # A high waypoint on the far hillside cannot serve as a swim landing.
@@ -1759,7 +1804,9 @@ class MineResourceTask(Task):
                     self._mine_shaft_stalls = 0
                 self._mine_shaft_last_pos = bb.pos
                 if self._mine_shaft_stalls >= 10:
-                    self._tried_mine_shaft = True
+                    _advance_shaft_candidate()
+                    if self._shaft_candidate_idx >= len(candidates):
+                        self._tried_mine_shaft = True
                 else:
                     n_out = self._nav.step_to(bb, (reuse_target[0] + 0.5, float(reuse_target[1]), reuse_target[2] + 0.5), tolerance=2.0)
                     if n_out.status == "UNKNOWN":
@@ -1778,11 +1825,15 @@ class MineResourceTask(Task):
                     elif n_out.status == "FAILED_LOCAL":
                         self._mine_shaft_stalls += 1
                         if self._mine_shaft_stalls >= 10:
-                            self._tried_mine_shaft = True
+                            _advance_shaft_candidate()
+                            if self._shaft_candidate_idx >= len(candidates):
+                                self._tried_mine_shaft = True
                         if bb.writes_this_tick >= 1:
                             return "RUNNING"
             else:
                 self._tried_mine_shaft = True
+                if self._avoided_primary_shaft or self._shaft_candidate_idx > 0:
+                    self._push_shaft_slot(db, bb, (fx, fy, fz))
 
         gather_types = set(gather.block_types)
         clear_collect = (

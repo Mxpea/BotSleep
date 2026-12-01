@@ -6,7 +6,19 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import AIR_BLOCKS, Coord3, GRAVITY_BLOCKS, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3, pick_best_item
+from v2.domain import (
+    AIR_BLOCKS,
+    Coord3,
+    GRAVITY_BLOCKS,
+    HAZARD_BLOCKS,
+    LIQUID_BLOCKS,
+    NON_SOLID_BLOCKS,
+    PICKAXE_TIERS,
+    STABLE_ROCK_BLOCKS,
+    block_coord,
+    dist3,
+    pick_best_item,
+)
 from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
@@ -311,7 +323,16 @@ class DigCollectPrimitive:
                 return ActionOutcome("PROGRESSED", support.action, reason="ore_shelf_edge_attempt", details=support.details)
         return None
 
-    def dig_block(self, bb: Blackboard, pos: Coord3, *, collect: bool = True) -> ActionOutcome:
+    @staticmethod
+    def _is_hard_rock_block(name: str) -> bool:
+        return (
+            name in STABLE_ROCK_BLOCKS
+            or name.endswith("_ore")
+            or name == "obsidian"
+            or "deepslate" in name
+        )
+
+    def dig_block(self, bb: Blackboard, pos: Coord3, *, collect: bool = True, allow_barehand_escape: bool = False) -> ActionOutcome:
         """Approach if out of dig reach (with two-tier close-approach for collect=True), otherwise dig ONE block."""
         target = (int(pos[0]), int(pos[1]), int(pos[2]))
         if self.ctx.gateway.unreachable.is_blocked(bb.dimension, target, "dig"):
@@ -323,6 +344,19 @@ class DigCollectPrimitive:
         key = (bb.dimension, target)
 
         ore = self.ctx.gateway.peek_block(bb.dimension, target)
+        inv_known = bool(bb.inventory_counts) or (isinstance(bb.inventory, dict) and "items" in bb.inventory)
+        has_any_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+        if not allow_barehand_escape and inv_known and not has_any_pick:
+            if ore is None:
+                ore = self.ctx.gateway.get_block(bb.dimension, target, allow_fetch=True)
+            if ore is not None and self._is_hard_rock_block(ore.name):
+                bb.last_failure_reason = "dig:no_proper_tool"
+                return ActionOutcome(
+                    "FAILED_LOCAL",
+                    "dig",
+                    reason="no_proper_tool",
+                    details={"pos": list(target), "block": ore.name},
+                )
         if (collect and ore is not None and ore.name.endswith("_ore") and
                 (bb.status.get("submerged") or (bb.status.get("in_water") and bb.status.get("on_ground") is False))
                 and time.monotonic() >= float(bb.get("mining_shore_cooldown_until") or 0.0)):

@@ -43,10 +43,14 @@ from v2.tasks.explore import ExploreUntilTask
 from v2.tasks.food import HuntFoodTask, nearby_food_animals
 from v2.tasks.surface import (
     ReturnToSurfaceTask,
+    check_underground_tool_and_wood_guard,
+    convertible_planks,
+    handle_active_tool_or_surface_child,
     is_underground,
-    nearby_surface_height,
     load_anchor_landmark,
+    nearby_surface_height,
     save_anchor_landmark,
+    wood_equivalents,
 )
 
 
@@ -79,16 +83,6 @@ _GROUNDED_TRUNK_BASES = frozenset({
     "snow_block",
     "netherrack",
 })
-
-
-def convertible_planks(inv: Dict[str, int]) -> int:
-    return (4 * sum(inv.get(log, 0) for log in OVERWORLD_LOG_TYPES)
-            + sum(inv.get(plank, 0) for plank in PLANK_ITEMS))
-
-
-def wood_equivalents(inv: Dict[str, int]) -> int:
-    """Count carried mining supplies in planks, including convertible logs and sticks."""
-    return convertible_planks(inv) + inv.get("stick", 0) // 2
 
 
 def nearest_overworld_log(ctx: PrimitiveContext, bb: Blackboard, *, max_dy: Optional[int] = None) -> Tuple[str, bool]:
@@ -1311,6 +1305,100 @@ class AcquireItemTask(Task):
 
         return None
 
+    def _required_mining_tier(
+        self,
+        bb: Blackboard,
+        item: str,
+        qty: int,
+        inv_pool: Dict[str, int],
+        *,
+        depth: int = 0,
+        has_table_near: Optional[bool] = None,
+    ) -> Optional[str]:
+        """Return min pickaxe tier required transitively by `item`, or None if no mining is needed."""
+        have = inv_pool.get(item, 0)
+        if have >= qty:
+            inv_pool[item] = have - qty
+            return None
+        if depth >= 6:
+            return None
+        need = qty - have
+        if have > 0:
+            inv_pool[item] = 0
+
+        if item in PICKAXE_TIERS or item in OVERWORLD_LOG_TYPES:
+            return None
+
+        gather = self.catalogue.gathering.get(item)
+        if gather is not None:
+            if item in {"flint", "gravel"} and inv_pool.get("gravel", 0) >= 1:
+                return None
+            if gather.min_pickaxe:
+                return gather.min_pickaxe
+            if gather.preferred_y is not None and item not in {"flint", "gravel"}:
+                return "wooden_pickaxe"
+            return None
+
+        if item in self.catalogue.smelting:
+            if item == self.item and isinstance(self._active_child, SmeltItemTask) and self._active_child._furnace_has_active_batch:
+                return None
+            smelt = self.catalogue.smelting[item]
+            tier = self._required_mining_tier(
+                bb, smelt.input_item, need, inv_pool, depth=depth + 1, has_table_near=has_table_near,
+            )
+            if tier is not None:
+                return tier
+            if not any(inv_pool.get(f, 0) > 0 for f in FUEL_ITEMS):
+                coal_tier = self._required_mining_tier(
+                    bb, "coal", 1, inv_pool, depth=depth + 1, has_table_near=has_table_near,
+                )
+                if coal_tier is not None:
+                    return coal_tier
+            has_furnace = (
+                inv_pool.get("furnace", 0) > 0
+                or inv_pool.get("cobblestone", 0) + inv_pool.get("cobbled_deepslate", 0) >= 8
+                or bool(self.ctx.gateway.scan_blocks(bb.dimension, ["furnace"], radius=16, limit=1))
+            )
+            if not has_furnace:
+                return "wooden_pickaxe"
+            return None
+
+        if item in {"water_bucket", "lava_bucket"}:
+            if inv_pool.get("bucket", 0) < 1:
+                return self._required_mining_tier(
+                    bb, "bucket", 1, inv_pool, depth=depth + 1, has_table_near=has_table_near,
+                )
+            return None
+
+        rec = self.catalogue.get_best_recipe(item, inv_pool)
+        if rec is None:
+            return None
+        batches = math.ceil(need / rec.output_count)
+        tiers: List[str] = []
+        for ing, per_b in rec.ingredients.items():
+            sub_tier = self._required_mining_tier(
+                bb, ing, per_b * batches, inv_pool, depth=depth + 1, has_table_near=has_table_near,
+            )
+            if sub_tier is not None:
+                tiers.append(sub_tier)
+        if rec.needs_table:
+            if has_table_near is None:
+                has_table_near = self._craft.find_nearby_table(bb) is not None
+            if not has_table_near and inv_pool.get("crafting_table", 0) <= 0:
+                tbl_tier = self._required_mining_tier(
+                    bb, "crafting_table", 1, inv_pool, depth=depth + 1, has_table_near=has_table_near,
+                )
+                if tbl_tier is not None:
+                    tiers.append(tbl_tier)
+                else:
+                    inv_pool["crafting_table"] = inv_pool.get("crafting_table", 0) + 1
+        surplus = batches * rec.output_count - need
+        if surplus > 0:
+            inv_pool[item] = inv_pool.get(item, 0) + surplus
+        if not tiers:
+            return None
+        return min(tiers, key=lambda t: PICKAXE_TIERS.index(t) if t in PICKAXE_TIERS else len(PICKAXE_TIERS))
+
     def on_tick(self, bb: Blackboard) -> str:
         if self._depth > 10:
             bb.last_failure_reason = f"recursion_depth_exceeded:{self.item}"
@@ -1325,6 +1413,10 @@ class AcquireItemTask(Task):
                     return self._pickup_table_at(bb, p, return_on_ok="COMPLETED")
             return "COMPLETED"
         missing = self.count - have
+
+        child_res = handle_active_tool_or_surface_child(self, bb)
+        if child_res is not None:
+            return child_res
 
         pickup = self._dig.approach_requested_drop(bb, self.item)
         if pickup is None and self.item == "flint" and not bb.inventory_counts.get("gravel"):
@@ -1384,6 +1476,21 @@ class AcquireItemTask(Task):
                 else:
                     return self._pickup_table_at(bb, owned_table, return_on_ok="RUNNING")
         self._reentry_checked = True
+
+        # 0) Underground tool/wood safety guard (fy < 54): craft replacement pick in place or return to surface
+        fy = block_coord(bb.pos)[1]
+        if (
+            bb.dimension == "overworld"
+            and fy < 54
+            and self.item not in PICKAXE_TIERS
+            and self.item not in OVERWORLD_LOG_TYPES
+            and "return_to_surface" not in getattr(bb, "_active_task_stack", ())
+        ):
+            min_tier = self._required_mining_tier(bb, self.item, self.count, dict(bb.inventory_counts))
+            if min_tier is not None:
+                guard_res = check_underground_tool_and_wood_guard(self, self.ctx, self.catalogue, bb, fy, min_tier)
+                if guard_res is not None:
+                    return guard_res
 
         # 1) Special fluid buckets
         if self.item == "water_bucket":
