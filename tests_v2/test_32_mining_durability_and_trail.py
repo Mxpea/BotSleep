@@ -347,7 +347,8 @@ class TestMiningDurabilityAndTrail(unittest.TestCase):
             sim.set_block(3, y, 0, "birch_log")
             sim.set_block(10, y, 0, "oak_log")
         sim.give("stone_pickaxe", 1)
-        sim.give("oak_planks", 12)  # < 24 wood_eq so surface descent prep triggers!
+        sim.give("oak_planks", 12)  # < 64 wood_eq so surface descent prep triggers!
+        sim.give("crafting_table", 1)
 
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
             db = UnifiedWorldDB.for_scope(td, srv.base_url, "BirchPrepBot", "w1")
@@ -371,8 +372,8 @@ class TestMiningDurabilityAndTrail(unittest.TestCase):
                 self.assertIsInstance(task._active_child, AcquireItemTask)
                 self.assertEqual(task._active_child.item, "birch_log")
 
-                # Hotfix-auditor #4: once wood_eq reaches >= 24 via another species, stale AcquireItemTask child is cleared
-                sim.give("spruce_log", 3)  # +12 => wood_eq = 24
+                # Once wood_eq reaches >= 64 via another species (and table carried), stale AcquireItemTask child is cleared
+                sim.give("spruce_log", 13)  # +52 => wood_eq = 64
                 bb.begin_tick()
                 bb.status = client.get_status()["result"]
                 bb.inventory = client.get_inventory()

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from collections import deque
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.domain import (
@@ -121,6 +122,7 @@ class ReturnToSurfaceTask(Task):
         self._dirs = ((1, 0), (0, 1), (-1, 0), (0, -1))
         self._surface_relay_failed = False
         self._last_ascent_origin: Optional[Coord3] = None
+        self._last_trail_step_from: Optional[Coord3] = None
         self._surface_route_exhausted: bool = False
         self._surface_route_stalls: int = 0
         self._surface_route_last_pos: Optional[Tuple[float, float, float]] = None
@@ -134,6 +136,7 @@ class ReturnToSurfaceTask(Task):
         self._dig.clear_cache()
         self._surface_relay_failed = False
         self._last_ascent_origin = None
+        self._last_trail_step_from = None
         self._surface_route_exhausted = False
         self._surface_route_stalls = 0
         self._surface_route_last_pos = None
@@ -379,6 +382,96 @@ class ReturnToSurfaceTask(Task):
             return "RUNNING" if bb.writes_this_tick else None
         return None
 
+    def _load_known_mining_trail(self, bb: Blackboard) -> Tuple[Set[Coord3], Set[Coord3]]:
+        """Read bounded recorded mining treads and visited tunnel air cells from Blackboard or DB."""
+        treads: Set[Coord3] = set()
+        visited_air: Set[Coord3] = set()
+        raw_treads = bb.get("mining_protected_treads")
+        raw_air = bb.get("mining_visited_air")
+        if (not raw_treads and not raw_air) and self.ctx.gateway.db is not None and hasattr(self.ctx.gateway.db, "load_checkpoint"):
+            saved = self.ctx.gateway.db.load_checkpoint(f"mining_trail:{bb.dimension}")
+            if isinstance(saved, dict):
+                raw_treads = saved.get("protected_treads")
+                raw_air = saved.get("visited_air")
+        for src, dst in ((raw_treads, treads), (raw_air, visited_air)):
+            if not src:
+                continue
+            for item in src:
+                if isinstance(item, (list, tuple)) and len(item) == 3:
+                    dst.add((int(item[0]), int(item[1]), int(item[2])))
+        return treads, visited_air
+
+    def _follow_recorded_trail_upward(self, bb: Blackboard, anchor: Optional[Coord3]) -> Optional[str]:
+        """Follow recorded mining treads/visited air upward via bounded BFS without breaking stone."""
+        origin = block_coord(bb.pos)
+        _, fy, _ = origin
+        if self._last_trail_step_from == origin or fy >= self.target_y or bb.status.get("on_ground") is False:
+            return None
+        treads, visited_air = self._load_known_mining_trail(bb)
+        if not treads and not visited_air:
+            return None
+        walkable_nodes: Set[Coord3] = set(visited_air) | {(tx, ty + 1, tz) for tx, ty, tz in treads}
+        if not walkable_nodes:
+            return None
+
+        queue: deque[Tuple[Coord3, Optional[Coord3]]] = deque([(origin, None)])
+        seen: Set[Coord3] = {origin}
+        best_goal: Optional[Tuple[int, float, int, Coord3]] = None
+        max_steps = 12
+        visited_depth: Dict[Coord3, int] = {origin: 0}
+        while queue:
+            cur, first_step = queue.popleft()
+            depth = visited_depth[cur]
+            if cur[1] > fy and first_step is not None:
+                a_dist = dist3(cur, anchor) if anchor is not None else 0.0
+                cand = (-cur[1], a_dist, depth, first_step)
+                if best_goal is None or cand < best_goal:
+                    best_goal = cand
+            if depth >= max_steps:
+                continue
+            cx, cy, cz = cur
+            for dx, dz in self._dirs:
+                for dy in (1, 0, -1):
+                    nxt = (cx + dx, cy + dy, cz + dz)
+                    if nxt in seen or nxt not in walkable_nodes:
+                        continue
+                    seen.add(nxt)
+                    visited_depth[nxt] = depth + 1
+                    queue.append((nxt, first_step or nxt))
+
+        if best_goal is None:
+            return None
+        step = best_goal[3]
+        nx, ny, nz = step
+        walkable_air = PASS_THROUGH_BLOCKS - HAZARD_BLOCKS - LIQUID_BLOCKS
+        probe: List[Coord3] = [(nx, ny - 1, nz), (nx, ny, nz), (nx, ny + 1, nz)]
+        if ny > fy:
+            probe.append((origin[0], origin[1] + 2, origin[2]))
+        terrain = self.ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=2.0)
+        floor = terrain.get((nx, ny - 1, nz))
+        feet = terrain.get((nx, ny, nz))
+        head = terrain.get((nx, ny + 1, nz))
+        if (
+            floor is None or floor.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS)
+            or feet is None or feet.name not in walkable_air
+            or head is None or head.name not in walkable_air
+        ):
+            return None
+        if ny > fy:
+            oh = terrain.get((origin[0], origin[1] + 2, origin[2]))
+            if oh is None or oh.name not in walkable_air:
+                return None
+        self._last_trail_step_from = origin
+        out = self._nav.step_to(
+            bb,
+            (nx + 0.5, float(ny), nz + 0.5),
+            tolerance=0.6,
+            avoid_block_breaking=lambda _: True,
+        )
+        if out.status == "UNKNOWN":
+            return "UNKNOWN"
+        return "RUNNING" if bb.writes_this_tick else None
+
     def on_tick(self, bb: Blackboard) -> str:
         height = min(block_coord(bb.pos)[1], self.target_y)
         if bb.dimension == "overworld" and bb.status.get("on_ground") and bb.health > 0:
@@ -408,6 +501,10 @@ class ReturnToSurfaceTask(Task):
                     ascent = self._follow_open_tread(bb, anchor)
                     if ascent is not None:
                         return ascent
+                    if not has_any_pick:
+                        trail_ascent = self._follow_recorded_trail_upward(bb, anchor)
+                        if trail_ascent is not None:
+                            return trail_ascent
                     if self._surface_relay_failed and anchor[1] >= bb.pos[1] + 3 and has_any_pick:
                         # A failed horizontal relay cannot clear this rising tunnel. Cut toward the exit locally.
                         self._surface_route_exhausted = True
@@ -441,7 +538,11 @@ class ReturnToSurfaceTask(Task):
                         elif n_out.status == "PROGRESSED":
                             return "RUNNING"
                         elif n_out.status == "FAILED_LOCAL":
-                            self._surface_route_stalls += 1
+                            if n_out.reason in {"path_not_found", "no_3d_path"}:
+                                self._surface_relay_failed = True
+                                self._surface_route_stalls += 3
+                            else:
+                                self._surface_route_stalls += 1
                             if self._surface_route_stalls >= 8:
                                 self._surface_route_exhausted = True
                             if bb.writes_this_tick >= 1 or not self._surface_route_exhausted:

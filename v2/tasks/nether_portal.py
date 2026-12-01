@@ -41,9 +41,11 @@ from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.mining import (
     ApproachPortalWorksiteTask,
+    MIN_DESCENT_WOOD_EQ,
     _pickaxe_effective_durability,
     deep_mining_ready,
     ensure_surface_descent_wood,
+    ensure_surface_portable_stations,
 )
 from v2.tasks.surface import is_underground, load_anchor_landmark, save_anchor_landmark
 
@@ -738,7 +740,7 @@ class EnterNetherTask(Task):
         _, fy, _ = block_coord(bb.pos)
         if fy >= 58 and lava_lm[1] < 54 and not self._lava_cave_entry_reached:
             entry = load_anchor_landmark(db, bb, "last_surface_anchor", "surface_entry", writer=self.name)
-            if entry is not None and dist3(bb.pos, entry) <= 64.0:
+            if entry is not None and dist3(bb.pos, entry) <= 160.0:
                 if dist3(bb.pos, entry) <= 3.0:
                     self._lava_cave_entry_reached = True
                     self._lava_cave_stalls = 0
@@ -817,6 +819,13 @@ class EnterNetherTask(Task):
             and self._surface_sectors_visited >= self._MAX_SURFACE_SECTORS_BEFORE_DESCENT
             and self._underground_ticks < self._MAX_UNDERGROUND_TICKS
         ):
+            fy_cur = block_coord(bb.pos)[1]
+            prep_res = ensure_surface_descent_wood(self, self.ctx, self.catalogue, bb, fy_cur, MIN_DESCENT_WOOD_EQ)
+            if prep_res is not None:
+                return prep_res
+            station_res = ensure_surface_portable_stations(self, self.ctx, self.catalogue, bb, fy_cur, need_furnace=True)
+            if station_res is not None:
+                return station_res
             self._underground_search_active = True
             self._underground_ticks += 1
             res = self._step_underground_lava_descent(bb)
@@ -1144,10 +1153,6 @@ class EnterNetherTask(Task):
                 if convertible_planks(inv) >= planks_needed:
                     return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "diamond_pickaxe", 1))
         has_any_bucket = any(inv.get(item, 0) for item in ("bucket", "water_bucket", "lava_bucket"))
-        if not self._portal_complete_unlit and not has_any_bucket:
-            prep_res = ensure_surface_descent_wood(self, self.ctx, self.catalogue, bb, block_coord(bb.pos)[1], 24)
-            if prep_res is not None:
-                return prep_res
         if (not self._portal_complete_unlit and self._portal_anchor is None
                 and inv.get("lava_bucket") and inv.get("bucket") and not inv.get("water_bucket")):
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "water_bucket", 1))

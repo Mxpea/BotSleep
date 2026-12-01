@@ -591,6 +591,8 @@ class MultiHopNavigator:
             # move_to failed (e.g. path_not_found across leaves/wall/pit) -> escalate to 3D ONCE, then report BLOCKED
             stalls = self._stall_counts.get(key, 0) + 1
             self._stall_counts[key] = stalls
+            if err_out.reason == "path_not_found" and stalls >= 2:
+                self.gateway.unreachable.record_failure(dim, tgt_cell, "move_to", "path_not_found")
             if stalls == 1:
                 return NavOutcome("PROGRESSED", action_taken="move_to_fallback_3d", reason=err_out.reason)
             return NavOutcome("BLOCKED", action_taken="move_to_fallback_3d", reason=err_out.reason)

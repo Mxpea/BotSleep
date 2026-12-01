@@ -681,6 +681,89 @@ class AcquireItemTask(Task):
         self._failed_water_bank: Optional[Tuple[Coord3, float]] = None
         self._water_exit_surface_y: Optional[int] = None
 
+    def _try_cast_obsidian_from_lava(self, bb: Blackboard) -> Optional[str]:
+        """Cast obsidian by pouring water_bucket beside a nearby stationary lava source when holding diamond_pickaxe."""
+        if self.item != "obsidian" or not _has_pickaxe_tier(bb.inventory_counts, "diamond_pickaxe"):
+            return None
+        inv = bb.inventory_counts
+        if inv.get("water_bucket", 0) < 1:
+            if inv.get("bucket", 0) >= 1 or inv.get("iron_ingot", 0) >= 3:
+                return self.run_child(
+                    bb,
+                    AcquireItemTask(self.ctx, self.catalogue, "water_bucket", 1, _depth=self._depth + 1),
+                )
+            return None
+        rows = self.ctx.gateway.scan_blocks(
+            bb.dimension,
+            ["lava"],
+            radius=16,
+            limit=12,
+            properties={"level": 0},
+        )
+        lava_cells: List[Coord3] = []
+        for r in rows:
+            pos = r.get("pos")
+            props = r.get("properties") or {}
+            if isinstance(pos, (list, tuple)) and len(pos) == 3 and str(props.get("level", "0")) == "0":
+                lava_cells.append((int(pos[0]), int(pos[1]), int(pos[2])))
+        if not lava_cells:
+            return None
+        lava_cells.sort(key=lambda c: dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)))
+
+        probe: List[Coord3] = []
+        for lx, ly, lz in lava_cells[:6]:
+            probe.append((lx, ly, lz))
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                probe.extend((
+                    (lx + dx, ly - 1, lz + dz),
+                    (lx + dx, ly, lz + dz),
+                    (lx + dx, ly + 1, lz + dz),
+                ))
+        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=2.0)
+
+        for lx, ly, lz in lava_cells[:6]:
+            lava_ent = fetched.get((lx, ly, lz))
+            if (
+                lava_ent is None
+                or lava_ent.name != "lava"
+                or str(lava_ent.properties.get("level", "0")) != "0"
+            ):
+                continue
+            pour_cell: Optional[Coord3] = None
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                side = (lx + dx, ly, lz + dz)
+                below = (lx + dx, ly - 1, lz + dz)
+                side_ent = fetched.get(side)
+                below_ent = fetched.get(below)
+                if (
+                    side_ent is not None
+                    and side_ent.name in AIR_BLOCKS
+                    and below_ent is not None
+                    and below_ent.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS)
+                    and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, side, "fluid_pour")
+                ):
+                    pour_cell = side
+                    break
+                above = (lx + dx, ly + 1, lz + dz)
+                above_ent = fetched.get(above)
+                if (
+                    above_ent is not None
+                    and above_ent.name in AIR_BLOCKS
+                    and side_ent is not None
+                    and side_ent.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS)
+                    and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, above, "fluid_pour")
+                ):
+                    pour_cell = above
+                    break
+            if pour_cell is None:
+                continue
+            p_out = self._fluid.pour_liquid(bb, pour_cell, bucket_item="water_bucket")
+            if p_out.status == "UNKNOWN":
+                return "UNKNOWN"
+            if p_out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                return "RUNNING"
+        return None
+
     def _replant_gravel(self, bb: Blackboard) -> ActionOutcome:
         out = self._place.place_near_player(bb, "gravel")
         if out.status == "OK" and self._gravel_replants < 44:
@@ -1360,6 +1443,9 @@ class AcquireItemTask(Task):
                             return "UNKNOWN"
                         if out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
                             return "RUNNING"
+                        cast_res = self._try_cast_obsidian_from_lava(bb)
+                        if cast_res is not None:
+                            return cast_res
                     if self.item in OVERWORLD_LOG_TYPES:
                         near_log = self._dig.dig_nearest_of_types(bb, OVERWORLD_LOG_TYPES, radius=12, collect=True, max_dy=3.0)
                         if near_log.status in {"OK", "PROGRESSED"}:
@@ -1442,6 +1528,10 @@ class AcquireItemTask(Task):
                 explore_types = list(gather.block_types)
 
             if out.reason == "no_exposed_block_found":
+                if self.item == "obsidian":
+                    cast_res = self._try_cast_obsidian_from_lava(bb)
+                    if cast_res is not None:
+                        return cast_res
                 # Inventory gravel -> place and re-dig in place to farm flint before wandering surface
                 if self.item == "flint" and bb.inventory_counts.get("gravel", 0) >= 1:
                     place_out = self._replant_gravel(bb)

@@ -440,32 +440,40 @@ class PhysicalUnstuckBranch(Node):
         self.gateway.unreachable.record_failure(bb.dimension, block_coord(bb.pos), "unstuck_sector", "l4_relocate")
 
         threats = bb.get("active_threat_positions") or ()
+        underground = block_coord(bb.pos)[1] < 54
+        relocate_dist = 12.0 if underground else self.RELOCATE_DISTANCE
         chosen_target: Optional[Tuple[float, float, float]] = None
-        for offset in range(len(_RELOCATE_BEARINGS)):
-            idx = (self._l4_bearing_idx + offset) % len(_RELOCATE_BEARINGS)
-            bx, bz = _RELOCATE_BEARINGS[idx]
-            tx = px + bx * self.RELOCATE_DISTANCE
-            tz = pz + bz * self.RELOCATE_DISTANCE
-            sec = (math.floor(tx / 16.0), math.floor(tz / 16.0))
-            if sec in excluded:
-                continue
-            if any(math.hypot(tx - tp[0], tz - tp[2]) < 12.0 for tp in threats):
-                continue
-            self._l4_bearing_idx = (idx + 1) % len(_RELOCATE_BEARINGS)
-            chosen_target = (round(tx, 1), py, round(tz, 1))
-            break
+        if underground and self._l4_consecutive_fails == 0:
+            anchor = bb.get("last_surface_anchor")
+            if isinstance(anchor, (list, tuple)) and len(anchor) == 3 and dist3(bb.pos, anchor) > 3.0 and dist3(bb.pos, anchor) <= 160.0:
+                chosen_target = (int(anchor[0]) + 0.5, float(anchor[1]), int(anchor[2]) + 0.5)
+
+        if chosen_target is None:
+            for offset in range(len(_RELOCATE_BEARINGS)):
+                idx = (self._l4_bearing_idx + offset) % len(_RELOCATE_BEARINGS)
+                bx, bz = _RELOCATE_BEARINGS[idx]
+                tx = px + bx * relocate_dist
+                tz = pz + bz * relocate_dist
+                sec = (math.floor(tx / 16.0), math.floor(tz / 16.0))
+                if sec in excluded:
+                    continue
+                if any(math.hypot(tx - tp[0], tz - tp[2]) < 12.0 for tp in threats):
+                    continue
+                self._l4_bearing_idx = (idx + 1) % len(_RELOCATE_BEARINGS)
+                chosen_target = (round(tx, 1), py + (3.0 if underground else 0.0), round(tz, 1))
+                break
 
         if chosen_target is None:
             bx, bz = _RELOCATE_BEARINGS[self._l4_bearing_idx % len(_RELOCATE_BEARINGS)]
             self._l4_bearing_idx = (self._l4_bearing_idx + 1) % len(_RELOCATE_BEARINGS)
-            chosen_target = (round(px + bx * self.RELOCATE_DISTANCE, 1), py, round(pz + bz * self.RELOCATE_DISTANCE, 1))
+            chosen_target = (round(px + bx * relocate_dist, 1), py + (3.0 if underground else 0.0), round(pz + bz * relocate_dist, 1))
 
         out = self.navigator.step_toward(
             chosen_target,
             bb.status,
             tolerance=3.0,
             inventory_counts=bb.inventory_counts,
-            xz_only=True,
+            xz_only=not underground,
             threat_positions=threats,
             nearby_entities=bb.entities,
             avoid_hard_rock_without_pick=True,

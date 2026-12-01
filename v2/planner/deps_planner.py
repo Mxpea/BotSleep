@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from v2.bt.blackboard import Blackboard
 from v2.bt.goal_mount import ActiveGoalMount
 from v2.bt.kernel import Node, Status
-from v2.domain import dist3
+from v2.domain import PICKAXE_TIERS, dist3
 from v2.planner.compactor import SemanticCompactor
 from v2.planner.deps_explainer import DepsExplainer
 from v2.planner.horizon_selector import HorizonSelector
@@ -444,6 +444,13 @@ class AsyncLLMReplanNode(Node):
             bb.set("failed_goal_cooldowns", cooldowns, writer=self.name)
             bb.set("unstuck_needed", True, writer=self.name)
             bb.set("unstuck_level", max(int(bb.get("unstuck_level", 0) or 0), 3), writer=self.name)
+        if (
+            fail_reason in {"surface_escape:no_pickaxe", "unstuck_l4_exhausted"}
+            and bb.pos[1] < 54.0
+            and not any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+            and self._same_pos_replan_streak >= 2
+        ):
+            self._same_pos_cooldown_until = max(self._same_pos_cooldown_until, now + 45.0)
         if failed_goal and (bb.goal_status in {"NEEDS_AI", "FAILED_LOCAL"} or fail_reason.startswith("pacing_oscillation@")):
             cur_p = bb.pos
             inv_s = self._inventory_signature(bb)
