@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.domain import block_coord, compact_shelter_spec
@@ -60,23 +60,32 @@ class IntentCompiler:
         self.objective = objective
         self.competition = competition
 
-    def release_eligible_deferred(self, bb: Blackboard) -> Optional[str]:
+    def release_eligible_deferred(
+        self,
+        bb: Blackboard,
+        *,
+        exclude: Optional[Set[str]] = None,
+    ) -> Optional[str]:
         from v2.planner.competition_scheduler import CompetitionScheduler
 
         if self.competition is None:
             return None
-        return CompetitionScheduler(self.catalogue, self.competition).release_eligible_deferred(bb)
+        return CompetitionScheduler(self.catalogue, self.competition).release_eligible_deferred(bb, exclude=exclude)
 
-    def tool_schemas(self, *, needs_ai: bool = False) -> List[Dict[str, Any]]:
+    def tool_schemas(self, *, needs_ai: bool = False, has_active_task: bool = True) -> List[Dict[str, Any]]:
         """Dynamic tool exposure staying strictly compact (<= 1,200 bytes)."""
         if self.objective == "competition":
-            return [
+            tools = [
                 _fn_tool("select_task", "Select & execute eligible scoring advancement", {"task_id": {"type": "string"}}, ["task_id"]),
                 _fn_tool("update_progress", "Record text note ONLY (does not move or act; call select_task to run task)", {"note": {"type": "string"}}, ["note"]),
-                _fn_tool("finish_task", "Verify active task via /advancements", {}, []),
-                _fn_tool("force_exit_task", "Defer blocked task", {"reason": {"type": "string"}}, ["reason"]),
-                _fn_tool("end_competition", "End competition run", {"reason": {"type": "string"}}, ["reason"]),
             ]
+            if has_active_task:
+                tools.extend([
+                    _fn_tool("finish_task", "Verify active task via /advancements", {}, []),
+                    _fn_tool("force_exit_task", "Defer blocked task", {"reason": {"type": "string"}}, ["reason"]),
+                ])
+            tools.append(_fn_tool("end_competition", "End competition run", {"reason": {"type": "string"}}, ["reason"]))
+            return tools
 
         tools = [
             _fn_tool(

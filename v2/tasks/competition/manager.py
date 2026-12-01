@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from v2.kernel.client import MinecraftAgentClient
 from v2.kernel.storage import UnifiedWorldDB
@@ -24,6 +24,17 @@ COMPETITION_TOOL_NAMES = (
     "force_exit_task",
     "end_competition",
 )
+
+
+_CORE_SPINE_ADVANCEMENTS: FrozenSet[str] = frozenset({
+    "minecraft:story/mine_stone",
+    "minecraft:story/upgrade_tools",
+    "minecraft:story/smelt_iron",
+    "minecraft:story/iron_tools",
+    "minecraft:story/obtain_armor",
+    "minecraft:story/mine_diamond",
+    "minecraft:story/shiny_gear",
+})
 
 
 _CORE_DEFERRED_RELEASE_ORDER: Dict[str, int] = {
@@ -206,6 +217,11 @@ class CompetitionManager:
         fails = self.failure_counts.get(target, 0) + 1
         self.failure_counts[target] = fails
         backoff = min(1800.0, self.defer_seconds * float(2 ** max(0, fails - 1)))
+        if target in _CORE_SPINE_ADVANCEMENTS:
+            if fails == 1:
+                backoff = min(backoff, 90.0)
+            elif fails == 2:
+                backoff = min(backoff, 120.0)
         self.deferred_until[target] = time.time() + backoff
         self.active_task_id = None
         self.progress_note = reason

@@ -192,7 +192,11 @@ class DepsPlanner:
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Build OpenAI (messages, tools) strictly bounded to <= 6,600 serialized UTF-8 bytes."""
         self._refresh_opportunity_signals(bb)
-        tools = self.compiler.tool_schemas(needs_ai=needs_ai)
+        has_active_task = bool(
+            (self.compiler.competition is not None and self.compiler.competition.active_task_id is not None)
+            or bb.active_goal_name
+        )
+        tools = self.compiler.tool_schemas(needs_ai=needs_ai, has_active_task=has_active_task)
         tools_bytes = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
 
         tags = self._state_tags(bb)
@@ -239,6 +243,8 @@ class DepsPlanner:
         self,
         bb: Blackboard,
         reason: str,
+        *,
+        exclude_task_id: Optional[str] = None,
     ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
         """Auto-mount top executable competition task when LLM stalls in idle."""
         if (
@@ -251,7 +257,8 @@ class DepsPlanner:
             return None, None
         top = self.horizon.select_top(bb, limit=1)
         if not top:
-            if self.compiler.release_eligible_deferred(bb) is not None:
+            exclude = {exclude_task_id} if exclude_task_id else None
+            if self.compiler.release_eligible_deferred(bb, exclude=exclude) is not None:
                 top = self.horizon.select_top(bb, limit=1)
         if top and top[0].goal == "select_task":
             fb_task, fb_res = self.compiler.compile_tool_call("select_task", {"task_id": top[0].item}, bb)
@@ -270,7 +277,8 @@ class DepsPlanner:
         task, res = self.compiler.compile_tool_call(tc.name, tc.arguments, bb)
         if task is None and (tc.name == "update_progress" or res.get("error") == "task_deferred"):
             reason = "idle_update_progress" if tc.name == "update_progress" else "task_deferred"
-            fb_task, fb_res = self._competition_idle_fallback(bb, reason)
+            excl = str(tc.arguments.get("task_id", "") or "") or None if res.get("error") == "task_deferred" else None
+            fb_task, fb_res = self._competition_idle_fallback(bb, reason, exclude_task_id=excl)
             if fb_task is not None and fb_res is not None:
                 task, res = fb_task, fb_res
         elif task is None and tc.name == "end_competition" and res.get("error") == "competition_time_remaining":
@@ -488,6 +496,39 @@ class AsyncLLMReplanNode(Node):
 
         # 3) Submit a new background planning job (or run deterministic HorizonSelector instantaneously)
         needs_ai = bb.goal_status in {"NEEDS_AI", "FAILED_LOCAL"} or bool(bb.get("watchdog_stalled"))
+        cur_pos = bb.pos
+        inv_sig = self._inventory_signature(bb)
+        if self._last_replan_pos is not None and (
+            dist3(cur_pos, self._last_replan_pos) > 2.5 or inv_sig != self._last_replan_inv
+        ):
+            self._same_pos_replan_streak = 0
+            self._same_pos_cooldown_until = 0.0
+        if self._last_submit_pos is not None and (
+            dist3(cur_pos, self._last_submit_pos) > 2.5 or inv_sig != self._last_submit_inv
+        ):
+            self._submit_same_pos_streak = 0
+            self._submit_cooldown_until = 0.0
+
+        in_same_pos_cooldown = now < self._same_pos_cooldown_until or now < self._submit_cooldown_until
+        if (
+            bb.dimension == "overworld"
+            and bb.pos[1] < 54.0
+            and not bb.active_goal_name
+            and not any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+            and (
+                bb.get("underground_unstuck_escape_needed")
+                or (in_same_pos_cooldown and fail_reason in {"surface_escape:no_pickaxe", "unstuck_l4_exhausted"})
+            )
+        ):
+            from v2.tasks.surface import ReturnToSurfaceTask
+
+            bb.set("underground_unstuck_escape_needed", False, writer=self.name)
+            escape_task = ReturnToSurfaceTask(self.planner.compiler.ctx, catalogue=self.planner.compiler.catalogue)
+            self.goal_mount.mount(escape_task, bb)
+            bb.set("last_plan_result", {"ok": True, "mounted": "return_to_surface", "auto_escape": True}, writer=self.name)
+            bb.last_failure_reason = ""
+            return Status.SUCCESS
+
         if self.planner.brain is None:
             task, res, _ = self.planner.plan_once(bb, needs_ai=needs_ai)
             bb.set("last_plan_result", res, writer=self.name)
@@ -501,19 +542,7 @@ class AsyncLLMReplanNode(Node):
             bb.last_action_outcome = "llm_error_backoff"
             return Status.RUNNING
 
-        cur_pos = bb.pos
-        inv_sig = self._inventory_signature(bb)
-        if self._last_replan_pos is not None and (
-            dist3(cur_pos, self._last_replan_pos) > 2.5 or inv_sig != self._last_replan_inv
-        ):
-            self._same_pos_replan_streak = 0
-            self._same_pos_cooldown_until = 0.0
-        if self._last_submit_pos is not None and (
-            dist3(cur_pos, self._last_submit_pos) > 2.5 or inv_sig != self._last_submit_inv
-        ):
-            self._submit_same_pos_streak = 0
-            self._submit_cooldown_until = 0.0
-        if now < self._same_pos_cooldown_until or now < self._submit_cooldown_until:
+        if in_same_pos_cooldown:
             if self._same_pos_replan_streak >= 2 and not bb.get("unstuck_needed") and now >= self._cooldown_unstuck_until:
                 self._cooldown_unstuck_until = now + 8.0
                 bb.set("unstuck_needed", True, writer=self.name)

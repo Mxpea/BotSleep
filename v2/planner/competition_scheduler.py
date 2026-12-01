@@ -188,11 +188,19 @@ class CompetitionScheduler:
 
         return any(missing(item, count, set()) for item, count in requirements)
 
-    def release_eligible_deferred(self, bb: Blackboard) -> Optional[str]:
+    def release_eligible_deferred(
+        self,
+        bb: Blackboard,
+        *,
+        exclude: Optional[Set[str]] = None,
+    ) -> Optional[str]:
         if not self.competition.deferred_until:
             return None
         candidates = self.select_top(bb, include_deferred=True, limit=len(self.competition.catalog))
-        return self.competition.release_earliest_deferred(force=True, eligible={c.item for c in candidates})
+        eligible = {c.item for c in candidates}
+        if exclude and (eligible - exclude):
+            eligible = eligible - exclude
+        return self.competition.release_earliest_deferred(force=True, eligible=eligible)
 
     def select_top(
         self,
@@ -276,6 +284,27 @@ class CompetitionScheduler:
                     continue
             if aid in _ULTRA_RARE_ENTITY_ADVANCEMENTS and not is_opp:
                 continue
+            if aid == "minecraft:husbandry/tame_an_animal":
+                can_tame_nearby = is_opp and (
+                    bool(signals & {"horse", "donkey"})
+                    or ("wolf" in signals and inv.get("bone", 0) >= 1)
+                    or ("cat" in signals and any(inv.get(f, 0) > 0 for f in ("cod", "salmon", "raw_cod", "raw_salmon")))
+                )
+                if not can_tame_nearby:
+                    continue
+            if aid == "minecraft:husbandry/make_a_sign_glow":
+                if inv.get("glow_ink_sac", 0) < 1 and not is_opp:
+                    continue
+            if aid == "minecraft:husbandry/safely_harvest_honey":
+                if not is_opp and "bee" not in signals:
+                    continue
+            if aid == "minecraft:husbandry/fishy_business":
+                if (
+                    inv.get("fishing_rod", 0) < 1
+                    and inv.get("string", 0) < 2
+                    and not (is_opp or (signals & {"spider", "cave_spider"}))
+                ):
+                    continue
             if target == "sniper_duel" and not can_prepare_sniper_duel(bb.dimension, bb.pos[1], inv):
                 continue
 
@@ -319,6 +348,12 @@ class CompetitionScheduler:
             if aid in _ENTITY_GATED_ADVANCEMENTS and not is_opp:
                 # Avoid blind wandering for rare mobs/structures even when items are held; let deterministic mining/crafting lead!
                 gate_mult *= 0.12
+            if (
+                target == "sniper_duel"
+                and active_spine_stage < 3
+                and not (is_opp and inv.get("bow", 0) > 0 and inv.get("arrow", 0) >= 8)
+            ):
+                gate_mult *= 0.05
 
             # Underground low-HP guard: heavily down-weight surface combat advancements when injured underground
             combat_hp_mult = 1.0
