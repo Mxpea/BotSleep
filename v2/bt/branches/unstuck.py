@@ -86,6 +86,12 @@ class PhysicalUnstuckBranch(Node):
         self._l3_no_pick_origin: Optional[Tuple[float, float, float]] = None
         self._l3_no_pick_highest_y: Optional[int] = None
         self._l3_no_pick_total_digs: int = 0
+        self._canopy_cooldown_until: float = 0.0
+        self._canopy_col: Optional[Coord3] = None
+        self._canopy_col_attempts: int = 0
+        self._canopy_leaf_cleared_col: Optional[Coord3] = None
+        self._canopy_stall_count: int = 0
+        self._last_canopy_req: Optional[Tuple[Coord3, Coord3]] = None
 
     def _write_action(
         self,
@@ -199,17 +205,69 @@ class PhysicalUnstuckBranch(Node):
                 return d - 1 if d - 1 <= max_dry_drop else None
         return None
 
+    def _reset_canopy_tracking(self) -> None:
+        self._canopy_col = None
+        self._canopy_col_attempts = 0
+        self._canopy_leaf_cleared_col = None
+        self._canopy_stall_count = 0
+        self._last_canopy_req = None
+
+    def _clear_adjacent_canopy_blocker(self, bb: Blackboard, fx: int, fy: int, fz: int) -> Optional[Status]:
+        coords = [
+            (fx + dx, fy + oy, fz + dz)
+            for oy in (1, 0)
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        ]
+        fetched = self.gateway.prefetch_blocks(bb.dimension, coords, max_age=2.0)
+        for target_types in (LEAF_BLOCKS, LOG_BLOCKS):
+            for c in coords:
+                ent = fetched.get(c)
+                if (
+                    ent is not None
+                    and ent.name in target_types
+                    and not self.gateway.unreachable.is_blocked(bb.dimension, c, "dig")
+                ):
+                    self._canopy_leaf_cleared_col = (fx, fy, fz)
+                    status, ok = self._write_action(
+                        bb,
+                        "dig",
+                        {"pos": list(c), "collect": False},
+                        lambda _c=c: self.gateway.client.dig(list(_c), collect=False),
+                        unknown_center=c,
+                        outcome_label="unstuck_l3_canopy_clear_lateral",
+                    )
+                    if ok:
+                        self.gateway.write_through_dig(bb.dimension, c)
+                    return status
+        return None
+
     def try_canopy_lateral_to_trunk(self, bb: Blackboard) -> Optional[Status]:
         """L3a: When perched on tall leaves (>4m drop), move laterally toward a trunk or safe-drop neighbor."""
+        now = time.monotonic()
+        if now < self._canopy_cooldown_until:
+            return None
+
         fx, fy, fz = block_coord(bb.pos)
         below = self.gateway.get_block(bb.dimension, (fx, fy - 1, fz), allow_fetch=True)
         if below is None or below.name not in (LEAF_BLOCKS | LOG_BLOCKS):
+            self._reset_canopy_tracking()
             return None
 
-        # Check drop directly below feet
+        cur_col = (fx, fy, fz)
+        if (
+            self._canopy_col is None
+            or fy < self._canopy_col[1]
+            or math.hypot(fx - self._canopy_col[0], fz - self._canopy_col[2]) >= 2.0
+        ):
+            self._reset_canopy_tracking()
+            self._canopy_col = cur_col
+
+        # Check drop directly below feet (including 1-block step-down onto another leaf/log)
         col_probe = [(fx, fy - d, fz) for d in range(2, 7)]
         col_fetched = self.gateway.prefetch_blocks(bb.dimension, col_probe, max_age=5.0)
-        if below.name in LEAF_BLOCKS and self.canopy_drop_depth(bb, (fx, fy, fz), col_fetched, start_d=2) is not None:
+        sub_block = col_fetched.get((fx, fy - 2, fz))
+        safe_tree_step = below.name in LEAF_BLOCKS and sub_block is not None and sub_block.name in (LEAF_BLOCKS | LOG_BLOCKS)
+        if below.name in LEAF_BLOCKS and (safe_tree_step or self.canopy_drop_depth(bb, (fx, fy, fz), col_fetched, start_d=2) is not None):
             status, ok = self._write_action(
                 bb,
                 "dig",
@@ -221,6 +279,17 @@ class PhysicalUnstuckBranch(Node):
             if ok:
                 self.gateway.write_through_dig(bb.dimension, (fx, fy - 1, fz))
             return status
+
+        self._canopy_col_attempts += 1
+        if self._canopy_col_attempts >= 12:
+            self._canopy_cooldown_until = now + 30.0
+            self._reset_canopy_tracking()
+            bb.log_event(self.name, "canopy_escape_cooldown", f"pos=({fx},{fy},{fz}) attempts_cap")
+            return None
+        if self._canopy_col_attempts >= 8 and self._canopy_leaf_cleared_col != cur_col:
+            cleared = self._clear_adjacent_canopy_blocker(bb, fx, fy, fz)
+            if cleared is not None:
+                return cleared
 
         # Unsafe drop directly below -> scan nearby trunks (`*_log`) and lateral leaf/solid bridges
         logs = self.gateway.scan_blocks(bb.dimension, list(LOG_BLOCKS), radius=8, limit=16)
@@ -319,6 +388,14 @@ class PhysicalUnstuckBranch(Node):
                     if ok:
                         self.gateway.write_through_dig(bb.dimension, (fx, fy - 1, fz))
                     return status
+            if below.name in LEAF_BLOCKS:
+                if self._canopy_leaf_cleared_col != cur_col:
+                    cleared = self._clear_adjacent_canopy_blocker(bb, fx, fy, fz)
+                    if cleared is not None:
+                        return cleared
+                self._canopy_cooldown_until = now + 30.0
+                self._reset_canopy_tracking()
+                bb.log_event(self.name, "canopy_escape_cooldown", f"pos=({fx},{fy},{fz}) no_step")
             return None
 
         _, target_cell, blocker = best_step
@@ -335,8 +412,8 @@ class PhysicalUnstuckBranch(Node):
                 self.gateway.write_through_dig(bb.dimension, blocker)
             return status
 
-        last_req = getattr(self, "_last_canopy_req", None)
-        stall_count = int(getattr(self, "_canopy_stall_count", 0))
+        last_req = self._last_canopy_req
+        stall_count = int(self._canopy_stall_count)
         if last_req == ((fx, fy, fz), target_cell):
             stall_count += 1
         else:
@@ -346,17 +423,23 @@ class PhysicalUnstuckBranch(Node):
 
         if stall_count >= 2:
             self.gateway.unreachable.record_failure(bb.dimension, target_cell, "move_to", "canopy_stall")
+            self._canopy_stall_count = 0
+            self._last_canopy_req = None
             dx_t = (target_cell[0] + 0.5) - bb.pos[0]
             dz_t = (target_cell[2] + 0.5) - bb.pos[2]
             yaw = math.atan2(-dx_t, -dz_t)
             ms = max(100, min(350, round(180 * math.hypot(dx_t, dz_t))))
-            status, _ = self._write_action(
+            status, ok = self._write_action(
                 bb,
                 "control",
                 {"forward": True, "yaw": yaw, "ms": ms, "wait": True},
                 lambda y=yaw: self.gateway.client.control(forward=True, yaw=y, ms=ms, wait=True),
                 outcome_label="unstuck_l3_canopy_lateral_to_trunk",
             )
+            if not ok and below.name in LEAF_BLOCKS:
+                self._canopy_cooldown_until = now + 30.0
+                self._reset_canopy_tracking()
+                bb.log_event(self.name, "canopy_escape_cooldown", f"pos=({fx},{fy},{fz}) control_failed")
             return status
 
         status, _ = self._write_action(

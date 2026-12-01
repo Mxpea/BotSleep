@@ -978,7 +978,9 @@ class LocalRecoveryBranch(Node):
         if below is not None and below.name in LEAF_BLOCKS:
             column = [(fx, fy - d, fz) for d in range(2, 7)]
             fetched = self.gateway.prefetch_blocks(bb.dimension, column)
-            if self._unstuck.canopy_drop_depth(bb, (fx, fy, fz), fetched, start_d=2) is not None:
+            sub_block = fetched.get((fx, fy - 2, fz))
+            safe_tree_step = sub_block is not None and sub_block.name in (LEAF_BLOCKS | LOG_BLOCKS)
+            if safe_tree_step or self._unstuck.canopy_drop_depth(bb, (fx, fy, fz), fetched, start_d=2) is not None:
                 bb.last_action_outcome = "recovery_canopy_descend"
                 res_status = self._write_action(
                     bb, "dig", {"pos": [fx, fy - 1, fz]},

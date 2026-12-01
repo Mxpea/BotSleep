@@ -320,6 +320,59 @@ class TestNightSurvivalAndBurrow(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_thick_canopy_steps_down_onto_leaf_or_log_layer_safely(self) -> None:
+        # Standing on oak_leaves at y=102 with another oak_leaves directly underneath at y=101
+        # and >6m air gap below -> must dig (0, 102, 0) to step down 1 block instead of looping laterally.
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 103.0, 0.5))
+        sim.fill(-4, 90, -4, 4, 90, 4, "stone")
+        sim.set_block(0, 102, 0, "oak_leaves")
+        sim.set_block(0, 101, 0, "oak_leaves")
+        sim.set_block(4, 102, 0, "oak_log")
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ThickCanopyBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ThickCanopyBot", "pass")
+            try:
+                client.login()
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                rt.tick_once()
+                self.assertEqual(rt.bb.last_action_outcome, "recovery_canopy_descend")
+                self.assertEqual(sim.block_name(0, 102, 0), "air")
+                self.assertEqual(sim.pos[1], 102.0)
+            finally:
+                client.close()
+                db.close()
+
+    def test_stuck_canopy_bounds_retries_and_sets_cooldown_returning_none(self) -> None:
+        # Perched on tall oak_leaves at y=102 (>6m above stone), surrounded by leaves with an unreachable trunk
+        # (move_to leaves position unchanged) -> must clear/retry boundedly, hit canopy_escape_cooldown, and yield None!
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 103.0, 0.5))
+        sim.fill(-6, 90, -6, 6, 90, 6, "stone")
+        sim.fill(-2, 102, -2, 2, 102, 2, "oak_leaves")
+        sim.set_block(1, 103, 0, "oak_leaves")
+        sim.set_block(1, 104, 0, "oak_leaves")
+        sim.fill(5, 91, 0, 5, 102, 0, "oak_log")
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "StuckCanopyBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "StuckCanopyBot", "pass")
+            try:
+                client.login()
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                with patch.object(client, "move_to", return_value={"arrived": True, "pos": [0.5, 103.0, 0.5]}):
+                    for _ in range(25):
+                        rt.tick_once()
+                        if rt.unstuck._canopy_cooldown_until > 0.0:
+                            break
+                self.assertGreater(rt.unstuck._canopy_cooldown_until, 0.0)
+                self.assertTrue(any(e.op == "canopy_escape_cooldown" for e in rt.bb.activity))
+                self.assertIsNone(rt.unstuck.try_canopy_lateral_to_trunk(rt.bb))
+                rt.bb.begin_tick()
+                self.assertEqual(rt.local_recovery.update(rt.bb), Status.FAILURE)
+            finally:
+                client.close()
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
