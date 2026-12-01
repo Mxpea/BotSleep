@@ -62,6 +62,8 @@ class PhysicalUnstuckBranch(Node):
 
     SECTOR_TTL_SECONDS = 300.0
     RELOCATE_DISTANCE = 40.0  # 32-48m relocation band
+    L3_BAREHAND_DIGS_PER_LEVEL = 6
+    L3_BAREHAND_MAX_TOTAL_DIGS = 120
 
     def __init__(
         self,
@@ -82,6 +84,8 @@ class PhysicalUnstuckBranch(Node):
         self._l4_last_pos: Optional[Tuple[float, float, float]] = None
         self._l3_no_pick_digs: int = 0
         self._l3_no_pick_origin: Optional[Tuple[float, float, float]] = None
+        self._l3_no_pick_highest_y: Optional[int] = None
+        self._l3_no_pick_total_digs: int = 0
 
     def _write_action(
         self,
@@ -380,7 +384,12 @@ class PhysicalUnstuckBranch(Node):
             self._l3_no_pick_origin is not None and dist3(bb.pos, self._l3_no_pick_origin) >= 12.0
         ):
             self._l3_no_pick_digs = 0
+            self._l3_no_pick_total_digs = 0
+            self._l3_no_pick_highest_y = None
             self._l3_no_pick_origin = None
+        elif self._l3_no_pick_highest_y is not None and fy > self._l3_no_pick_highest_y:
+            self._l3_no_pick_digs = 0
+            self._l3_no_pick_highest_y = fy
         dx, dz = _RELOCATE_BEARINGS[self._l1_cycle % len(_RELOCATE_BEARINGS)]
         climb_goal = (fx + int(round(dx * 4)), fy + 3, fz + int(round(dz * 4)))
         out = self.navigator.step_toward(
@@ -396,8 +405,9 @@ class PhysicalUnstuckBranch(Node):
             out.status not in {"PROGRESSED", "REACHED", "UNKNOWN"}
             and out.action_taken in {"none", "pathfinder_3d"}
             and fy < 58
-            and str(bb.last_failure_reason or "") == "surface_escape:no_pickaxe"
-            and self._l3_no_pick_digs < 2
+            and not has_pick
+            and self._l3_no_pick_digs < self.L3_BAREHAND_DIGS_PER_LEVEL
+            and self._l3_no_pick_total_digs < self.L3_BAREHAND_MAX_TOTAL_DIGS
         ):
             anchor = bb.get("last_surface_anchor")
             escape_goal = climb_goal
@@ -412,10 +422,33 @@ class PhysicalUnstuckBranch(Node):
                 threat_positions=bb.get("active_threat_positions"),
                 avoid_hard_rock_without_pick=False,
             )
+            if (
+                escape_goal != climb_goal
+                and out.status not in {"PROGRESSED", "REACHED", "UNKNOWN"}
+                and out.action_taken == "none"
+            ):
+                out = self.navigator.step_toward(
+                    (climb_goal[0] + 0.5, float(climb_goal[1]), climb_goal[2] + 0.5),
+                    bb.status,
+                    tolerance=1.5,
+                    inventory_counts=bb.inventory_counts,
+                    prefer_3d=True,
+                    threat_positions=bb.get("active_threat_positions"),
+                    avoid_hard_rock_without_pick=False,
+                )
             if out.action_taken == "dig":
                 self._l3_no_pick_digs += 1
+                self._l3_no_pick_total_digs += 1
+                self._l3_no_pick_highest_y = (
+                    fy if self._l3_no_pick_highest_y is None else max(self._l3_no_pick_highest_y, fy)
+                )
                 if self._l3_no_pick_origin is None:
                     self._l3_no_pick_origin = bb.pos
+                bb.log_event(
+                    self.name,
+                    "unstuck_l3_sealed_barehand_dig",
+                    f"y={fy} level_digs={self._l3_no_pick_digs} total={self._l3_no_pick_total_digs}",
+                )
         if out.action_taken != "none":
             bb.writes_this_tick += 1
         if out.status == "UNKNOWN":

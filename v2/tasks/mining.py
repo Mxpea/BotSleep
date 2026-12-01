@@ -28,6 +28,8 @@ from v2.domain import (
     block_coord,
     dist2_xz,
     dist3,
+    has_in_place_wood_for_pickaxe,
+    is_corpse_recovery_exempt,
     pick_best_item,
 )
 from v2.gateway.world_proxy import ray_cells
@@ -145,6 +147,48 @@ def _pickaxe_effective_durability(bb: Blackboard, min_tier: Optional[str] = None
     return total
 
 
+def _has_explicit_pickaxe_durability(bb: Blackboard, min_tier: Optional[str] = None) -> bool:
+    """Return True when inventory/held includes explicit durability metadata for a qualifying pickaxe."""
+    qualifying = set(_qualifying_pickaxes(min_tier))
+    inv_raw = bb.inventory if isinstance(bb.inventory, dict) else {}
+    items = inv_raw.get("items") if isinstance(inv_raw.get("items"), list) else []
+    held = inv_raw.get("held") if isinstance(inv_raw.get("held"), dict) else None
+    for entry in items:
+        if isinstance(entry, dict) and str(entry.get("name") or "") in qualifying:
+            if _extract_item_durability(entry, str(entry["name"])) is not None:
+                return True
+    if held is not None and str(held.get("name") or "") in qualifying:
+        return _extract_item_durability(held, str(held["name"])) is not None
+    return False
+
+
+def _underground_return_durability_margin(
+    bb: Blackboard,
+    gateway: Any,
+    fy: int,
+    min_tier: str,
+    *,
+    target_y: Optional[int] = None,
+) -> int:
+    """Compute depth-scaled pickaxe durability margin needed to climb safely back to the surface."""
+    surface_y = nearby_surface_height(bb, gateway)
+    depth = max(0, surface_y - fy)
+    descent_extra = min(20, max(0, fy - target_y)) if target_y is not None else 0
+    inv = bb.inventory_counts
+    high_tier = (
+        min_tier in {"diamond_pickaxe", "iron_pickaxe", "netherite_pickaxe"}
+        or int(inv.get("iron_pickaxe", 0) or 0) > 0
+        or int(inv.get("diamond_pickaxe", 0) or 0) > 0
+        or int(inv.get("netherite_pickaxe", 0) or 0) > 0
+    )
+    if high_tier:
+        return min(180, max(50, 3 * depth + 15 + descent_extra))
+    stone_held = int(inv.get("stone_pickaxe", 0) or 0) > 0
+    if not stone_held and int(inv.get("wooden_pickaxe", 0) or 0) > 0:
+        return min(40, max(25, 2 * depth + 10))
+    return min(100, max(40, 3 * depth + 12 + descent_extra))
+
+
 def deep_mining_ready(bb: Blackboard) -> bool:
     """Return True when the player holds a safe deep-Y (-53) mining and survival kit."""
     inv = bb.inventory_counts
@@ -230,6 +274,7 @@ class MineResourceTask(Task):
         self._gravity_clear_count: int = 0
         self._gravity_wait_ticks: int = 0
         self._pending_roof_check: Optional[Coord3] = None
+        self._last_low_wood_warn_tick: int = -100
 
     def is_finished(self, bb: Blackboard) -> bool:
         return bb.inventory_counts.get(self.item, 0) >= self.count
@@ -253,6 +298,7 @@ class MineResourceTask(Task):
         self._sealed_breaches.clear()
         self._reset_gravity_state()
         self._pending_roof_check = None
+        self._last_low_wood_warn_tick = -100
         super().stop(bb)
 
     PROTECTED_STATIONS = frozenset({
@@ -365,6 +411,8 @@ class MineResourceTask(Task):
         """True when digging `cell` would punch through (or thin below 2 blocks) a wall against an unvisited cave."""
         cx, cy, cz = cell
         feet = block_coord(bb.pos)
+        if not is_underground(bb, self.ctx.gateway, min_surface_y=feet[1] + 1):
+            return False
         ignored = set(self._visited_air) | {feet, (feet[0], feet[1] + 1, feet[2])}
         dirs = ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0))
         probe: List[Coord3] = [(cx, cy - 1, cz), (cx, cy - 2, cz)]
@@ -403,11 +451,6 @@ class MineResourceTask(Task):
                 continue
             if e1.name in AIR_BLOCKS:
                 if sum(1 for c in (n2, (n1[0], n1[1] + 1, n1[2]), (n1[0], n1[1] - 1, n1[2])) if _open(c)) >= 2:
-                    return True
-            elif e1.name not in NON_SOLID_BLOCKS:
-                n3 = (cx + 3 * d[0], cy + 3 * d[1], cz + 3 * d[2])
-                thin = [n2, (n2[0], n2[1] + 1, n2[2]), (n2[0], n2[1] - 1, n2[2]), n3]
-                if sum(1 for c in thin if _open(c)) >= 3:
                     return True
         return False
 
@@ -519,13 +562,17 @@ class MineResourceTask(Task):
             for h in ((0, 1, 2) if descending else (0, 1)):
                 wall.append((nx + step * dx, ny + h, nz + step * dz))
         wall.append((nx, ny + top_h, nz))
-        wall.append((nx, ny + top_h + 1, nz))
+        cur_upper_roof = (fx, fy + top_h + 1, fz)
+        upper_roof_cell = (nx, ny + top_h + 1, nz)
         under = [(nx, ny - 1, nz), (nx, ny - 2, nz), (nx + dx, ny - 1, nz + dz), (nx + dx, ny - 2, nz + dz)]
         next_step = [(nx, ny, nz), (nx, ny + 1, nz)]
         own_column = {(fx, fy, fz), (fx, fy + 1, fz), (fx, fy + 2, fz)}
         wall = [c for c in wall if c not in own_column]
-        probe = wall + under + next_step
+        probe = wall + [cur_upper_roof, upper_roof_cell] + under + next_step
         fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=3.0)
+        cur_roof_ent = fetched.get(cur_upper_roof)
+        if upper_roof_cell not in own_column and (cur_roof_ent is None or cur_roof_ent.name not in AIR_BLOCKS):
+            wall.append(upper_roof_cell)
 
         def _unvisited_air(c: Coord3) -> bool:
             ent = fetched.get(c)
@@ -1337,9 +1384,7 @@ class MineResourceTask(Task):
         """Return pickaxe item name to craft in place underground if wood + iron/cobble exist, else None."""
         inv = bb.inventory_counts
         has_table = inv.get("crafting_table", 0) >= 1 or self._craft.find_nearby_table(bb) is not None
-        plank_avail = 4 * sum(inv.get(l, 0) for l in OVERWORLD_LOG_TYPES) + sum(inv.get(p, 0) for p in PLANK_ITEMS)
-        need_planks = (0 if has_table else 4) + (0 if inv.get("stick", 0) >= 2 else 2)
-        if plank_avail < need_planks:
+        if not has_in_place_wood_for_pickaxe(inv, has_nearby_table=has_table):
             return None
         if inv.get("iron_ingot", 0) >= 3 or (min_tier == "iron_pickaxe" and inv.get("stone_pickaxe", 0) > 0):
             return "iron_pickaxe"
@@ -1349,6 +1394,107 @@ class MineResourceTask(Task):
                 return "stone_pickaxe"
             if inv.get("stone_pickaxe", 0) < 1:
                 return "stone_pickaxe"
+        return None
+
+    def _check_underground_tool_and_wood_guard(self, bb: Blackboard, fy: int, min_tier: str) -> Optional[str]:
+        """Enforce underground low-wood warning/abort and depth-scaled pickaxe return margin."""
+        if fy >= 54:
+            if bb.get("underground_low_wood"):
+                bb.set("underground_low_wood", False, writer=self.name)
+            return None
+
+        inv = bb.inventory_counts
+        qual_dur = _pickaxe_effective_durability(bb, min_tier)
+        no_proper_tool = bb.last_failure_reason == "dig:no_proper_tool"
+        corpse_exempt = is_corpse_recovery_exempt(bb)
+        has_nearby_table = self._craft.find_nearby_table(bb) is not None
+        has_wood = has_in_place_wood_for_pickaxe(inv, has_nearby_table=has_nearby_table)
+        craft_pick = self._select_in_place_replacement_pickaxe(bb, min_tier)
+        surface_y = max(62, nearby_surface_height(bb, self.ctx.gateway))
+        explicit_dur = _has_explicit_pickaxe_durability(bb, min_tier)
+
+        if not has_wood:
+            bb.set("underground_low_wood", not corpse_exempt, writer=self.name)
+            if (bb.tick_index - self._last_low_wood_warn_tick) >= 20 or self._last_low_wood_warn_tick < 0:
+                self._last_low_wood_warn_tick = bb.tick_index
+                evt = "underground_low_wood_corpse_exempt" if corpse_exempt else "underground_low_wood_warning"
+                bb.log_event(self.name, evt, f"y={fy} wood_eq={wood_equivalents(inv)} dur={qual_dur}")
+        elif bb.get("underground_low_wood"):
+            bb.set("underground_low_wood", False, writer=self.name)
+
+        min_safe_dur = (
+            25
+            if (craft_pick is not None or has_wood)
+            else _underground_return_durability_margin(bb, self.ctx.gateway, fy, min_tier, target_y=self.target_y)
+        )
+
+        # Disallow continuing normal underground mining without replacement wood (exempt during corpse recovery).
+        if (
+            not has_wood
+            and not corpse_exempt
+            and craft_pick is None
+            and explicit_dur
+            and wood_equivalents(inv) < 16
+            and qual_dur >= min_safe_dur
+            and not no_proper_tool
+        ):
+            bb.log_event(
+                self.name,
+                "underground_low_wood_abort",
+                f"y={fy} surface_y={surface_y} wood_eq={wood_equivalents(inv)} dur={qual_dur}",
+            )
+            return self.run_child(
+                bb,
+                ReturnToSurfaceTask(self.ctx, target_y=surface_y, catalogue=self.catalogue),
+            )
+
+        if qual_dur < min_safe_dur or no_proper_tool:
+            if craft_pick is not None:
+                if no_proper_tool and inv.get(craft_pick, 0) >= 2 and qual_dur >= 25:
+                    bb.last_failure_reason = ""
+                    return None
+                res = self.run_child(
+                    bb,
+                    AcquireItemTask(self.ctx, self.catalogue, craft_pick, inv.get(craft_pick, 0) + 1),
+                )
+                if res == "COMPLETED" and bb.last_failure_reason == "dig:no_proper_tool":
+                    bb.last_failure_reason = ""
+                return res
+            if not corpse_exempt or qual_dur < 25 or no_proper_tool:
+                bb.log_event(
+                    self.name,
+                    "underground_return_margin_abort",
+                    f"y={fy} surface_y={surface_y} dur={qual_dur} margin={min_safe_dur} wood_eq={wood_equivalents(inv)}",
+                )
+                return self.run_child(
+                    bb,
+                    ReturnToSurfaceTask(self.ctx, target_y=surface_y, catalogue=self.catalogue),
+                )
+        return None
+
+    def _handle_active_tool_or_surface_child(self, bb: Blackboard) -> Optional[str]:
+        """Finish or advance active return_to_surface / pickaxe AcquireItemTask children."""
+        if self._active_child is not None and self._active_child.name == "return_to_surface":
+            if self._active_child.is_finished(bb):
+                self._clear_child(bb)
+                if bb.last_failure_reason == "dig:no_proper_tool":
+                    bb.last_failure_reason = ""
+            else:
+                return self.run_child(bb, self._active_child)
+
+        if isinstance(self._active_child, AcquireItemTask):
+            child = self._active_child
+            if child.item in PICKAXE_TIERS and child.count > 1:
+                have = bb.inventory_counts.get(child.item, 0)
+                if have < child.count - 1:
+                    healthy = _pickaxe_effective_durability(bb, child.item) >= 25
+                    child.count = max(1, have if healthy else have + 1)
+            if self._active_child.is_finished(bb):
+                self._clear_child(bb)
+                if bb.last_failure_reason == "dig:no_proper_tool":
+                    bb.last_failure_reason = ""
+            elif self._active_child.item in PICKAXE_TIERS:
+                return self.run_child(bb, self._active_child)
         return None
 
     def _scan_opportunistic_lava_cave(self, bb: Blackboard, fy: int) -> None:
@@ -1382,55 +1528,17 @@ class MineResourceTask(Task):
         fx, fy, fz = block_coord(bb.pos)
         self._ensure_trail_loaded(bb)
 
-        # Finish active surface-escape child cleanly before re-evaluating mining
-        if self._active_child is not None and self._active_child.name == "return_to_surface":
-            if self._active_child.is_finished(bb):
-                self._clear_child(bb)
-                if bb.last_failure_reason == "dig:no_proper_tool":
-                    bb.last_failure_reason = ""
-            else:
-                return self.run_child(bb, self._active_child)
-
-        # Clear any finished acquire child (e.g. after crafting table pickup)
-        if isinstance(self._active_child, AcquireItemTask):
-            child = self._active_child
-            if child.item in PICKAXE_TIERS and child.count > 1:
-                # The target includes one spare on top of the original stock.
-                # Rebase only when an original pick actually disappears.
-                have = bb.inventory_counts.get(child.item, 0)
-                if have < child.count - 1:
-                    healthy = _pickaxe_effective_durability(bb, child.item) >= 25
-                    child.count = max(1, have if healthy else have + 1)
-            if self._active_child.is_finished(bb):
-                self._clear_child(bb)
-                if bb.last_failure_reason == "dig:no_proper_tool":
-                    bb.last_failure_reason = ""
-            elif self._active_child.item in PICKAXE_TIERS:
-                return self.run_child(bb, self._active_child)
+        child_res = self._handle_active_tool_or_surface_child(bb)
+        if child_res is not None:
+            return child_res
 
         inv = bb.inventory_counts
         min_tier = gather.min_pickaxe or "wooden_pickaxe"
 
         # 0) Underground real-time tool-break stop-loss (fy < 54): craft replacement in place or return to surface
-        if fy < 54:
-            qual_dur = _pickaxe_effective_durability(bb, min_tier)
-            no_proper_tool = bb.last_failure_reason == "dig:no_proper_tool"
-            if qual_dur < 25 or no_proper_tool:
-                craft_pick = self._select_in_place_replacement_pickaxe(bb, min_tier)
-                if craft_pick is not None:
-                    if no_proper_tool and inv.get(craft_pick, 0) >= 2 and qual_dur >= 25:
-                        # Already hold spare healthy pickaxes; clear stale no_proper_tool without crafting more.
-                        bb.last_failure_reason = ""
-                    else:
-                        res = self.run_child(
-                            bb,
-                            AcquireItemTask(self.ctx, self.catalogue, craft_pick, inv.get(craft_pick, 0) + 1),
-                        )
-                        if res == "COMPLETED" and bb.last_failure_reason == "dig:no_proper_tool":
-                            bb.last_failure_reason = ""
-                        return res
-                elif qual_dur < 25 or no_proper_tool:
-                    return self.run_child(bb, ReturnToSurfaceTask(self.ctx))
+        guard_res = self._check_underground_tool_and_wood_guard(bb, fy, min_tier)
+        if guard_res is not None:
+            return guard_res
 
         # 1) Ensure pickaxe tier (>= min_pickaxe, never downgrade iron_pickaxe -> stone_pickaxe!)
         if gather.min_pickaxe and not _has_pickaxe_tier(inv, gather.min_pickaxe):
@@ -1819,6 +1927,8 @@ def ensure_surface_descent_wood(
             return None
         return task.run_child(bb, task._active_child)
     if not rows:
+        if wood_eq < 8 and not is_corpse_recovery_exempt(bb):
+            bb.log_event(task.name, "surface_descent_low_wood_warning", f"y={fy} wood_eq={wood_eq}")
         return None
     log_name, has_nearby_logs = nearest_overworld_log(ctx, bb)
     if not has_nearby_logs:
@@ -1929,9 +2039,15 @@ class ApproachPortalWorksiteTask(MineResourceTask):
         return not self._bay_cells
 
     def on_tick(self, bb: Blackboard) -> str:
+        child_res = self._handle_active_tool_or_surface_child(bb)
+        if child_res is not None:
+            return child_res
+        fx, fy, fz = block_coord(bb.pos)
+        guard_res = self._check_underground_tool_and_wood_guard(bb, fy, "stone_pickaxe")
+        if guard_res is not None:
+            return guard_res
         if not _has_pickaxe_tier(bb.inventory_counts, "stone_pickaxe"):
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_pickaxe", 1))
-        fx, fy, fz = block_coord(bb.pos)
         self._ensure_trail_loaded(bb)
         if not self._inside_worksite:
             self._record_step_and_protect(fx, fy, fz)
@@ -1980,7 +2096,13 @@ class ApproachLavaSourceTask(MineResourceTask):
         return abs(bb.pos[1] - self.target_y) <= 1.5 and dist3(bb.pos, (x + 0.5, y + 0.85, z + 0.5)) <= 3.5
 
     def on_tick(self, bb: Blackboard) -> str:
+        child_res = self._handle_active_tool_or_surface_child(bb)
+        if child_res is not None:
+            return child_res
         fx, fy, fz = block_coord(bb.pos)
+        guard_res = self._check_underground_tool_and_wood_guard(bb, fy, "stone_pickaxe")
+        if guard_res is not None:
+            return guard_res
         prep_res = ensure_surface_descent_wood(self, self.ctx, self.catalogue, bb, fy, MIN_DESCENT_WOOD_EQ)
         if prep_res is not None:
             return prep_res

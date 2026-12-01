@@ -160,10 +160,11 @@ class TestAntiPacingShaftAndNoPick(unittest.TestCase):
                 db.close()
 
     def test_return_to_surface_persists_no_pickaxe_counter_across_remounts(self) -> None:
-        sim = VirtualMcApiServer(spawn_pos=(0.5, 40.0, 0.5))
-        sim.fill(-3, 38, -3, 3, 45, 3, "stone")
-        sim.set_block(0, 40, 0, "air")
-        sim.set_block(0, 41, 0, "air")
+        # Above sealed-underground threshold (fy >= 58), 2-dig refusal persists across remounts (0 extra digs)
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 58.0, 0.5))
+        sim.fill(-3, 56, -3, 3, 63, 3, "stone")
+        sim.set_block(0, 58, 0, "air")
+        sim.set_block(0, 59, 0, "air")
 
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
             db = UnifiedWorldDB.for_scope(td, srv.base_url, "PersistNoPickBot", "w1")
@@ -182,7 +183,7 @@ class TestAntiPacingShaftAndNoPick(unittest.TestCase):
                     return res
 
                 with patch.object(client, "dig", side_effect=_warn_dig):
-                    rt.mount_goal(ReturnToSurfaceTask(ctx))
+                    rt.mount_goal(ReturnToSurfaceTask(ctx, target_y=64))
                     for _ in range(3):
                         rt.tick_once()
                     self.assertEqual(rt.bb.goal_status, "NEEDS_AI")
@@ -191,7 +192,7 @@ class TestAntiPacingShaftAndNoPick(unittest.TestCase):
                     self.assertEqual(digs_after_first, 2)
 
                     # Re-mounting a brand-new ReturnToSurfaceTask must immediately refuse bare-hand digging (0 extra digs)!
-                    rt.mount_goal(ReturnToSurfaceTask(ctx))
+                    rt.mount_goal(ReturnToSurfaceTask(ctx, target_y=64))
                     rt.tick_once()
                     self.assertEqual(rt.bb.goal_status, "NEEDS_AI")
                     self.assertEqual(rt.bb.last_failure_reason, "surface_escape:no_pickaxe")

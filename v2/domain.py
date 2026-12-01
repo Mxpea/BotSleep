@@ -278,3 +278,47 @@ DEEP_DARK_BLOCKS: FrozenSet[str] = frozenset({
 
 STONE_MOLD_ITEMS: Tuple[str, ...] = ("cobblestone", "cobbled_deepslate")
 
+
+def has_in_place_wood_for_pickaxe(inv: Dict[str, int], *, has_nearby_table: bool = False) -> bool:
+    """Return True when single-species wood/sticks cover crafting_table (if needed) + 2 sticks."""
+    rem_planks: Dict[str, int] = {}
+    for plank in PLANK_ITEMS:
+        species = plank.removesuffix("_planks")
+        if species in {"crimson", "warped"}:
+            total = int(inv.get(plank, 0) or 0) + 4 * int(inv.get(f"{species}_stem", 0) or 0)
+        elif species == "bamboo":
+            total = int(inv.get(plank, 0) or 0) + 2 * int(inv.get("bamboo_block", 0) or 0)
+        else:
+            total = int(inv.get(plank, 0) or 0) + 4 * int(inv.get(f"{species}_log", 0) or 0)
+        if total > 0:
+            rem_planks[plank] = total
+
+    def _reserve(needed: int) -> bool:
+        cand = min((p for p, cnt in rem_planks.items() if cnt >= needed), key=lambda p: rem_planks[p], default=None)
+        if cand is None:
+            return False
+        rem_planks[cand] -= needed
+        return True
+
+    has_table = bool(int(inv.get("crafting_table", 0) or 0) > 0 or has_nearby_table)
+    if not has_table and not _reserve(4):
+        return False
+    need_sticks = max(0, 2 - int(inv.get("stick", 0) or 0))
+    if need_sticks > 0 and not _reserve(2):
+        return False
+    return True
+
+
+def is_corpse_recovery_exempt(bb: Any) -> bool:
+    """Return True when active corpse-recovery flow exempts low-wood underground warnings/aborts."""
+    if getattr(bb, "active_goal_name", "") == "recover_corpse":
+        return True
+    drop = bb.get("active_corpse_drop") if hasattr(bb, "get") else None
+    return (
+        isinstance(drop, dict)
+        and drop.get("deferred_distance") is None
+        and isinstance(drop.get("pos"), (list, tuple))
+        and len(drop["pos"]) == 3
+        and float(drop.get("loaded_elapsed", 0.0) or 0.0) < 300.0
+    )
+

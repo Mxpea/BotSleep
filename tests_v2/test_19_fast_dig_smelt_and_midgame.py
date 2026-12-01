@@ -95,10 +95,11 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 db.close()
 
     def test_return_to_surface_refuses_bare_hand_stone_dig(self) -> None:
-        sim = VirtualMcApiServer(spawn_pos=(0.5, 40.0, 0.5))
-        sim.fill(-3, 38, -3, 3, 45, 3, "stone")
-        sim.set_block(0, 40, 0, "air")
-        sim.set_block(0, 41, 0, "air")
+        # Above sealed-underground threshold (fy >= 58), bare-hand stone digging still escalates after 2 digs
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 58.0, 0.5))
+        sim.fill(-3, 56, -3, 3, 63, 3, "stone")
+        sim.set_block(0, 58, 0, "air")
+        sim.set_block(0, 59, 0, "air")
 
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
             db = UnifiedWorldDB.for_scope(td, srv.base_url, "NoPickSurfaceBot", "w1")
@@ -109,7 +110,7 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 gw = VirtualWorldGateway(client, db=db)
                 ctx = PrimitiveContext(gw, journal)
                 rt = BTRuntime(gw, journal, enable_auto_sleep=False)
-                task = ReturnToSurfaceTask(ctx)
+                task = ReturnToSurfaceTask(ctx, target_y=64)
                 rt.mount_goal(task)
                 # After 2 bare-hand stone digs reporting 'no proper tool', task must escalate cleanly to NEEDS_AI
                 orig_dig = client.dig

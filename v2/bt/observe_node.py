@@ -7,7 +7,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.bt.kernel import Node, Status
-from v2.domain import block_coord, dist2_xz, dist3
+from v2.domain import (
+    LOG_BLOCKS,
+    PLANK_ITEMS,
+    block_coord,
+    dist2_xz,
+    dist3,
+    has_in_place_wood_for_pickaxe,
+    is_corpse_recovery_exempt,
+)
 from v2.gateway.world_proxy import VirtualWorldGateway
 from v2.kernel.client import APIError
 
@@ -101,6 +109,7 @@ class SyncBlackboardNode(Node):
         self._last_observed_dim: Optional[str] = None
         self._respawn_settle_until: float = 0.0
         self._recent_death_records: List[Tuple[float, str, List[float]]] = []
+        self._last_low_wood_warn_tick: int = -100
 
     def update(self, bb: Blackboard) -> Status:
         try:
@@ -224,6 +233,27 @@ class SyncBlackboardNode(Node):
             elif isinstance(bb.get("last_alive_inv"), dict):
                 # Player respawned alive with empty inventory -> clear stale pre-death cache
                 bb.set("last_alive_inv", snap, writer=self.name)
+
+        fy = block_coord(bb.pos)[1]
+        if (
+            bb.dimension == "overworld"
+            and bool(bb.status.get("alive", True))
+            and bb.health > 0
+            and fy < 54
+            and not has_in_place_wood_for_pickaxe(bb.inventory_counts)
+        ):
+            corpse_exempt = is_corpse_recovery_exempt(bb)
+            bb.set("underground_low_wood", not corpse_exempt, writer=self.name)
+            if (bb.tick_index - self._last_low_wood_warn_tick) >= 20 or self._last_low_wood_warn_tick < 0:
+                self._last_low_wood_warn_tick = bb.tick_index
+                wood_eq = (
+                    4 * sum(int(bb.inventory_counts.get(l, 0) or 0) for l in LOG_BLOCKS)
+                    + sum(int(bb.inventory_counts.get(p, 0) or 0) for p in PLANK_ITEMS)
+                )
+                evt_name = "underground_low_wood_corpse_exempt" if corpse_exempt else "underground_low_wood_warning"
+                bb.log_event(self.name, evt_name, f"y={fy} wood_eq={wood_eq}")
+        elif bb.get("underground_low_wood"):
+            bb.set("underground_low_wood", False, writer=self.name)
 
         now_mono = time.monotonic()
         respawn_jumped = (

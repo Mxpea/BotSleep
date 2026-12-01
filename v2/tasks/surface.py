@@ -100,6 +100,9 @@ def is_underground(bb: Blackboard, gateway: VirtualWorldGateway, *, min_surface_
 class ReturnToSurfaceTask(Task):
     """Steps up a safe 3-high staircase until reaching surface Y or continuous open sky."""
 
+    SEALED_BAREHAND_DIGS_PER_LEVEL = 6
+    SEALED_BAREHAND_MAX_TOTAL_DIGS = 120
+
     def __init__(
         self,
         ctx: PrimitiveContext,
@@ -131,6 +134,9 @@ class ReturnToSurfaceTask(Task):
         self._escape_catalogue: Optional[Any] = catalogue
         self._open_pillar_stalls: int = 0
         self._open_pillar_last_y: Optional[int] = None
+        self._sealed_barehand_highest_y: Optional[int] = None
+        self._sealed_barehand_level_digs: int = 0
+        self._sealed_barehand_total_digs: int = 0
 
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
@@ -144,6 +150,9 @@ class ReturnToSurfaceTask(Task):
         self._escape_pick_failed = False
         self._open_pillar_stalls = 0
         self._open_pillar_last_y = None
+        self._sealed_barehand_highest_y = None
+        self._sealed_barehand_level_digs = 0
+        self._sealed_barehand_total_digs = 0
         super().stop(bb)
 
     def _craft_escape_pick(self, bb: Blackboard) -> Optional[str]:
@@ -566,17 +575,26 @@ class ReturnToSurfaceTask(Task):
                 bb.set("surface_no_pick_hard_digs", 0, writer="surface")
             if no_pick_origin is not None:
                 bb.set("surface_no_pick_origin", None, writer="surface")
+            if bb.get("surface_sealed_barehand_state") is not None:
+                bb.set("surface_sealed_barehand_state", None, writer="surface")
+            self._sealed_barehand_highest_y = None
+            self._sealed_barehand_level_digs = 0
+            self._sealed_barehand_total_digs = 0
 
         # Without a pickaxe, climb open vertical cave chimneys via scaffold pillar (needs >=4 air above feet so head+1 fits)
-        if (
-            not has_pick
-            and self._surface_route_exhausted
-            and self._open_pillar_stalls < 3
-            and pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is not None
-        ):
+        can_scaffold_pillar = False
+        if not has_pick and self._surface_route_exhausted:
             sky_open = [(fx, fy + 2, fz), (fx, fy + 3, fz), (fx, fy + 4, fz), (fx, fy + 5, fz)]
             sky_map = self.ctx.gateway.prefetch_blocks(bb.dimension, sky_open, max_age=2.0)
-            if all((e := sky_map.get(c)) is not None and e.name in (AIR_BLOCKS | LEAF_BLOCKS) for c in sky_open):
+            has_open_sky_chimney = all(
+                (e := sky_map.get(c)) is not None and e.name in (AIR_BLOCKS | LEAF_BLOCKS) for c in sky_open
+            )
+            can_scaffold_pillar = (
+                has_open_sky_chimney
+                and self._open_pillar_stalls < 3
+                and pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is not None
+            )
+            if can_scaffold_pillar:
                 p_nav = self._nav.step_to(
                     bb,
                     (fx + 0.5, float(fy + 3), fz + 0.5),
@@ -589,10 +607,12 @@ class ReturnToSurfaceTask(Task):
                 if p_nav.status in {"OK", "PROGRESSED"}:
                     return "RUNNING"
                 self._open_pillar_stalls += 1
+                can_scaffold_pillar = self._open_pillar_stalls < 3
                 if bb.writes_this_tick >= 1:
                     return "RUNNING"
 
         # Without a pickaxe, scan for any open/soft-only direction before attempting hard-rock digs (enclosed first)
+        open_or_soft_available = False
         if not has_pick:
             fallback_open_idx: Optional[int] = None
             for cand_i in range(len(self._dirs)):
@@ -600,6 +620,15 @@ class ReturnToSurfaceTask(Task):
                 cdx, cdz = self._dirs[idx]
                 c_clr = [(fx, fy + 2, fz), (fx + cdx, fy + 2, fz + cdz), (fx + cdx, fy + 1, fz + cdz)]
                 c_map = self.ctx.gateway.prefetch_blocks(bb.dimension, c_clr, max_age=3.0)
+                if all(
+                    (e := c_map.get(cc)) is not None
+                    and (
+                        e.name in (AIR_BLOCKS | LEAF_BLOCKS | _SOFT_SURFACE_DIG_BLOCKS)
+                        or e.name.endswith(("_log", "_planks"))
+                    )
+                    for cc in c_clr
+                ):
+                    open_or_soft_available = True
                 if all(
                     (e := c_map.get(cc)) is None
                     or e.name in (AIR_BLOCKS | LEAF_BLOCKS | _SOFT_SURFACE_DIG_BLOCKS)
@@ -614,6 +643,35 @@ class ReturnToSurfaceTask(Task):
                         fallback_open_idx = idx
             if fallback_open_idx is not None:
                 self._dir_idx = fallback_open_idx
+
+        sealed_underground_no_pick = (
+            fy < 58
+            and not has_pick
+            and self._surface_route_exhausted
+            and not open_or_soft_available
+            and not can_scaffold_pillar
+        )
+        if sealed_underground_no_pick:
+            state = bb.get("surface_sealed_barehand_state")
+            if isinstance(state, (list, tuple)) and len(state) == 3:
+                s_hy, s_ld, s_td = state
+                if s_hy is not None:
+                    self._sealed_barehand_highest_y = (
+                        int(s_hy)
+                        if self._sealed_barehand_highest_y is None
+                        else max(self._sealed_barehand_highest_y, int(s_hy))
+                    )
+                self._sealed_barehand_total_digs = max(self._sealed_barehand_total_digs, int(s_td or 0))
+                if s_hy is not None and self._sealed_barehand_highest_y is not None and int(s_hy) == self._sealed_barehand_highest_y:
+                    self._sealed_barehand_level_digs = max(self._sealed_barehand_level_digs, int(s_ld or 0))
+            if self._sealed_barehand_highest_y is None or fy > self._sealed_barehand_highest_y:
+                self._sealed_barehand_highest_y = fy
+                self._sealed_barehand_level_digs = 0
+            bb.set(
+                "surface_sealed_barehand_state",
+                (self._sealed_barehand_highest_y, self._sealed_barehand_level_digs, self._sealed_barehand_total_digs),
+                writer="surface",
+            )
 
         cave_passes = (True, False) if (has_pick and fy < 58) else (False,)
         for avoid_caves in cave_passes:
@@ -679,20 +737,43 @@ class ReturnToSurfaceTask(Task):
                             replacement = self._craft_escape_pick(bb)
                             if replacement is not None:
                                 return replacement
-                            if hard_digs >= 2:
+                            if sealed_underground_no_pick:
+                                if (
+                                    self._sealed_barehand_level_digs >= self.SEALED_BAREHAND_DIGS_PER_LEVEL
+                                    or self._sealed_barehand_total_digs >= self.SEALED_BAREHAND_MAX_TOTAL_DIGS
+                                ):
+                                    bb.set("surface_no_pick_origin", bb.pos, writer="surface")
+                                    bb.last_failure_reason = "surface_escape:no_pickaxe"
+                                    return "NEEDS_AI"
+                            elif hard_digs >= 2:
                                 bb.set("surface_no_pick_origin", bb.pos, writer="surface")
                                 bb.last_failure_reason = "surface_escape:no_pickaxe"
                                 return "NEEDS_AI"
                         d_out = self._dig.dig_block(bb, cell, collect=False)
-                        if (
-                            not is_soft_or_wood
-                            and not has_pick
-                            and d_out.status == "OK"
-                            and isinstance(d_out.details, dict)
-                            and "no proper tool" in str(d_out.details.get("warning") or "").lower()
-                        ):
-                            self._no_pick_hard_digs = hard_digs + 1
-                            bb.set("surface_no_pick_hard_digs", self._no_pick_hard_digs, writer="surface")
+                        if not is_soft_or_wood and not has_pick and d_out.status == "OK":
+                            if sealed_underground_no_pick:
+                                self._sealed_barehand_level_digs += 1
+                                self._sealed_barehand_total_digs += 1
+                                bb.set(
+                                    "surface_sealed_barehand_state",
+                                    (
+                                        self._sealed_barehand_highest_y,
+                                        self._sealed_barehand_level_digs,
+                                        self._sealed_barehand_total_digs,
+                                    ),
+                                    writer="surface",
+                                )
+                                bb.log_event(
+                                    self.name,
+                                    "sealed_barehand_climb_dig",
+                                    f"y={fy} cell={cell} level_digs={self._sealed_barehand_level_digs} total={self._sealed_barehand_total_digs}",
+                                )
+                            elif (
+                                isinstance(d_out.details, dict)
+                                and "no proper tool" in str(d_out.details.get("warning") or "").lower()
+                            ):
+                                self._no_pick_hard_digs = hard_digs + 1
+                                bb.set("surface_no_pick_hard_digs", self._no_pick_hard_digs, writer="surface")
                         return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
                 if blocked:
                     self._dir_idx += 1
