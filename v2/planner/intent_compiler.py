@@ -138,6 +138,25 @@ class IntentCompiler:
         item = _RAW_DROP_ALIASES.get(item, item)
         return item, count
 
+    def _idle_race_fallback(self, bb: Blackboard, reason: str, from_tool: str) -> Tuple[Optional[Task], Dict[str, Any]]:
+        """Handle stale force_exit_task/finish_task arriving after active_task_id was already cleared."""
+        assert self.competition is not None
+        if not bb.active_goal_name:
+            from v2.planner.competition_scheduler import CompetitionScheduler
+
+            sched = CompetitionScheduler(self.catalogue, self.competition)
+            cands = sched.select_top(bb, limit=1)
+            if not cands and sched.release_eligible_deferred(bb) is not None:
+                cands = sched.select_top(bb, limit=1)
+            if cands and cands[0].goal == "select_task":
+                tid = cands[0].item
+                sel_res = self.competition.select_task(tid)
+                if sel_res.get("ok"):
+                    task = self.competition.build_task(self.ctx, tid)
+                    if task is not None:
+                        return task, {**sel_res, "already_inactive": True, "auto_selected_from": from_tool}
+        return None, {"ok": True, "already_inactive": True, "reason": reason}
+
     def compile_tool_call(
         self,
         name: str,
@@ -170,9 +189,14 @@ class IntentCompiler:
                     }
                 return None, self.competition.update_progress(str(args.get("note", "")))
             if name == "finish_task":
+                if self.competition.active_task_id is None:
+                    return self._idle_race_fallback(bb, "already_inactive", "finish_task_idle")
                 return None, self.competition.finish_task(self.ctx.client)
             if name == "force_exit_task":
-                return None, self.competition.force_exit_task(str(args.get("reason", "deferred")))
+                reason = str(args.get("reason", "deferred"))
+                if self.competition.active_task_id is None:
+                    return self._idle_race_fallback(bb, reason, "force_exit_idle")
+                return None, self.competition.force_exit_task(reason)
             if name == "end_competition":
                 rem = bb.get("competition_remaining_seconds")
                 res = self.competition.end_competition(

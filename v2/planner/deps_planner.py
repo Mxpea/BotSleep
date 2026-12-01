@@ -192,10 +192,12 @@ class DepsPlanner:
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Build OpenAI (messages, tools) strictly bounded to <= 6,600 serialized UTF-8 bytes."""
         self._refresh_opportunity_signals(bb)
-        has_active_task = bool(
-            (self.compiler.competition is not None and self.compiler.competition.active_task_id is not None)
-            or bb.active_goal_name
-        )
+        if self.compiler.objective == "competition":
+            has_active_task = bool(
+                self.compiler.competition is not None and self.compiler.competition.active_task_id is not None
+            )
+        else:
+            has_active_task = bool(bb.active_goal_name)
         tools = self.compiler.tool_schemas(needs_ai=needs_ai, has_active_task=has_active_task)
         tools_bytes = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
 

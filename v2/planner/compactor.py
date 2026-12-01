@@ -71,6 +71,7 @@ class SemanticCompactor:
             "name": tool_name,
             "content": compact_res,
         }
+        is_benign_inactive = bool(result_summary.get("already_inactive"))
         self._pairs.append((assistant_msg, tool_msg))
 
         # Compact excess pairs into ProgressCard
@@ -79,12 +80,15 @@ class SemanticCompactor:
             self.card.turns_compacted += 1
             tc = old_asst["tool_calls"][0]["function"]
             label = f"{tc['name']}({tc['arguments'][:36]})"
-            if '"ok": false' in old_tool["content"].lower() or "fail" in old_tool["content"].lower():
+            content_low = old_tool["content"].lower()
+            if '"already_inactive": true' in content_low:
+                continue
+            if '"ok": false' in content_low or "fail" in content_low:
                 self.card.failed_goals.append(label)
             else:
                 self.card.completed_goals.append(label)
 
-        if not succeeded:
+        if not succeeded and not is_benign_inactive:
             self.card.failed_goals.append(f"{tool_name}")
 
     def history_messages(self) -> List[Dict[str, Any]]:

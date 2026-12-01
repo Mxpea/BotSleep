@@ -19,7 +19,7 @@ from v2.planner.competition_scheduler import CompetitionScheduler
 from v2.planner.deps_planner import AsyncLLMReplanNode, DepsPlanner
 from v2.planner.horizon_selector import HorizonSelector
 from v2.planner.intent_compiler import IntentCompiler
-from v2.planner.llm_client import LLMResponse, OpenAIBrain
+from v2.planner.llm_client import LLMResponse, LLMToolCall, OpenAIBrain
 from v2.planner.model_worker import SerialModelWorker
 from v2.primitives.base import PrimitiveContext
 from v2.tasks.catalogue import TaskCatalogue
@@ -217,11 +217,67 @@ class TestSchedulerGatesAndDynamicTools(unittest.TestCase):
                 _msgs_act, tools_act = planner.build_request_payload(bb)
                 self.assertEqual(tuple(t["function"]["name"] for t in tools_act), COMPETITION_TOOL_NAMES)
 
-                # Active bb.active_goal_name also exposes all 5 tools even if active_task_id is cleared
+                # Fallback bb.active_goal_name (e.g. ReturnToSurfaceTask) while competition.active_task_id is None
+                # MUST NOT expose finish_task / force_exit_task in competition mode!
                 mgr.active_task_id = None
-                bb.active_goal_name = "acquire:cobblestonex1"
+                bb.active_goal_name = "return_to_surface"
                 _msgs_goal, tools_goal = planner.build_request_payload(bb)
-                self.assertEqual(tuple(t["function"]["name"] for t in tools_goal), COMPETITION_TOOL_NAMES)
+                self.assertEqual(
+                    [t["function"]["name"] for t in tools_goal],
+                    ["select_task", "update_progress", "end_competition"],
+                )
+
+                # Async race: stale force_exit_task arriving while active_goal_name is set returns benign already_inactive
+                stale_while_surf = LLMResponse(
+                    requested_model="default",
+                    confirmed_model="mock",
+                    content="",
+                    tool_calls=[LLMToolCall("c_surf", "force_exit_task", {"reason": "goal_failed_local:stalled"})],
+                )
+                task_s, res_s, _ = planner.apply_llm_response(stale_while_surf, bb)
+                self.assertIsNone(task_s)
+                self.assertTrue(res_s["ok"])
+                self.assertTrue(res_s["already_inactive"])
+                self.assertIsNone(mgr.active_task_id)
+
+                # Async race: stale force_exit_task or finish_task when IDLE auto-selects top task cleanly
+                bb.active_goal_name = ""
+                for idx, tool_name in enumerate(("force_exit_task", "finish_task")):
+                    mgr.active_task_id = None
+                    stale_resp = LLMResponse(
+                        requested_model="default",
+                        confirmed_model="mock",
+                        content="",
+                        tool_calls=[
+                            LLMToolCall(
+                                f"c_race_{idx}",
+                                tool_name,
+                                {"reason": "goal_failed_local:timeout"} if tool_name == "force_exit_task" else {},
+                            )
+                        ],
+                    )
+                    task_r, res_r, _ = planner.apply_llm_response(stale_resp, bb)
+                    self.assertIsNotNone(task_r)
+                    self.assertTrue(res_r["ok"])
+                    self.assertTrue(res_r["already_inactive"])
+                    self.assertIsNotNone(mgr.active_task_id)
+                    self.assertNotIn("error", res_r)
+
+                # Compacting >2 turns must NOT record benign already_inactive force_exit_task into PROGRESS_CARD failed_goals
+                stale_extra = LLMResponse(
+                    requested_model="default",
+                    confirmed_model="mock",
+                    content="",
+                    tool_calls=[LLMToolCall("c_extra", "select_task", {"task_id": "minecraft:story/mine_stone"})],
+                )
+                planner.apply_llm_response(stale_extra, bb)
+                self.assertEqual(planner.compactor.card.failed_goals, [])
+                self.assertNotIn("force_exit_task", planner.compactor.card.to_compact_text())
+
+                # Direct CompetitionManager.force_exit_task / finish_task stays strict when no task is active
+                mgr.active_task_id = None
+                self.assertEqual(mgr.force_exit_task("direct")["error"], "no_active_task")
+                self.assertEqual(mgr.finish_task(client)["error"], "no_active_task")
             finally:
                 client.close()
                 db.close()
