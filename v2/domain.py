@@ -128,6 +128,16 @@ BED_BLOCKS: Tuple[str, ...] = (
     "brown_bed", "cyan_bed", "gray_bed", "light_blue_bed", "light_gray_bed",
     "lime_bed", "magenta_bed", "orange_bed", "pink_bed", "purple_bed",
 )
+WOOL_ITEMS: Tuple[str, ...] = tuple(b.removesuffix("_bed") + "_wool" for b in BED_BLOCKS)
+WOOL_TO_BED: Dict[str, str] = {w: w.removesuffix("_wool") + "_bed" for w in WOOL_ITEMS}
+
+
+def craftable_bed_from_wool(inventory_counts: Dict[str, int]) -> Optional[str]:
+    """Return the matching bed item name if 3+ wool of any color are carried (preferring white)."""
+    for wool in WOOL_ITEMS:
+        if int(inventory_counts.get(wool, 0)) >= 3:
+            return WOOL_TO_BED[wool]
+    return None
 BOAT_ITEMS: Tuple[str, ...] = (
     "oak_boat", "spruce_boat", "birch_boat", "jungle_boat", "acacia_boat",
     "dark_oak_boat", "mangrove_boat", "cherry_boat", "pale_oak_boat", "bamboo_raft",

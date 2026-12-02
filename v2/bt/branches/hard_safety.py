@@ -400,6 +400,15 @@ class HardSafetyBranch(Node):
         off = bb.inventory.get("offhand")
         return isinstance(off, dict) and off.get("name") == "shield"
 
+    @classmethod
+    def _is_unarmored_unshielded(cls, bb: Blackboard) -> bool:
+        if cls._has_shield(bb):
+            return False
+        armor = bb.inventory.get("armor") if isinstance(bb.inventory, dict) else None
+        if isinstance(armor, list) and any(isinstance(a, dict) and a.get("name") for a in armor):
+            return False
+        return True
+
     def _write_action(
         self,
         bb: Blackboard,
@@ -1627,14 +1636,33 @@ class HardSafetyBranch(Node):
                     return extended
             entered = bb.get("burrow_entered_mono")
             burrow_age = (time.monotonic() - float(entered)) if entered is not None else 0.0
+            hold_until_dawn = (
+                is_night
+                and block_coord(bb.pos)[1] >= 54
+                and (
+                    self._recent_nearby_deaths(bb, now_mono, window_s=300.0, max_dist=64.0) >= 1
+                    or (
+                        self._is_unarmored_unshielded(bb)
+                        and bool(self._collect_actionable_threats(bb, 24.0, recently_hurt=recently_hurt))
+                    )
+                )
+            )
+            bb.set("night_shelter_hold_until_dawn", bool(hold_until_dawn), writer=self.name)
             safe_to_leave = not close_hostiles and (
-                not is_night or (not recently_hurt and (in_side_gallery or bb.health >= 14.0 or burrow_age >= 180.0))
+                not is_night
+                or (
+                    not hold_until_dawn
+                    and not recently_hurt
+                    and (in_side_gallery or bb.health >= 14.0 or burrow_age >= 90.0)
+                )
             )
             if exposed or safe_to_leave:
                 reopened = None if exposed else self._reopen_burrow(bb)
                 if not exposed and (reopened == Status.FAILURE or (reopened is not None and bb.get("pending_frozen"))):
                     return reopened
                 bb.set("in_sealed_burrow", False, writer=self.name)
+                bb.set("night_shelter_hold_until_dawn", False, writer=self.name)
+                bb.set("shelter_wait_credit_exhausted", False, writer=self.name)
                 bb.set("burrow_entered_mono", None, writer=self.name)
                 bb.set("sealed_burrow_cap", None, writer=self.name)
                 bb.set("placed_burrow_roof", None, writer=self.name)
@@ -1644,6 +1672,8 @@ class HardSafetyBranch(Node):
                     return reopened
 
         if not bb.get("in_sealed_burrow"):
+            if bb.get("night_shelter_hold_until_dawn"):
+                bb.set("night_shelter_hold_until_dawn", False, writer=self.name)
             if bb.get("burrow_entered_mono") is not None:
                 bb.set("burrow_entered_mono", None, writer=self.name)
             self._burrow_side_after = None
@@ -1730,6 +1760,8 @@ class HardSafetyBranch(Node):
         ):
             fy = block_coord(bb.pos)[1]
             unarmed_unshielded = not self._has_shield(bb) and not self._has_melee_weapon(bb.inventory_counts)
+            unarmored_unshielded = self._is_unarmored_unshielded(bb)
+            recent_death = self._recent_nearby_deaths(bb, now_mono, window_s=300.0, max_dist=64.0) >= 1
             death_spiral = self._recent_nearby_deaths(bb, now_mono, window_s=120.0, max_dist=48.0) >= 2
             night_near = (
                 self._collect_actionable_threats(bb, 18.0, recently_hurt=recently_hurt)
@@ -1747,9 +1779,14 @@ class HardSafetyBranch(Node):
             )
             early_night_shelter = (
                 fy >= 58
-                and (unarmed_unshielded or death_spiral)
-                and bool(unoccluded_night_near)
-                and (bb.health <= 16.0 or any(4.5 <= dist <= 14.0 for dist, _ in unoccluded_night_near))
+                and (
+                    (unarmed_unshielded and unarmored_unshielded and recent_death)
+                    or (
+                        (unarmed_unshielded or death_spiral)
+                        and bool(unoccluded_night_near)
+                        and (bb.health <= 16.0 or any(4.5 <= dist <= 14.0 for dist, _ in unoccluded_night_near))
+                    )
+                )
             )
             # At a shaft mouth a wounded, hungry miner can still dig while a group is approaching.
             # Once a pursuer is within striking distance, leave the immediate response to combat.

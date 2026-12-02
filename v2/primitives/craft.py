@@ -34,8 +34,15 @@ class CraftPrimitive:
         if not carried_on_another_level and not (bb.health <= 8 and self.can_supply_table(bb)):
             return False
         px, py, pz = bb.pos
+        fx, fy, fz = block_coord(bb.pos)
+        if abs(fx - coord[0]) + abs(fz - coord[2]) <= 1 and abs(fy - coord[1]) <= 1:
+            return False
         center = (coord[0] + .5, coord[1] + .5, coord[2] + .5)
-        cells = [c for c in ray_cells((px, py + 1.62, pz), center)[1:-1] if c != block_coord(bb.pos)]
+        # Use chest/waist height for same-level tables so alcove ceilings don't register as a separating wall.
+        ray_y = py + (0.5 if abs(py - coord[1]) <= 1.5 else 1.62)
+        cells = [c for c in ray_cells((px, ray_y, pz), center)[1:-1] if c != (fx, fy, fz)]
+        if not cells:
+            return False
         blocks = self.ctx.gateway.prefetch_blocks(bb.dimension, cells)
         return any(e is not None and e.name not in NON_SOLID_BLOCKS for e in blocks.values())
 

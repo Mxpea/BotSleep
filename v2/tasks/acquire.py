@@ -111,6 +111,46 @@ def _ore_neighbors_safe(ctx: PrimitiveContext, bb: Blackboard, cell: Coord3) -> 
     return not any(entry.name in LIQUID_BLOCKS | HAZARD_BLOCKS for entry in blocks.values() if entry is not None)
 
 
+def _surface_ore_safe_from_cave(ctx: PrimitiveContext, bb: Blackboard, cell: Coord3, *, allow_hostile_radius: float = 16.0) -> bool:
+    """Reject surface-scanned ores inside dark caves/ravines or guarded by nearby hostiles."""
+    if not _ore_neighbors_safe(ctx, bb, cell):
+        return False
+    cx, cy, cz = cell
+    center = (cx + 0.5, cy + 0.5, cz + 0.5)
+    for ent in bb.entities:
+        if not isinstance(ent, dict):
+            continue
+        if str(ent.get("name") or "") not in HOSTILE_MOBS and str(ent.get("type") or "") != "hostile":
+            continue
+        epos = ent.get("pos")
+        if isinstance(epos, (list, tuple)) and len(epos) == 3 and dist3(center, epos) <= allow_hostile_radius:
+            return False
+    nbs = [(cx + 1, cy, cz), (cx - 1, cy, cz), (cx, cy + 1, cz), (cx, cy - 1, cz), (cx, cy, cz + 1), (cx, cy, cz - 1)]
+    nb_map = ctx.gateway.prefetch_blocks(bb.dimension, nbs, max_age=3.0)
+    air_nbs = [c for c in nbs if (e := nb_map.get(c)) is not None and e.name in AIR_BLOCKS]
+    if not air_nbs:
+        return True
+    probe: List[Coord3] = []
+    for ax, ay, az in air_nbs[:2]:
+        for dy in range(1, 7):
+            probe.append((ax, ay + dy, az))
+        for ox, oz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            probe.append((ax + ox, ay, az + oz))
+    fetched = ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=3.0)
+    for ax, ay, az in air_nbs[:2]:
+        has_rock_roof = any(
+            (e := fetched.get((ax, ay + dy, az))) is not None and e.name not in (AIR_BLOCKS | LEAF_BLOCKS | NON_SOLID_BLOCKS)
+            for dy in range(1, 7)
+        )
+        air_surround = sum(
+            1 for ox, oz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            if (e := fetched.get((ax + ox, ay, az + oz))) is not None and e.name in AIR_BLOCKS
+        )
+        if has_rock_roof and air_surround >= 3:
+            return False
+    return True
+
+
 def _is_valid_trunk_ground(name: Optional[str]) -> bool:
     if name is None or name in (AIR_BLOCKS | LEAF_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | NON_SOLID_BLOCKS):
         return False
@@ -849,7 +889,7 @@ class AcquireItemTask(Task):
         rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
             [liquid_name],
-            radius=5 if approach else (16 if underground_water else 48),
+            radius=5 if approach else (32 if underground_water else 48),
             limit=24,
             properties={"level": 0},
         )
@@ -893,8 +933,8 @@ class AcquireItemTask(Task):
             current = block_coord(bb.pos)
             last = self._failed_water_bank
             if sources and (last is None or dist3(current, last[0]) >= 3 or time.monotonic() >= last[1]):
-                for source in sorted(sources, key=lambda pos: dist3(bb.pos, pos))[:2]:
-                    if abs(source[1] - current[1]) > 3:
+                for source in sorted(sources, key=lambda pos: dist3(bb.pos, pos))[:3]:
+                    if abs(source[1] - current[1]) > 6:
                         continue
                     out = self._fluid.approach_dry_bank(bb, source)
                     if out.status == "UNKNOWN":
@@ -904,12 +944,24 @@ class AcquireItemTask(Task):
                 self._failed_water_bank = (current, time.monotonic() + 30)
             return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=surface_y))
         if not sources and liquid_name == "lava" and bb.dimension == "overworld" and bb.pos[1] < 54:
-            known = load_anchor_landmark(self.ctx.gateway.db, bb, "last_lava_cave_anchor", "lava_cave", writer=self.name)
+            db = self.ctx.gateway.db
+            cand_lava: List[Coord3] = []
+            known = load_anchor_landmark(db, bb, "last_lava_cave_anchor", "lava_cave", writer=self.name)
+            if known is not None:
+                cand_lava.append(known)
+            if db is not None and hasattr(db, "list_landmarks"):
+                for row in db.list_landmarks(bb.dimension, kind="lava_cave"):
+                    rpos = row.get("pos")
+                    if isinstance(rpos, (list, tuple)) and len(rpos) == 3:
+                        lc = (int(rpos[0]), int(rpos[1]), int(rpos[2]))
+                        if lc not in cand_lava:
+                            cand_lava.append(lc)
             # Loaded chunks span the full height. A deep source can be far in 3D while still nearby on the map.
-            if known and dist2_xz(bb.pos, known) <= 96 and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, known, "fluid_pickup"):
-                block = self.ctx.gateway.get_block(bb.dimension, known, max_age=2.0, allow_fetch=True)
-                if block and block.name == "lava" and str(block.properties.get("level", "0")) == "0":
-                    sources.append(known)
+            for lc in cand_lava:
+                if dist2_xz(bb.pos, lc) <= 96 and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, lc, "fluid_pickup"):
+                    block = self.ctx.gateway.get_block(bb.dimension, lc, max_age=2.0, allow_fetch=True)
+                    if block and block.name == "lava" and str(block.properties.get("level", "0")) == "0":
+                        sources.append(lc)
         if not sources:
             return self.run_child(
                 bb,
@@ -952,12 +1004,14 @@ class AcquireItemTask(Task):
         *,
         ray_only: bool = False,
     ) -> Optional[ActionOutcome]:
-        """Clear a single same-level/eye-level lateral leaf blocking trunk approach or sight (never canopy/pillar)."""
+        """Clear a single leaf blocking trunk approach or line-of-sight to upper trunk logs (never feet/pillar)."""
         if bb.writes_this_tick >= 1:
             return None
         fx, fy, fz = block_coord(bb.pos)
         tx, base_y, tz = trunk_base
         allowed_y = {fy, fy + 1, base_y, base_y + 1}
+        min_ray_y = min(fy, base_y)
+        max_ray_y = max(fy + 4, base_y + 5, target[1])
         under_feet = (fx, fy - 1, fz)
         protected = set(bb.get("protected_cells") or ())
         eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
@@ -965,10 +1019,13 @@ class AcquireItemTask(Task):
         cands: List[Coord3] = []
         seen: Set[Coord3] = set()
 
-        def _push(c: Coord3) -> None:
+        def _push(c: Coord3, *, allow_upper: bool = False) -> None:
             if c in seen or c in {target, (fx, fy, fz), (fx, fy + 1, fz), under_feet} or c in protected:
                 return
-            if c[1] not in allowed_y:
+            if allow_upper:
+                if not (min_ray_y <= c[1] <= max_ray_y):
+                    return
+            elif c[1] not in allowed_y:
                 return
             if dist3(eye, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) > 4.4:
                 return
@@ -976,9 +1033,9 @@ class AcquireItemTask(Task):
             cands.append(c)
 
         for c in ray_cells(eye, (target[0] + 0.5, target[1] + 0.5, target[2] + 0.5)):
-            _push(c)
+            _push(c, allow_upper=True)
         for c in ray_cells((bb.pos[0], bb.pos[1] + 0.6, bb.pos[2]), (tx + 0.5, float(base_y) + 0.6, tz + 0.5)):
-            _push(c)
+            _push(c, allow_upper=True)
         if not ray_only:
             for cy in (fy + 1, fy, base_y + 1, base_y):
                 for ox, oz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
@@ -1196,7 +1253,7 @@ class AcquireItemTask(Task):
             if bottom_target is not None:
                 t_center = (bottom_target[0] + 0.5, bottom_target[1] + 0.5, bottom_target[2] + 0.5)
                 if dist3(eye, t_center) > 4.4:
-                    nav = self._dig._nav.step_to(bb, (tx + 0.5, float(base_y), tz + 0.5), tolerance=2.2, xz_only=True)
+                    nav = self._dig._nav.step_to(bb, (tx + 0.5, float(base_y), tz + 0.5), tolerance=2.2, xz_only=True, allow_scaffold=False)
                     if nav.status == "UNKNOWN":
                         return "UNKNOWN"
                     if nav.status == "PROGRESSED":
@@ -1246,11 +1303,12 @@ class AcquireItemTask(Task):
                     continue
                 return "RUNNING"
 
-            # Step 3: step to trunk base (tx + 0.5, float(base_y), tz + 0.5) with tolerance=1.2
+            # Step 3: step to trunk base (tx + 0.5, float(base_y), tz + 0.5) with tolerance=1.2 (never build scaffolds)
             approach_pos = (tx + 0.5, float(base_y), tz + 0.5)
-            if not self._trunk_step3_done and dist3(bb.pos, approach_pos) > 1.2:
+            close_enough = dist2_xz(bb.pos, approach_pos) <= 1.6 and abs(bb.pos[1] - base_y) <= 1.2
+            if not self._trunk_step3_done and not close_enough and dist3(bb.pos, approach_pos) > 1.2:
                 self._trunk_step3_attempts += 1
-                nav = self._dig._nav.step_to(bb, approach_pos, tolerance=1.2)
+                nav = self._dig._nav.step_to(bb, approach_pos, tolerance=1.2, allow_scaffold=False)
                 if nav.status == "UNKNOWN":
                     return "UNKNOWN"
                 if nav.status == "PROGRESSED":
@@ -1284,6 +1342,9 @@ class AcquireItemTask(Task):
                 continue
 
             target = reachable[0]
+            leaf_ray = self._try_clear_trunk_leaf_occluder(bb, (tx, base_y, tz), target, ray_only=True)
+            if leaf_ray is not None:
+                return "UNKNOWN" if leaf_ray.status == "UNKNOWN" else "RUNNING"
             out = self._dig_reachable_log(bb, target)
             if out.status == "OK":
                 self._trunk_failures = 0
@@ -1444,8 +1505,10 @@ class AcquireItemTask(Task):
             if bb.writes_this_tick:
                 return "RUNNING"
 
+        parent_acquire = any(t.startswith("acquire:") for t in getattr(bb, "_active_task_stack", ())[:-1])
         if (
             not self._reentry_checked
+            and not parent_acquire
             and self._active_child is None
             and self._placed_table_pos is None
             and not self._table_pickup_attempted
@@ -1595,10 +1658,28 @@ class AcquireItemTask(Task):
 
                 if isinstance(self._active_child, MineResourceTask) and self._active_child.vein_behind_wall(bb):
                     return self.run_child(bb, self._active_child)
-            gather_radius = 6 if underground_ore else 32
-            max_dy = 2.0 if underground_ore else (4.0 if (gather.preferred_y is not None or self.item in OVERWORLD_LOG_TYPES) else None)
+            surface_ore = (
+                gather.preferred_y is not None
+                and self.item not in {"obsidian", "cobblestone", "cobbled_deepslate"}
+                and bb.pos[1] >= 54.0
+            )
+            if underground_ore:
+                gather_radius = 6
+                max_dy: Optional[float] = 2.0
+            elif surface_ore:
+                gather_radius = 8
+                max_dy = 2.0
+            elif self.item in {"cobblestone", "cobbled_deepslate"} and bb.pos[1] >= 54.0:
+                gather_radius = 12
+                max_dy = 2.0
+            else:
+                gather_radius = 32
+                max_dy = 4.0 if (gather.preferred_y is not None or self.item in OVERWORLD_LOG_TYPES) else None
             ore_filter = None
-            if mining_gravel or (gather.preferred_y is not None and self.item != "obsidian"):
+            if surface_ore or (self.item in {"cobblestone", "cobbled_deepslate"} and bb.pos[1] >= 54.0):
+                def ore_filter(c: Coord3) -> bool:
+                    return _surface_ore_safe_from_cave(self.ctx, bb, c)
+            elif mining_gravel or (gather.preferred_y is not None and self.item != "obsidian"):
                 def ore_filter(c: Coord3) -> bool:
                     return _ore_neighbors_safe(self.ctx, bb, c)
             out = self._dig.dig_nearest_of_types(

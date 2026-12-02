@@ -250,13 +250,15 @@ def underground_return_durability_margin(
 
 
 def select_in_place_replacement_pickaxe(bb: Blackboard, ctx: PrimitiveContext, min_tier: str) -> Optional[str]:
-    """Return pickaxe item name to craft in place underground if wood + iron/cobble exist, else None."""
+    """Return pickaxe item name to craft in place underground if wood + material exist, else None."""
     from v2.primitives.craft import CraftPrimitive
 
     inv = bb.inventory_counts
     has_table = inv.get("crafting_table", 0) >= 1 or CraftPrimitive(ctx).find_nearby_table(bb) is not None
     if not has_in_place_wood_for_pickaxe(inv, has_nearby_table=has_table):
         return None
+    if min_tier in {"diamond_pickaxe", "netherite_pickaxe"}:
+        return "diamond_pickaxe" if inv.get("diamond", 0) >= 3 else None
     if inv.get("iron_ingot", 0) >= 3 or (min_tier == "iron_pickaxe" and inv.get("stone_pickaxe", 0) > 0):
         return "iron_pickaxe"
     has_stone = inv.get("cobblestone", 0) >= 3 or inv.get("cobbled_deepslate", 0) >= 3
@@ -986,8 +988,16 @@ class ReturnToSurfaceTask(Task):
             if fallback_open_idx is not None:
                 self._dir_idx = fallback_open_idx
 
+        anchor = load_anchor_landmark(self.ctx.gateway.db, bb, "last_surface_anchor", "surface_entry", writer="surface")
+        deep_hillside = (
+            anchor is not None
+            and dist2_xz(bb.pos, anchor) <= 64.0
+            and anchor[1] - fy >= 6
+            and is_underground(bb, self.ctx.gateway, min_surface_y=anchor[1])
+        )
+        underground_here = fy < 58 or deep_hillside
         sealed_underground_no_pick = (
-            fy < 58
+            underground_here
             and not has_pick
             and self._surface_route_exhausted
             and not open_or_soft_available
@@ -1015,7 +1025,7 @@ class ReturnToSurfaceTask(Task):
                 writer="surface",
             )
 
-        cave_passes = (True, False) if (has_pick and fy < 58) else (False,)
+        cave_passes = (True, False) if (has_pick and underground_here) else (False,)
         for avoid_caves in cave_passes:
             for _ in range(len(self._dirs)):
                 dx, dz = self._dirs[self._dir_idx % len(self._dirs)]

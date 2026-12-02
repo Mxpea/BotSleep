@@ -1,5 +1,12 @@
 # 配置、客户端、生存、赛事与监控验证
 
+## 暂存待解决上游问题（2026-12-02）
+
+- **挖掘普通石头/深板岩优先使用石镐保留铁镐（上游 `mc-agent-api` `POST /dig` 限制）**：
+  - 现象：在本地 9-Bot 56 分钟实测（[`logs/local_9b_14400s_20261202_180213`](../logs/local_9b_14400s_20261202_180213)）中，服务端 `BLOCK_BREAK` 统计显示普通石头 `2,675/6,117` 格（44%）及深板岩 `680/788` 格（86%）消耗了 `iron_pickaxe`（累计 `3,355` 格，约浪费 13.4 把铁镐耐久）。
+  - 根因：上游 [`mc-agent-api/src/session.js`](../../mc-agent-api/src/session.js) 的 `/dig` 端点在执行挖掘前会无条件调用 `bot.pathfinder.bestHarvestTool(block)` 并强制切换主手为最快工具，即使 Python 侧预先 `equip("stone_pickaxe")` 也会被覆写。
+  - 状态：**已向赛事组反馈上游需求**（建议 `/dig` 增加可选 `tool` / `keep_held` 参数以保留已有可用工具）；遵守红线不修改 `mc-agent-api` 本地源码，待上游支持后再于 `BotSleep` 接入石头/深板岩优先石镐策略。
+
 ## dev-ink-v2 分支评审回归（2026-11-29）
 
 专用回归在 `tests_v2/test_35_branch_review.py`。虚拟世界、隔离的 SQLite 和期望的写请求共同验证以下行为。

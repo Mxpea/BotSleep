@@ -454,6 +454,24 @@ class PhysicalUnstuckBranch(Node):
         )
         return status
 
+    def _is_enclosed_underground(self, bb: Blackboard, fx: int, fy: int, fz: int) -> bool:
+        if bb.dimension != "overworld":
+            return False
+        if fy < 58:
+            return True
+        anchor = bb.get("last_surface_anchor")
+        surface_y = 76
+        if isinstance(anchor, (list, tuple)) and len(anchor) == 3 and dist2_xz(bb.pos, anchor) <= 64.0:
+            surface_y = max(62, int(anchor[1]))
+        if fy >= surface_y:
+            return False
+        column = [(fx, fy + dy, fz) for dy in range(2, 8)]
+        fetched = self.gateway.prefetch_blocks(bb.dimension, column, max_age=4.0)
+        return any(
+            (ent := fetched.get(c)) is not None and ent.name not in (AIR_BLOCKS | LEAF_BLOCKS | NON_SOLID_BLOCKS)
+            for c in column
+        )
+
     def _try_l3_vertical_or_canopy(self, bb: Blackboard) -> Optional[Status]:
         """L3: tall-canopy lateral-to-trunk descent OR 3D staircase pit escape."""
         canopy_res = self.try_canopy_lateral_to_trunk(bb)
@@ -463,7 +481,8 @@ class PhysicalUnstuckBranch(Node):
         # Otherwise attempt a 3D staircase climb upward (+4 Y, +4 X/Z) to escape pits/holes
         fx, fy, fz = block_coord(bb.pos)
         has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
-        if fy >= 58 or has_pick or (
+        underground_here = self._is_enclosed_underground(bb, fx, fy, fz)
+        if not underground_here or has_pick or (
             self._l3_no_pick_origin is not None and dist3(bb.pos, self._l3_no_pick_origin) >= 12.0
         ):
             self._l3_no_pick_digs = 0
@@ -487,7 +506,7 @@ class PhysicalUnstuckBranch(Node):
         if (
             out.status not in {"PROGRESSED", "REACHED", "UNKNOWN"}
             and out.action_taken in {"none", "pathfinder_3d"}
-            and fy < 58
+            and underground_here
             and not has_pick
             and self._l3_no_pick_digs < self.L3_BAREHAND_DIGS_PER_LEVEL
             and self._l3_no_pick_total_digs < self.L3_BAREHAND_MAX_TOTAL_DIGS
@@ -622,7 +641,9 @@ class PhysicalUnstuckBranch(Node):
             if bb.dimension == "overworld" and block_coord(bb.pos)[1] < 54 and not has_pick:
                 self._l4_bearing_idx = (self._l4_bearing_idx + 1) % len(_RELOCATE_BEARINGS)
                 bb.set("underground_unstuck_escape_needed", True, writer=self.name)
+            bb.set("force_replan_break_cooldown", True, writer=self.name)
             if bb.active_goal_name:
+                bb.set("last_failed_goal_name", bb.active_goal_name, writer=self.name)
                 bb.goal_status = "NEEDS_AI"
             bb.last_failure_reason = "unstuck_l4_exhausted"
             return Status.RUNNING if bb.writes_this_tick else Status.FAILURE

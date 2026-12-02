@@ -477,18 +477,36 @@ class AsyncLLMReplanNode(Node):
             self._failed_goal_pos = cur_p
             self._failed_goal_inv = inv_s
             bb.set("last_failed_goal_name", "", writer=self.name)
-            if streak >= 2 or fail_reason.startswith("pacing_oscillation@"):
+            if streak >= 2 or fail_reason.startswith("pacing_oscillation@") or fail_reason == "unstuck_l4_exhausted":
                 raw_cd = bb.get("failed_goal_cooldowns")
                 cooldowns = dict(raw_cd) if isinstance(raw_cd, dict) else {}
-                cooldowns[failed_goal] = now + 75.0
+                cd_sec = 120.0 if fail_reason == "unstuck_l4_exhausted" else 75.0
+                cooldowns[failed_goal] = now + cd_sec
                 bb.set("failed_goal_cooldowns", cooldowns, writer=self.name)
+
+        break_cd = bool(bb.get("force_replan_break_cooldown")) or fail_reason == "unstuck_l4_exhausted"
 
         # 2.5) Water cooldown lock & wet-flicker hysteresis: never spam LLM replans until dry footing stabilizes
         in_water = bool(bb.status.get("in_water") or bb.status.get("submerged"))
+        if in_water:
+            water_wait_start = bb.get("llm_water_wait_started_mono")
+            if water_wait_start is None:
+                water_wait_start = now
+                bb.set("llm_water_wait_started_mono", water_wait_start, writer=self.name)
+            water_wait_elapsed = now - float(water_wait_start)
+        else:
+            if bb.get("llm_water_wait_started_mono") is not None:
+                bb.set("llm_water_wait_started_mono", None, writer=self.name)
+            water_wait_elapsed = 0.0
+        allow_water_replan = (
+            break_cd
+            or water_wait_elapsed >= 12.0
+            or fail_reason.startswith(("comp_timeout:", "pacing_oscillation@", "unstuck_l4_exhausted"))
+        )
         water_lock_until = float(bb.get("water_replan_lock_until", 0.0) or 0.0)
         dry_footing_streak = int(bb.get("dry_footing_streak", 0) or 0)
         last_wet_at = float(bb.get("last_wet_at", 0.0) or 0.0)
-        if (
+        if not allow_water_replan and (
             in_water
             or (now < water_lock_until and dry_footing_streak < 2)
             or (last_wet_at > 0.0 and (now - last_wet_at) < 10.0 and dry_footing_streak < 3)
@@ -511,7 +529,15 @@ class AsyncLLMReplanNode(Node):
             self._submit_same_pos_streak = 0
             self._submit_cooldown_until = 0.0
 
-        in_same_pos_cooldown = now < self._same_pos_cooldown_until or now < self._submit_cooldown_until
+        if break_cd:
+            self._same_pos_cooldown_until = 0.0
+            self._submit_cooldown_until = 0.0
+            self._same_pos_replan_streak = 0
+            self._submit_same_pos_streak = 0
+            bb.set("force_replan_break_cooldown", False, writer=self.name)
+            in_same_pos_cooldown = False
+        else:
+            in_same_pos_cooldown = now < self._same_pos_cooldown_until or now < self._submit_cooldown_until
         if (
             bb.dimension == "overworld"
             and bb.pos[1] < 54.0

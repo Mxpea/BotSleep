@@ -365,6 +365,7 @@ class MultiHopNavigator:
         nearby_entities: Optional[Sequence[Dict[str, Any]]] = None,
         avoid_hard_rock_without_pick: Optional[bool] = None,
         allow_floor_opening: bool = False,
+        allow_scaffold: bool = True,
     ) -> NavOutcome:
         """Perform AT MOST ONE bounded navigation/clearing/bridging/pillaring write step toward target_pos."""
         pos = status.get("pos") or [0.0, 64.0, 0.0]
@@ -605,7 +606,7 @@ class MultiHopNavigator:
             if rec_out is not None:
                 return rec_out
 
-        scaffold = pick_best_item(inv, SCAFFOLD_BLOCKS)
+        scaffold = pick_best_item(inv, SCAFFOLD_BLOCKS) if allow_scaffold else None
         start_cell = block_coord(cur_p)
         sub_goal = tgt_cell
         if dist3(start_cell, tgt_cell) > 9.0:

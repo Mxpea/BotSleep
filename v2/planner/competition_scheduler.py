@@ -7,7 +7,7 @@ import time
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import FOOD_ITEMS, HOSTILE_MOBS, PASSIVE_ANIMALS, dist3
+from v2.domain import BED_BLOCKS, FOOD_ITEMS, HOSTILE_MOBS, PASSIVE_ANIMALS, dist3
 from v2.tasks.acquire import _has_pickaxe_tier
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.competition.graph import ADVANCEMENT_GRAPH, can_prepare_sniper_duel, unlocked_capability_fanout
@@ -223,6 +223,19 @@ class CompetitionScheduler:
         fail_counts = getattr(self.competition, "failure_counts", {})
         tod = int(bb.status.get("time_of_day", 1000)) % 24000
         is_night_or_rain = (12541 <= tod <= 23458) or bool(bb.status.get("is_raining"))
+        has_bed_item = any(inv.get(b, 0) > 0 for b in BED_BLOCKS)
+        bed_spawn_bound = bool(bb.get("bed_spawn_bound"))
+        armor_list = bb.inventory.get("armor") if isinstance(bb.inventory, dict) else None
+        has_armor = bool(isinstance(armor_list, list) and any(isinstance(a, dict) and a.get("name") for a in armor_list))
+        has_armor_or_shield = has_armor or ("shield" in caps)
+        from v2.tasks.surface import wood_equivalents
+        dusk_ready_to_descend = (
+            bb.dimension == "overworld"
+            and bb.pos[1] >= 56.0
+            and 11500 <= tod < 13000
+            and "stone_pick" in caps
+            and wood_equivalents(inv) >= 32
+        )
         failed = bb.get("failed_combat_entities") or {}
         now = time.time()
 
@@ -339,8 +352,8 @@ class CompetitionScheduler:
             unmet_caps = (spec.capabilities_req - caps) if spec is not None else frozenset()
             gate_mult = 0.08 if unmet_caps else 1.0
             if aid == "minecraft:adventure/sleep_in_bed" and not is_night_or_rain and bb.dimension == "overworld":
-                # Waiting until dusk avoids wasted daytime loops unless white_bed still needs wool from nearby sheep
-                if inv.get("white_bed", 0) > 0:
+                # Wait until dusk once spawn is bound; before binding, allow daytime place+interact immediately
+                if has_bed_item and bed_spawn_bound:
                     gate_mult *= 0.05
 
             # 2) Opportunistic 24m trigger boost + unseen-entity gating (all unseen entity tasks gated regardless of inventory)
@@ -355,10 +368,19 @@ class CompetitionScheduler:
             ):
                 gate_mult *= 0.05
 
-            # Underground low-HP guard: heavily down-weight surface combat advancements when injured underground
+            # Underground low-HP guard & unarmored night surface combat guard
             combat_hp_mult = 1.0
             if is_underground_band and bb.health < 10.0 and aid in _SURFACE_COMBAT_ADVANCEMENTS:
                 combat_hp_mult = 0.03
+                opp_mult = 1.0
+            elif (
+                bb.dimension == "overworld"
+                and bb.pos[1] >= 56.0
+                and is_night_or_rain
+                and not has_armor_or_shield
+                and aid in _SURFACE_COMBAT_ADVANCEMENTS
+            ):
+                combat_hp_mult = 0.15
                 opp_mult = 1.0
 
             # 3) UnlockSynergy fanout (prioritize T0/T1 unlockers naturally)
@@ -376,10 +398,18 @@ class CompetitionScheduler:
             decay = 0.55 ** fails
             surface_mult = 1.0
             if bb.dimension == "overworld" and bb.pos[1] >= 56.0:
-                if aid == "minecraft:husbandry/plant_seed":
+                if aid == "minecraft:adventure/sleep_in_bed" and not is_night_or_rain:
+                    if has_bed_item and not bed_spawn_bound:
+                        surface_mult = 2.5
+                    elif not has_bed_item and not bed_spawn_bound and tod < 12000 and "sheep" in signals:
+                        surface_mult = 2.6
+                elif tod < 11500 and not is_night_or_rain:
+                    if aid == "minecraft:husbandry/plant_seed":
+                        surface_mult = 1.35
+                    elif aid == "minecraft:adventure/kill_a_mob" and "hostile" in signals:
+                        surface_mult = 1.25
+                elif dusk_ready_to_descend and aid in _MINING_PRIORITY_BOOST and not unmet_caps:
                     surface_mult = 1.35
-                elif aid == "minecraft:adventure/kill_a_mob" and ("hostile" in signals or is_night_or_rain):
-                    surface_mult = 1.25
 
             if aid in _MINING_PRIORITY_BOOST and not unmet_caps:
                 mining_mult = _MINING_PRIORITY_BOOST[aid] * (2.5 if is_underground_band else 1.0)

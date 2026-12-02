@@ -11,6 +11,7 @@ import argparse
 import copy
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -331,26 +332,49 @@ def _prepare_and_spread(
                     ])
                     st_after: Dict[str, Any] = {}
                     remaining_anchors = [a for a in anchors[idx:]]
+                    best_spaced_pos: Optional[List[float]] = None
                     safe_found = False
                     for require_trees in (True, False):
                         for cx, cz in candidates:
-                            if any(math.hypot(cx - p[0], cz - p[2]) < min_dist for p in positions.values()):
+                            if any(math.hypot(cx - float(p[0]), cz - float(p[2])) < min_dist for p in positions.values()):
                                 continue
-                            if abs(cx - gx) > 800 and any(math.hypot(cx - ax, cz - az) < min_dist for ax, az in remaining_anchors):
+                            if (cx, cz) != (gx, gz) and any(math.hypot(cx - ax, cz - az) < min_dist for ax, az in remaining_anchors):
                                 continue
                             for mr, off_x, off_z in ((20, 0, 0), (36, 12, 0), (36, -12, 12), (48, 0, -16), (96, 24, 24)):
-                                resp = rcon.command(f"spreadplayers {cx + off_x} {cz + off_z} 2 {mr} false {bot_name}")
+                                tx, tz = cx + off_x, cz + off_z
+                                if any(math.hypot(tx - float(p[0]), tz - float(p[2])) < min_dist for p in positions.values()):
+                                    continue
+                                resp = rcon.command(f"spreadplayers {tx} {tz} 2 {mr} false {bot_name}")
                                 if "Spread" in resp:
                                     time.sleep(0.8)
                                     st_after = client.get_status(timeout_seconds=10).get("result", {})
+                                    landed = st_after.get("pos")
+                                    if (
+                                        isinstance(landed, (list, tuple))
+                                        and len(landed) >= 3
+                                        and any(
+                                            math.hypot(float(landed[0]) - float(p[0]), float(landed[2]) - float(p[2])) < min_dist
+                                            for p in positions.values()
+                                        )
+                                    ):
+                                        continue
+                                    if isinstance(landed, (list, tuple)) and len(landed) >= 3 and best_spaced_pos is None:
+                                        best_spaced_pos = list(landed)
                                     if _verify_safe_spawn_spot(client, st_after, require_trees=require_trees):
                                         safe_found = True
+                                        if isinstance(landed, (list, tuple)) and len(landed) >= 3:
+                                            best_spaced_pos = list(landed)
                                         break
                             if safe_found:
                                 break
                         if safe_found:
                             break
-                    pos = st_after.get("pos") or status.get("pos")
+                    pos = best_spaced_pos or st_after.get("pos") or status.get("pos")
+                    if not safe_found and best_spaced_pos is not None and len(best_spaced_pos) >= 3:
+                        try:
+                            rcon.command(f"tp {bot_name} {best_spaced_pos[0]} {best_spaced_pos[1]} {best_spaced_pos[2]}")
+                        except Exception:
+                            pass
                     if pos and len(pos) >= 3:
                         rcon.command(
                             f"spawnpoint {bot_name} {int(math.floor(float(pos[0])))} "
@@ -483,11 +507,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     proc.terminate()
                 except Exception:
                     pass
-        if api_proc is not None and api_proc.poll() is None:
-            try:
-                api_proc.terminate()
-            except Exception:
-                pass
+        if api_proc is not None:
+            if os.name == "nt" and getattr(api_proc, "pid", None):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(int(api_proc.pid))],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            if api_proc.poll() is None:
+                try:
+                    api_proc.terminate()
+                except Exception:
+                    pass
         for fh in bot_logs:
             try:
                 fh.close()

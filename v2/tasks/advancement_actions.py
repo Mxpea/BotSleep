@@ -7,7 +7,16 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import AIR_BLOCKS, BED_BLOCKS, Coord3, NON_SOLID_BLOCKS, block_coord, dist3, pick_best_item
+from v2.domain import (
+    AIR_BLOCKS,
+    BED_BLOCKS,
+    Coord3,
+    NON_SOLID_BLOCKS,
+    block_coord,
+    craftable_bed_from_wool,
+    dist3,
+    pick_best_item,
+)
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.combat import CombatPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
@@ -225,19 +234,47 @@ class InteractBlockAdvTask(_AdvPluginBase):
             return self._step_plant_seed(bb)
 
         if self.target == "sleep_in_bed":
-            if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "white_bed"
-                    and not self._active_child.is_finished(bb)):
+            alt_bed = craftable_bed_from_wool(bb.inventory_counts)
+            if (
+                isinstance(self._active_child, AcquireItemTask)
+                and self._active_child.item.endswith("_bed")
+                and not self._active_child.is_finished(bb)
+            ):
+                if alt_bed is not None and alt_bed != self._active_child.item and not pick_best_item(bb.inventory_counts, BED_BLOCKS):
+                    self._clear_child(bb)
+                    return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, alt_bed, 1))
                 return self.run_child(bb, self._active_child)
             bed_item = pick_best_item(bb.inventory_counts, BED_BLOCKS)
             placed_beds = self.ctx.gateway.scan_blocks(bb.dimension, list(BED_BLOCKS), radius=12, limit=2)
             if bed_item is None and not placed_beds:
-                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "white_bed", 1))
+                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, alt_bed or "white_bed", 1))
             if bb.dimension != "overworld":
                 bb.last_failure_reason = "sleep_in_bed:not_overworld"
                 return "NEEDS_AI"
             tod = int(bb.status.get("time_of_day", 1000)) % 24000
-            if not (12541 <= tod <= 23458 or bool(bb.status.get("is_raining"))):
-                # Bed crafted/secured; defer cleanly until dusk so bot never wastes daytime looping on bed!
+            is_night_or_rain = 12541 <= tod <= 23458 or bool(bb.status.get("is_raining"))
+            if not is_night_or_rain:
+                if not bb.get("bed_spawn_bound") and not bool(bb.status.get("in_water") or bb.status.get("submerged")):
+                    pos = _as_coord3(placed_beds[0].get("pos")) if placed_beds else None
+                    if pos is None:
+                        pos, st = self._ensure_placed_block(bb, bed_item or "white_bed")
+                        if st is not None or pos is None:
+                            return st or "RUNNING"
+                    out = self._interact_block_step(bb, pos)
+                    if out.status == "UNKNOWN":
+                        return "UNKNOWN"
+                    if out.status == "OK":
+                        bb.set("bed_spawn_bound", (bb.dimension, pos), writer=self.name)
+                        db = self.ctx.gateway.db
+                        if db is not None and hasattr(db, "save_landmark"):
+                            db.save_landmark(bb.dimension, "spawn_bed", "latest", pos)
+                        bb.last_failure_reason = "sleep_in_bed:wait_night"
+                        return "NEEDS_AI"
+                    if out.status == "FAILED_LOCAL":
+                        bb.last_failure_reason = "sleep_in_bed:wait_night"
+                        return "NEEDS_AI"
+                    return "RUNNING"
+                # Bed crafted/secured and spawn bound; defer cleanly until dusk so bot never wastes daytime looping on bed!
                 bb.last_failure_reason = "sleep_in_bed:wait_night"
                 return "NEEDS_AI"
             pos = _as_coord3(placed_beds[0].get("pos")) if placed_beds else None
@@ -248,7 +285,13 @@ class InteractBlockAdvTask(_AdvPluginBase):
             out = self._interact_block_step(bb, pos)
             if out.status == "UNKNOWN":
                 return "UNKNOWN"
-            return "COMPLETED" if out.status == "OK" else "RUNNING"
+            if out.status == "OK":
+                bb.set("bed_spawn_bound", (bb.dimension, pos), writer=self.name)
+                db = self.ctx.gateway.db
+                if db is not None and hasattr(db, "save_landmark"):
+                    db.save_landmark(bb.dimension, "spawn_bed", "latest", pos)
+                return "COMPLETED"
+            return "RUNNING"
 
         if self.target == "make_a_sign_glow":
             child = self._ensure_items(bb, (("glow_ink_sac", 1),))

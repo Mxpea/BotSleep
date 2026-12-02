@@ -33,6 +33,7 @@ from v2.domain import (
     STABLE_ROCK_BLOCKS,
     WATER_BLOCKS,
     block_coord,
+    dist2_xz,
     dist3,
     pick_best_item,
 )
@@ -120,13 +121,17 @@ class LocalRecoveryBranch(Node):
         self._shore_scan_after = 0.0
         self._open_water_bearing_idx: int = 0
         self._open_water_bearing_steps: int = 0
+        self._open_water_total_steps: int = 0
         self._equip_cooldown_until: Dict[str, float] = {}
+        self._armor_craft_after: float = 0.0
         self._declutter_pit: Optional[Coord3] = None
         self._declutter_stand: Optional[Coord3] = None
         self._declutter_stage: str = ""
         self._declutter_queue: List[Tuple[str, int]] = []
         self._declutter_cooldown_until: float = 0.0
         self._declutter_spot_cooldowns: Dict[Coord3, float] = {}
+        self._declutter_bury_after: float = 0.0
+        self._declutter_last_drop: Optional[Tuple[str, int]] = None
         self._bed_attempts: Dict[Coord3, int] = {}
         self._shelter_craft_after = 0.0
         self._shelter_bench: Optional[Coord3] = None
@@ -136,6 +141,19 @@ class LocalRecoveryBranch(Node):
         self._declutter_stand = None
         self._declutter_stage = ""
         self._declutter_queue.clear()
+        self._declutter_bury_after = 0.0
+        self._declutter_last_drop = None
+
+    def _record_declutter_drop_zone(self, bb: Blackboard, pos: Coord3, now: float) -> None:
+        raw = bb.get("declutter_drop_zones")
+        zones = [
+            z for z in (raw if isinstance(raw, list) else [])
+            if isinstance(z, (list, tuple)) and len(z) == 3 and float(z[2]) > now
+        ]
+        zones.append((bb.dimension, (int(pos[0]), int(pos[1]), int(pos[2])), now + 300.0))
+        if len(zones) > 16:
+            zones = zones[-16:]
+        bb.set("declutter_drop_zones", zones, writer=self.name)
 
     def stop(self, bb: Blackboard) -> None:
         self._reset_declutter_state()
@@ -200,6 +218,27 @@ class LocalRecoveryBranch(Node):
             _add("wooden_pickaxe", 1)
         if inv.get("wooden_sword", 0) > 0 and any(inv.get(t, 0) >= 1 for t in ("stone_sword", "iron_sword", "diamond_sword")):
             _add("wooden_sword", 1)
+        if not batch and (inv_full_err or occupied_slots >= 36):
+            # Emergency 1-slot free when 36 slots are mixed with non-trash items so crafting/tools never deadlock
+            emergency_order = (
+                "dirt", "coarse_dirt", "cobbled_deepslate", "cobblestone", "gravel",
+                "sand", "red_sand", "wheat_seeds", "beetroot_seeds", "raw_copper",
+                "redstone", "flint", "bone", "string", "feather", "arrow",
+            )
+            for item in emergency_order:
+                cnt = int(inv.get(item, 0))
+                if cnt <= 0:
+                    continue
+                if item in {"cobblestone", "cobbled_deepslate"}:
+                    if cnt > 16:
+                        _add(item, min(64, cnt - 16))
+                        break
+                    if inv_full_err:
+                        _add(item, min(64, cnt))
+                        break
+                else:
+                    _add(item, min(64, cnt))
+                    break
         return batch
 
     def _find_declutter_pit(self, bb: Blackboard, stand: Coord3) -> Optional[Coord3]:
@@ -287,7 +326,8 @@ class LocalRecoveryBranch(Node):
                 self._reset_declutter_state()
 
         if not self._declutter_stage:
-            if now < self._declutter_cooldown_until or now < self._declutter_spot_cooldowns.get(stand, 0.0):
+            inv_full_err = str(bb.last_failure_reason or "").endswith(":inventory_full")
+            if (not inv_full_err and now < self._declutter_cooldown_until) or now < self._declutter_spot_cooldowns.get(stand, 0.0):
                 return None
             batch = self._collect_declutter_batch(bb, max_stacks=6)
             if not batch:
@@ -304,6 +344,7 @@ class LocalRecoveryBranch(Node):
                     )
                     if res == Status.RUNNING and not bb.get("pending_frozen"):
                         bb.last_failure_reason = ""
+                        self._record_declutter_drop_zone(bb, stand, now)
                     return res
                 return None
             self._declutter_pit = pit
@@ -348,7 +389,8 @@ class LocalRecoveryBranch(Node):
             return res
 
         if self._declutter_stage == "look":
-            tx, ty, tz = cx + 0.5, float(fy) - 1.5, cz + 0.5
+            # Aim at the top opening of the adjacent pit so tossed items clear the rim instead of falling at feet.
+            tx, ty, tz = cx + 0.5, float(fy) + 0.25, cz + 0.5
             bb.last_action_outcome = "recovery_declutter_aim_pit"
             res = self._write_action(
                 bb, "look", {"x": tx, "y": ty, "z": tz},
@@ -362,30 +404,43 @@ class LocalRecoveryBranch(Node):
             return res
 
         if self._declutter_stage == "drop":
-            while self._declutter_queue:
+            if self._declutter_last_drop is not None:
+                prev_item, prev_have = self._declutter_last_drop
+                if int(bb.inventory_counts.get(prev_item, 0)) >= prev_have:
+                    self._declutter_queue.clear()
+                    self._declutter_stage = "bury"
+                    self._declutter_spot_cooldowns[stand] = now + 60.0
+            while self._declutter_queue and self._declutter_stage == "drop":
                 item, cnt = self._declutter_queue.pop(0)
                 have = int(bb.inventory_counts.get(item, 0))
                 if have <= 0:
                     continue
                 qty = min(cnt, have)
+                self._declutter_last_drop = (item, have)
                 bb.last_action_outcome = f"recovery_declutter:{item}x{qty}"
                 res = self._write_action(
                     bb, "drop", {"item": item, "count": qty},
                     lambda _i=item, _q=qty: self.gateway.client.drop(_i, _q),
                 )
-                if res == Status.RUNNING and not bb.get("pending_frozen") and str(bb.last_failure_reason or "").endswith(":inventory_full"):
-                    bb.last_failure_reason = ""
+                if res == Status.RUNNING and not bb.get("pending_frozen"):
+                    self._declutter_bury_after = time.monotonic() + 0.5
+                    if str(bb.last_failure_reason or "").endswith(":inventory_full"):
+                        bb.last_failure_reason = ""
                 if not self._declutter_queue or res == Status.FAILURE:
                     self._declutter_stage = "bury"
                 return res
             self._declutter_stage = "bury"
 
         if self._declutter_stage == "bury":
+            rem = self._declutter_bury_after - time.monotonic()
+            if rem > 0.0:
+                time.sleep(min(0.5, rem))
+            p1 = (cx, fy - 1, cz)
+            self._record_declutter_drop_zone(bb, p1, time.monotonic())
             cap = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS)
             self._reset_declutter_state()
             self._declutter_cooldown_until = now + 30.0
             if cap is not None:
-                p1 = (cx, fy - 1, cz)
                 bb.last_action_outcome = f"recovery_declutter_bury:{cap}"
                 res = self._write_action(
                     bb, "place", {"item": cap, "pos": list(p1)},
@@ -401,11 +456,27 @@ class LocalRecoveryBranch(Node):
     def _find_open_water_bank(self, bb: Blackboard) -> Optional[Coord3]:
         """Find dry footing at the waterline beyond the local shore search."""
         fx, fy, fz = block_coord(bb.pos)
-        for materials in (["grass_block", "mud"], ["sand", "red_sand", "gravel"]):
-            blocks = self.gateway.scan_blocks(bb.dimension, materials, radius=32, limit=24)
+        anchor = bb.get("last_surface_anchor")
+        has_anchor = (
+            isinstance(anchor, (list, tuple))
+            and len(anchor) == 3
+            and dist2_xz(bb.pos, anchor) <= 256.0
+        )
+        groups = (
+            ["grass_block", "dirt", "mud", "podzol", "mycelium"],
+            ["sand", "red_sand", "gravel", "clay"],
+            ["stone", "andesite", "diorite", "granite", "snow_block", "terracotta"],
+        )
+        for materials in groups:
+            blocks = self.gateway.scan_blocks(bb.dimension, materials, radius=40, limit=24)
             floors = [block_coord(row["pos"]) for row in blocks if row.get("pos")]
-            floors = sorted((c for c in floors if fy - 1 <= c[1] <= fy + 1),
-                            key=lambda c: (c[0] - fx) ** 2 + (c[2] - fz) ** 2)[:8]
+            floors = sorted(
+                (c for c in floors if fy - 1 <= c[1] <= fy + 2),
+                key=lambda c: (
+                    (c[0] - fx) ** 2 + (c[2] - fz) ** 2
+                    + (0.25 * ((c[0] - float(anchor[0])) ** 2 + (c[2] - float(anchor[2])) ** 2) if has_anchor else 0.0)
+                ),
+            )[:8]
             clearance = [(x, y + dy, z) for x, y, z in floors for dy in (1, 2)]
             fetched = self.gateway.prefetch_blocks(bb.dimension, clearance)
             for x, y, z in floors:
@@ -485,7 +556,14 @@ class LocalRecoveryBranch(Node):
             return (x + .5, float(y), z + .5)
         if bb.oxygen < 16:
             return (bb.pos[0], bb.pos[1] + 2.0, bb.pos[2])
-        if self._open_water_bearing_steps >= 12:
+        anchor = bb.get("last_surface_anchor")
+        if (
+            isinstance(anchor, (list, tuple))
+            and len(anchor) == 3
+            and 6.0 <= dist2_xz(bb.pos, anchor) <= 256.0
+        ):
+            return (float(anchor[0]) + 0.5, float(bb.pos[1]) + 1.0, float(anchor[2]) + 0.5)
+        if self._open_water_bearing_steps >= 48:
             self._open_water_bearing_idx = (self._open_water_bearing_idx + 2) % len(_SHORE_BEARINGS)
             self._open_water_bearing_steps = 0
         bx, bz = _SHORE_BEARINGS[self._open_water_bearing_idx % len(_SHORE_BEARINGS)]
@@ -839,6 +917,75 @@ class LocalRecoveryBranch(Node):
             return res
         return None
 
+    def _try_craft_surplus_iron_armor(self, bb: Blackboard) -> Optional[Status]:
+        """Craft missing iron armor pieces only after iron_pickaxe, bucket, and shield needs are met."""
+        now = time.monotonic()
+        if now < self._armor_craft_after or bb.writes_this_tick >= 1:
+            return None
+        inv = bb.inventory_counts
+        if (
+            not any(inv.get(p, 0) > 0 for p in ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"))
+            or not any(inv.get(b, 0) > 0 for b in ("bucket", "water_bucket", "lava_bucket"))
+            or not (bb.shield_equipped or inv.get("shield", 0) > 0)
+        ):
+            return None
+        reserve = 0 if any(inv.get(p, 0) > 0 for p in ("diamond_pickaxe", "netherite_pickaxe")) else 3
+        iron_ingots = int(inv.get("iron_ingot", 0))
+        if iron_ingots < 4 + reserve:
+            return None
+
+        armor_state = bb.inventory.get("armor") if isinstance(bb.inventory.get("armor"), dict) else {}
+        iron_rank = ARMOR_RANK["iron"]
+        plan: Tuple[Tuple[str, str, str, int], ...] = (
+            ("chest", "_chestplate", "iron_chestplate", 8),
+            ("legs", "_leggings", "iron_leggings", 7),
+            ("head", "_helmet", "iron_helmet", 5),
+            ("feet", "_boots", "iron_boots", 4),
+        )
+        target_piece: Optional[str] = None
+        for inv_key, suffix, piece, cost in plan:
+            cur = armor_state.get(inv_key)
+            cur_name = cur.get("name", "") if isinstance(cur, dict) else ""
+            cur_rank = next((r for mat, r in ARMOR_RANK.items() if cur_name.startswith(mat + "_")), 0)
+            carried_rank = max(
+                (
+                    next((r for mat, r in ARMOR_RANK.items() if item.startswith(mat + "_")), 0)
+                    for item, cnt in inv.items()
+                    if cnt > 0 and item.endswith(suffix)
+                ),
+                default=0,
+            )
+            if max(cur_rank, carried_rank) >= iron_rank:
+                continue
+            if iron_ingots >= cost + reserve:
+                target_piece = piece
+                break
+        if target_piece is None:
+            return None
+
+        has_nearby_table = False
+        owned_tbl = load_owned_stations(bb, self.gateway.db).get("crafting_table")
+        if isinstance(owned_tbl, dict) and owned_tbl.get("dim") == bb.dimension:
+            tpos = owned_tbl.get("pos")
+            if isinstance(tpos, (list, tuple)) and len(tpos) == 3 and dist3(bb.pos, (tpos[0] + 0.5, tpos[1] + 0.5, tpos[2] + 0.5)) <= 4.0:
+                blk = self.gateway.get_block(bb.dimension, (int(tpos[0]), int(tpos[1]), int(tpos[2])), allow_fetch=True)
+                has_nearby_table = blk is not None and blk.name == "crafting_table"
+        if not has_nearby_table:
+            rows = self.gateway.scan_blocks(bb.dimension, ["crafting_table"], radius=4, limit=1)
+            has_nearby_table = bool(rows)
+        if not has_nearby_table:
+            self._armor_craft_after = now + 15.0
+            return None
+
+        bb.last_action_outcome = f"recovery_craft_armor:{target_piece}"
+        res = self._write_action(
+            bb, "craft", {"item": target_piece, "count": 1},
+            lambda _p=target_piece: self.gateway.client.craft(_p, 1),
+        )
+        if res == Status.FAILURE or bb.get("pending_frozen"):
+            self._armor_craft_after = now + 20.0
+        return res
+
     def update(self, bb: Blackboard) -> Status:
         st = bb.status
         in_water = bool(st.get("in_water") or st.get("submerged"))
@@ -867,6 +1014,9 @@ class LocalRecoveryBranch(Node):
             equip_res = self._try_auto_equip(bb)
             if equip_res is not None:
                 return equip_res
+            armor_craft_res = self._try_craft_surplus_iron_armor(bb)
+            if armor_craft_res is not None:
+                return armor_craft_res
 
         # 1) Urgent eating when hungry or low health
         needs_regeneration = needs_food_to_regenerate(bb.health, bb.food)
@@ -883,12 +1033,17 @@ class LocalRecoveryBranch(Node):
         self._shelter_bench = tuple(owned["pos"]) if owned.get("shelter") and owned.get("dim") == bb.dimension else None
         burrow_entered = bb.get("burrow_entered_mono")
         burrow_age = (time.monotonic() - float(burrow_entered)) if burrow_entered is not None else 0.0
+        tod = int(st.get("time_of_day", 1000)) % 24000
+        is_night = bb.dimension == "overworld" and (12541 <= tod <= 23458)
+        night_shelter_hold = bool(bb.get("night_shelter_hold_until_dawn")) and is_night and burrow_age < 360.0
+        if bb.get("in_sealed_burrow") and burrow_age >= 90.0 and not night_shelter_hold:
+            bb.set("shelter_wait_credit_exhausted", True, writer=self.name)
         if (
             not in_water
             and bb.get("in_sealed_burrow")
             and bb.get("sealed_burrow_cap")
             and not bb.get("shelter_wait_credit_exhausted")
-            and burrow_age < 180.0
+            and (burrow_age < 90.0 or night_shelter_hold)
             and not bb.get("unstuck_needed")
         ):
             if self._declutter_stage or str(bb.last_failure_reason or "").endswith(":inventory_full"):
@@ -914,6 +1069,7 @@ class LocalRecoveryBranch(Node):
             self._swim_consec = 0
             self._swim_anchor = None
             self._open_water_bearing_steps = 0
+            self._open_water_total_steps = 0
             self._swimmer.reset()
         else:
             needs_air = bool(st.get("submerged")) or bb.oxygen < 16
@@ -934,6 +1090,9 @@ class LocalRecoveryBranch(Node):
                         self._swim_anchor = bb.pos
                     else:
                         self._shore_goal = None
+                elif self._swim_consec >= 12 and dist3(bb.pos, self._swim_anchor) >= 2.0:
+                    self._swim_consec = 0
+                    self._swim_anchor = bb.pos
                 if stalled_in_water:
                     self._shore_goal = None
                     dig_res = self._try_dig_swim_ceiling(bb)
@@ -950,23 +1109,25 @@ class LocalRecoveryBranch(Node):
                         return plug_res
                     self._open_water_bearing_idx = (self._open_water_bearing_idx + 2) % len(_SHORE_BEARINGS)
                     self._open_water_bearing_steps = 0
-                if not critically_drowning and ((stalled_in_water and self._swim_consec >= 3) or (not needs_air and self._swim_consec >= 12)):
-                    # Yield to PhysicalUnstuckBranch & lock LLM replanning until dry footing returns
+                if not critically_drowning and ((stalled_in_water and self._swim_consec >= 3) or (not needs_air and self._open_water_total_steps >= 48)):
+                    # Yield to PhysicalUnstuckBranch & briefly lock LLM replanning until dry footing returns
                     self._swim_cooldown_until = now + 8.0
                     bb.set("mining_shore_goal", None, writer=self.name)
                     bb.set("mining_shore_cooldown_until", now + 8.0, writer=self.name)
                     self._swim_consec = 0
                     self._swim_anchor = None
+                    self._open_water_total_steps = 0
                     bb.set("unstuck_needed", True, writer=self.name)
                     if int(bb.get("unstuck_level", 0) or 0) <= 0:
                         bb.set("unstuck_level", 1, writer=self.name)
-                    bb.set("water_replan_lock_until", now + 15.0, writer=self.name)
+                    bb.set("water_replan_lock_until", now + 6.0, writer=self.name)
                     bb.last_action_outcome = "recovery_swim_yield"
                     return Status.FAILURE
                 target_pos = self._pick_swim_target(bb)
                 res = self._swimmer.swim_step(target_pos, st)
                 bb.writes_this_tick += 1
                 self._swim_consec += 1
+                self._open_water_total_steps += 1
                 if res.status == "UNKNOWN":
                     bb.set("pending_frozen", True, writer=self.name)
                 bb.last_action_outcome = f"recovery_swim:{res.status.lower()}"

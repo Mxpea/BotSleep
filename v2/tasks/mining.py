@@ -36,6 +36,7 @@ from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.craft import CraftPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
+from v2.primitives.fluid import FluidPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, convertible_planks, nearest_overworld_log, wood_equivalents
@@ -165,6 +166,7 @@ class MineResourceTask(Task):
         else:
             self.target_y = 16
         self._dig = DigCollectPrimitive(ctx)
+        self._fluid = FluidPrimitive(ctx)
         self._nav = NavigatePrimitive(ctx)
         self._place = PlaceBuildPrimitive(ctx)
         self._craft = CraftPrimitive(ctx)
@@ -203,6 +205,14 @@ class MineResourceTask(Task):
         self._gravity_wait_ticks: int = 0
         self._pending_roof_check: Optional[Coord3] = None
         self._last_low_wood_warn_tick: int = -100
+        self._descent_site_verified: bool = False
+        self._descent_site_target: Optional[Coord3] = None
+        self._descent_site_attempts: int = 0
+        self._bypass_climb_steps: int = 0
+        self._steps_since_water_bucket_scan: int = 6
+        self._primary_dir_idx: Optional[int] = None
+        self._ore_excursion_origin: Optional[Coord3] = None
+        self._ore_return_steps: int = 0
 
     def is_finished(self, bb: Blackboard) -> bool:
         return bb.inventory_counts.get(self.item, 0) >= self.count
@@ -229,6 +239,14 @@ class MineResourceTask(Task):
         self._reset_gravity_state()
         self._pending_roof_check = None
         self._last_low_wood_warn_tick = -100
+        self._descent_site_verified = False
+        self._descent_site_target = None
+        self._descent_site_attempts = 0
+        self._bypass_climb_steps = 0
+        self._steps_since_water_bucket_scan = 6
+        self._primary_dir_idx = None
+        self._ore_excursion_origin = None
+        self._ore_return_steps = 0
         super().stop(bb)
 
     PROTECTED_STATIONS = frozenset({
@@ -346,6 +364,44 @@ class MineResourceTask(Task):
         self._gravity_clear_count = 0
         self._gravity_wait_ticks = 0
 
+    def _detect_blocking_gravity(
+        self,
+        bb: Blackboard,
+        fx: int,
+        fy: int,
+        fz: int,
+        probe_cells: Optional[Sequence[Coord3]] = None,
+    ) -> Optional[Coord3]:
+        """Inspect overhead or blocked tunnel columns for falling sand/gravel/concrete powder."""
+        seeds: List[Coord3] = [(fx, fy + 1, fz), (fx, fy + 2, fz)]
+        if probe_cells:
+            for c in probe_cells:
+                seeds.append(c)
+                seeds.append((c[0], c[1] + 1, c[2]))
+                seeds.append((c[0], c[1] + 2, c[2]))
+        seen: Set[Coord3] = set()
+        unique: List[Coord3] = []
+        for c in seeds:
+            if c not in seen:
+                seen.add(c)
+                unique.append(c)
+        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, unique, max_age=-1.0)
+        eye = (bb.pos[0], bb.pos[1] + 1.62, bb.pos[2])
+        hits: List[Coord3] = []
+        for c in unique:
+            ent = fetched.get(c)
+            if (
+                ent is not None
+                and ent.name in GRAVITY_BLOCKS
+                and dist3(eye, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) <= 4.4
+                and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "dig")
+            ):
+                hits.append(c)
+        if not hits:
+            return None
+        hits.sort(key=lambda c: (c[1], dist3(eye, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5))))
+        return hits[0]
+
     def _is_mining_underground(self, bb: Blackboard, fx: int, fy: int, fz: int) -> bool:
         """Unified underground test that also covers shallow hillside mining above y=58."""
         if fy < 58:
@@ -373,8 +429,11 @@ class MineResourceTask(Task):
                 self._last_step_cell = self._last_pos_cell
                 if underground if underground is not None else fy < 58:
                     self._steps_since_torch += 1
-                if fy <= 24:
+                if fy <= 36:
                     self._steps_since_lava_scan += 1
+                if fy < py:
+                    self._bypass_climb_steps = 0
+                self._steps_since_water_bucket_scan += 1
         if changed:
             self._trail_dirty_steps += 1
         self._last_pos_cell = cur
@@ -567,10 +626,9 @@ class MineResourceTask(Task):
         if not hard:
             drop_cell = (nx + dx, ny - 1, nz + dz)
             drop_ent = fetched.get(drop_cell)
-            open_front = all(_unvisited_air(c) for c in next_step) or all(
-                _unvisited_air((nx + dx, ny + h, nz + dz)) for h in (0, 1)
-            )
-            if open_front and drop_ent is not None and drop_ent.name in (AIR_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS):
+            open_next = all(_unvisited_air(c) for c in next_step)
+            open_ahead = all(_unvisited_air((nx + dx, ny + h, nz + dz)) for h in (0, 1))
+            if open_next and open_ahead and drop_ent is not None and drop_ent.name in (AIR_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS):
                 hard = True
             else:
                 u1, u2 = fetched.get(under[0]), fetched.get(under[1])
@@ -581,8 +639,17 @@ class MineResourceTask(Task):
                     and u2.name in (AIR_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS)
                 ):
                     hard = True
-        seeds = [c for c in wall if _unvisited_air(c)]
+        surface_y = nearby_surface_height(bb, self.ctx.gateway)
+        seeds = [c for c in wall if c[1] < surface_y and _unvisited_air(c)]
         if not seeds:
+            return hard, False, 0
+        roof_probe = [(sx, sy + dy, sz) for sx, sy, sz in seeds[:3] for dy in (1, 2, 3, 5, 8, 12)]
+        roof_map = self.ctx.gateway.prefetch_blocks(bb.dimension, roof_probe, max_age=3.0)
+        has_cave_roof = any(
+            (e := roof_map.get(c)) is not None and e.name not in (AIR_BLOCKS | LEAF_BLOCKS | NON_SOLID_BLOCKS)
+            for c in roof_probe
+        )
+        if not has_cave_roof:
             return hard, False, 0
         return hard, True, self._estimate_cave_volume(bb, seeds, max_cells=self.CAVE_BFS_MAX_CELLS)
 
@@ -976,7 +1043,12 @@ class MineResourceTask(Task):
         radius = self.OPPORTUNISTIC_ORE_RADIUS
         extra_types = ()
         if _has_pickaxe_tier(inv, "iron_pickaxe"):
-            extra_types = ("diamond_ore", "deepslate_diamond_ore", "gold_ore", "deepslate_gold_ore")
+            extra_list = ["diamond_ore", "deepslate_diamond_ore"]
+            if inv.get("raw_gold", 0) + inv.get("gold_ingot", 0) < 16:
+                extra_list.extend(("gold_ore", "deepslate_gold_ore"))
+            if inv.get("lapis_lazuli", 0) < 18:
+                extra_list.extend(("lapis_ore", "deepslate_lapis_ore"))
+            extra_types = tuple(extra_list)
         elif _has_pickaxe_tier(inv, "stone_pickaxe") and inv.get("raw_iron", 0) + inv.get("iron_ingot", 0) < 3:
             extra_types = ("iron_ore", "deepslate_iron_ore")
             radius = 2
@@ -1039,7 +1111,14 @@ class MineResourceTask(Task):
         return any(block is not None and block.name not in PASS_THROUGH_BLOCKS for block in blocks.values())
 
     def _survey_nearby_ore(
-        self, bb: Blackboard, origin: Coord3, block_types: Sequence[str], *, skip_vein: Optional[Coord3] = None
+        self,
+        bb: Blackboard,
+        origin: Coord3,
+        block_types: Sequence[str],
+        *,
+        skip_vein: Optional[Coord3] = None,
+        cluster_anchor: Optional[Coord3] = None,
+        max_cluster_dist: Optional[float] = None,
     ) -> Optional[Coord3]:
         """Rank surveyed ore by travel distance and the extra work of a guarded descent."""
         now = time.monotonic()
@@ -1050,16 +1129,31 @@ class MineResourceTask(Task):
         candidates = []
         y = origin[1]
         radius = self.GRAVEL_SURVEY_RADIUS if self.item == "gravel" else 24
+        use_heading_bias = (
+            self._primary_dir_idx is not None
+            and self._survey_ore is None
+            and cluster_anchor is None
+        )
+        pdx, pdz = (
+            self._dirs[self._primary_dir_idx % len(self._dirs)]
+            if use_heading_bias and self._primary_dir_idx is not None
+            else (0, 0)
+        )
         for row in self.ctx.gateway.scan_blocks(bb.dimension, list(block_types), radius=radius, limit=32):
             raw = row.get("pos")
             if not isinstance(raw, list) or len(raw) != 3:
                 continue
             ore = tuple(int(v) for v in raw)
+            if cluster_anchor is not None and max_cluster_dist is not None and dist3(ore, cluster_anchor) > max_cluster_dist:
+                continue
             if any(dist3(ore, other) <= 4 for other in avoided):
                 continue
             if self.ctx.gateway.unreachable.is_blocked(bb.dimension, ore, "dig"):
                 continue
             if self.item == "gravel" and not self._gravel_within_tunneling_range(origin, ore):
+                continue
+            proj = pdx * (ore[0] - origin[0]) + pdz * (ore[2] - origin[2]) if use_heading_bias else 0
+            if use_heading_bias and proj < -4 and dist2_xz(origin, ore) > 14.0:
                 continue
             level = -1 <= ore[1] - y <= self.CLOSE_ORE_MAX_DY
             # Follow a distant vein in the stone layers if a one-down,
@@ -1076,32 +1170,109 @@ class MineResourceTask(Task):
                 continue
             climb = ore[1] - y if upper_iron or upper_gravel else 0
             cost = dist3(origin, ore) + 0.5 * max(0, y - ore[1] - 1, climb - 1)
+            if use_heading_bias and proj < -2:
+                cost += 12.0
             if ore == self._survey_ore:
                 cost -= 2.0
             candidates.append((cost, ore))
         for _, ore in sorted(candidates, key=lambda pair: pair[0]):
-            if self._is_safe_to_dig(bb, ore):
+            if self._is_safe_to_dig(bb, ore) and not self._ore_in_large_cave(bb, ore):
                 return ore
         return None
 
+    def _ore_in_large_cave(self, bb: Blackboard, ore: Coord3) -> bool:
+        """Return True when a scanned ore sits on a large unvisited cavern wall or near a hostile mob."""
+        ox, oy, oz = ore
+        center = (ox + 0.5, oy + 0.5, oz + 0.5)
+        for ent in bb.entities:
+            if not isinstance(ent, dict):
+                continue
+            if str(ent.get("name") or "") not in HOSTILE_MOBS and str(ent.get("type") or "") != "hostile":
+                continue
+            epos = ent.get("pos")
+            if isinstance(epos, (list, tuple)) and len(epos) == 3:
+                if abs(float(epos[1]) - oy) <= 6.0 and dist3(center, epos) <= 14.0:
+                    return True
+        nbs = [(ox + 1, oy, oz), (ox - 1, oy, oz), (ox, oy + 1, oz), (ox, oy - 1, oz), (ox, oy, oz + 1), (ox, oy, oz - 1)]
+        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, nbs, max_age=3.0)
+        has_solid_nb = any(
+            (e := fetched.get(c)) is not None and e.name not in (AIR_BLOCKS | LIQUID_BLOCKS)
+            for c in nbs
+        )
+        if not has_solid_nb:
+            return False
+        air_seeds = [
+            c for c in nbs
+            if c not in self._visited_air and (e := fetched.get(c)) is not None and e.name in AIR_BLOCKS
+        ]
+        if not air_seeds:
+            return False
+        roof_probe = [(sx, sy + dy, sz) for sx, sy, sz in air_seeds[:2] for dy in (2, 4, 6, 8, 10, 12)]
+        roof_map = self.ctx.gateway.prefetch_blocks(bb.dimension, roof_probe, max_age=3.0)
+        has_cave_roof = any(
+            (e := roof_map.get(c)) is not None and e.name not in (AIR_BLOCKS | LEAF_BLOCKS | NON_SOLID_BLOCKS)
+            for c in roof_probe
+        )
+        if not has_cave_roof:
+            return False
+        return self._estimate_cave_volume(bb, air_seeds, max_cells=12) >= 8
+
     def _orient_tunnel_to_ore(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str]) -> None:
         last = self._last_ore_survey
-        cached = self.ctx.gateway.peek_block(bb.dimension, self._survey_ore) if self._survey_ore is not None else None
-        depleted = cached is not None and not cached.must_reverify and cached.name not in block_types
-        unsafe_nearby = (self._survey_ore is not None and dist3(origin, self._survey_ore) <= 4
-                         and not self._is_safe_to_dig(bb, self._survey_ore))
-        if depleted or unsafe_nearby or last is None or last[0] != bb.dimension or dist3(origin, last[1]) >= 6:
-            self._last_ore_survey = (bb.dimension, origin)
-            target = self._survey_nearby_ore(bb, origin, block_types)
-            if target != self._survey_ore:
-                self._blocked_approaches.clear()
-            self._survey_ore = target
+        if self._survey_ore is not None:
+            cached = self.ctx.gateway.peek_block(bb.dimension, self._survey_ore)
+            if (cached is None or cached.must_reverify) and dist3(origin, self._survey_ore) <= 6:
+                cached = self.ctx.gateway.get_block(bb.dimension, self._survey_ore, max_age=2.0, allow_fetch=True)
+            depleted = cached is not None and not cached.must_reverify and cached.name not in block_types
+            blocked_ore = self.ctx.gateway.unreachable.is_blocked(bb.dimension, self._survey_ore, "dig")
+            unsafe_nearby = dist3(origin, self._survey_ore) <= 4 and not self._is_safe_to_dig(bb, self._survey_ore)
+            too_far = dist3(origin, self._survey_ore) > 32
+            if depleted or blocked_ore or unsafe_nearby or too_far:
+                prev_ore = self._survey_ore
+                self._last_ore_survey = (bb.dimension, origin)
+                cluster_target = self._survey_nearby_ore(
+                    bb, origin, block_types, cluster_anchor=prev_ore, max_cluster_dist=4.0
+                )
+                if cluster_target is not None:
+                    if cluster_target != prev_ore:
+                        self._blocked_approaches.clear()
+                    self._survey_ore = cluster_target
+                elif self._ore_excursion_origin is not None:
+                    self._survey_ore = None
+                    self._blocked_approaches.clear()
+                    if self._primary_dir_idx is not None:
+                        self._dir_idx = self._primary_dir_idx
+                    return
+                else:
+                    target = self._survey_nearby_ore(bb, origin, block_types)
+                    if target != prev_ore:
+                        self._blocked_approaches.clear()
+                    self._survey_ore = target
+        else:
+            if self._ore_excursion_origin is not None:
+                return
+            if last is None or last[0] != bb.dimension or dist3(origin, last[1]) >= 6:
+                self._last_ore_survey = (bb.dimension, origin)
+                target = self._survey_nearby_ore(bb, origin, block_types)
+                if target is not None:
+                    self._blocked_approaches.clear()
+                self._survey_ore = target
         if self._survey_ore is None:
             return
         x, _, z = origin
         dx, dz = self._survey_ore[0] - x, self._survey_ore[2] - z
         if dx or dz:
-            self._dir_idx = max(range(len(self._dirs)), key=lambda i: self._dirs[i][0] * dx + self._dirs[i][1] * dz)
+            vein_dir_idx = max(range(len(self._dirs)), key=lambda i: self._dirs[i][0] * dx + self._dirs[i][1] * dz)
+            if self._primary_dir_idx is None:
+                self._primary_dir_idx = self._dir_idx % len(self._dirs)
+            if (
+                vein_dir_idx != self._primary_dir_idx
+                and self._ore_excursion_origin is None
+                and self._is_mining_underground(bb, *origin)
+            ):
+                self._ore_excursion_origin = origin
+                self._ore_return_steps = 0
+            self._dir_idx = vein_dir_idx
 
     def _try_alternate_vein(self, bb: Blackboard, origin: Coord3, block_types: Sequence[str], *, exhausted: bool = False) -> bool:
         previous = self._survey_ore
@@ -1109,6 +1280,11 @@ class MineResourceTask(Task):
             return False
         target = self._survey_nearby_ore(bb, origin, block_types, skip_vein=previous)
         if target is None:
+            if exhausted and self._ore_excursion_origin is not None:
+                self._survey_ore = None
+                self._blocked_approaches.clear()
+                if self._primary_dir_idx is not None:
+                    self._dir_idx = self._primary_dir_idx
             return False
         now = time.monotonic()
         recent = {key: expiry for key, expiry in (bb.get("blocked_mine_veins") or {}).items() if expiry > now}
@@ -1162,6 +1338,36 @@ class MineResourceTask(Task):
             return "RUNNING" if bb.writes_this_tick else None
         return "UNKNOWN" if out.status == "UNKNOWN" else "RUNNING"
 
+    def _follow_ore_excursion_return(self, bb: Blackboard, origin: Coord3) -> Optional[str]:
+        """After finishing an off-heading ore vein, walk back to the fork point and restore primary heading."""
+        if self._survey_ore is not None or self._ore_excursion_origin is None:
+            return None
+        ox, oy, oz = self._ore_excursion_origin
+        if dist3(origin, self._ore_excursion_origin) <= 2.0 or self._ore_return_steps >= 16:
+            if self._primary_dir_idx is not None:
+                self._dir_idx = self._primary_dir_idx
+            self._ore_excursion_origin = None
+            self._ore_return_steps = 0
+            self._last_ore_survey = (bb.dimension, origin)
+            return None
+        self._ore_return_steps += 1
+        out = self._nav.step_to(
+            bb,
+            (ox + 0.5, float(oy), oz + 0.5),
+            tolerance=1.5,
+            avoid_block_breaking=lambda _: True,
+        )
+        if out.status == "UNKNOWN":
+            return "UNKNOWN"
+        if out.status in {"OK", "PROGRESSED"}:
+            return "RUNNING"
+        if self._primary_dir_idx is not None:
+            self._dir_idx = self._primary_dir_idx
+        self._ore_excursion_origin = None
+        self._ore_return_steps = 0
+        self._last_ore_survey = (bb.dimension, origin)
+        return "RUNNING" if bb.writes_this_tick else None
+
     def _fill_level_gap(self, bb: Blackboard, origin: Coord3, dx: int, dz: int, *, require_rock_face: bool) -> Optional[str]:
         ore = self._survey_ore
         x, y, z = origin
@@ -1214,7 +1420,22 @@ class MineResourceTask(Task):
         allow_small_cave: bool = False,
     ) -> Optional[str]:
         """Try cardinal directions for a checked staircase step or a level mining tunnel."""
-        directions = [(self._dir_idx + n) % len(self._dirs) for n in range(len(self._dirs))]
+        if self._survey_ore is None:
+            if self._primary_dir_idx is None:
+                self._primary_dir_idx = self._dir_idx % len(self._dirs)
+            start_dir = self._primary_dir_idx
+        else:
+            start_dir = self._dir_idx
+        directions = [(start_dir + n) % len(self._dirs) for n in range(len(self._dirs))]
+
+        def _commit_tunnel_dir(chosen_idx: int) -> None:
+            if (
+                self._survey_ore is None
+                and self._ore_excursion_origin is None
+                and self._primary_dir_idx is not None
+                and chosen_idx != (self._primary_dir_idx + 2) % len(self._dirs)
+            ):
+                self._primary_dir_idx = chosen_idx
         if self._survey_ore is not None:
             ox, _, oz = self._survey_ore
             directions.sort(key=lambda i: self._dirs[i][0] * (ox - fx) + self._dirs[i][1] * (oz - fz), reverse=True)
@@ -1254,6 +1475,7 @@ class MineResourceTask(Task):
             if next_y == fy and floor_ent is not None and floor_ent.name in AIR_BLOCKS:
                 fill = self._fill_level_gap(bb, (fx, fy, fz), dx, dz, require_rock_face=avoid_caves)
                 if fill is not None:
+                    _commit_tunnel_dir(index)
                     return fill
                 self._dir_idx += 1
                 continue
@@ -1307,8 +1529,18 @@ class MineResourceTask(Task):
                             self._gravity_wait_ticks = 0
                     d_out = self._dig.dig_block(bb, cell, collect=is_target or clear_collect)
                     if d_out.status != "FAILED_LOCAL":
+                        _commit_tunnel_dir(index)
                         return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
                     if d_out.reason not in {"interrupted", "not_ready", "dead"}:
+                        grav_hit = self._detect_blocking_gravity(bb, fx, fy, fz, check_cells)
+                        if grav_hit is not None:
+                            self._gravity_clear_cell = grav_hit
+                            self._gravity_clear_next_cell = next_cell
+                            self._gravity_clear_top_y = (fy + 2) if descending else (next_y + 2)
+                            self._gravity_clear_count = 0
+                            self._gravity_wait_ticks = 0
+                            bb.last_action_outcome = "mine:arm_gravity_clear"
+                            return "RUNNING"
                         self._blocked_approaches.add(next_cell)
                     if bb.writes_this_tick:
                         return "RUNNING"
@@ -1319,8 +1551,18 @@ class MineResourceTask(Task):
                 continue
             n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(next_y), fz + dz + 0.5), tolerance=0.35)
             if n_out.status != "FAILED_LOCAL":
+                _commit_tunnel_dir(index)
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
             if n_out.reason not in {"interrupted", "not_ready", "dead"}:
+                grav_hit = self._detect_blocking_gravity(bb, fx, fy, fz, check_cells)
+                if grav_hit is not None:
+                    self._gravity_clear_cell = grav_hit
+                    self._gravity_clear_next_cell = next_cell
+                    self._gravity_clear_top_y = (fy + 2) if descending else (next_y + 2)
+                    self._gravity_clear_count = 0
+                    self._gravity_wait_ticks = 0
+                    bb.last_action_outcome = "mine:arm_gravity_clear"
+                    return "RUNNING"
                 self._blocked_approaches.add(next_cell)
             if bb.writes_this_tick:
                 return "RUNNING"
@@ -1435,11 +1677,13 @@ class MineResourceTask(Task):
         return "RUNNING" if (out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick) else None
 
     def _select_in_place_replacement_pickaxe(self, bb: Blackboard, min_tier: str) -> Optional[str]:
-        """Return pickaxe item name to craft in place underground if wood + iron/cobble exist, else None."""
+        """Return pickaxe item name to craft in place underground if wood + material exist, else None."""
         inv = bb.inventory_counts
         has_table = inv.get("crafting_table", 0) >= 1 or self._craft.find_nearby_table(bb) is not None
         if not has_in_place_wood_for_pickaxe(inv, has_nearby_table=has_table):
             return None
+        if min_tier in {"diamond_pickaxe", "netherite_pickaxe"}:
+            return "diamond_pickaxe" if inv.get("diamond", 0) >= 3 else None
         if inv.get("iron_ingot", 0) >= 3 or (min_tier == "iron_pickaxe" and inv.get("stone_pickaxe", 0) > 0):
             return "iron_pickaxe"
         has_stone = inv.get("cobblestone", 0) >= 3 or inv.get("cobbled_deepslate", 0) >= 3
@@ -1473,27 +1717,182 @@ class MineResourceTask(Task):
         )
 
     def _scan_opportunistic_lava_cave(self, bb: Blackboard, fy: int) -> None:
-        if fy > 24 or self._steps_since_lava_scan < self.LAVA_SCAN_INTERVAL:
+        if fy > 36 or self._steps_since_lava_scan < self.LAVA_SCAN_INTERVAL:
             return
         self._steps_since_lava_scan = 0
-        rows = self.ctx.gateway.scan_blocks(bb.dimension, ["lava"], radius=24, limit=4)
-        best: Optional[Tuple[float, Coord3]] = None
+        rows = self.ctx.gateway.scan_blocks(
+            bb.dimension, ["lava"], radius=48, limit=12, properties={"level": 0}
+        )
+        sources: List[Tuple[float, Coord3]] = []
         for row in rows:
             pos = row.get("pos")
-            if isinstance(pos, (list, tuple)) and len(pos) == 3:
-                lc = (int(pos[0]), int(pos[1]), int(pos[2]))
-                d = dist3(bb.pos, (lc[0] + 0.5, lc[1] + 0.5, lc[2] + 0.5))
-                if best is None or d < best[0]:
-                    best = (d, lc)
-        if best is not None:
-            save_anchor_landmark(
-                self.ctx.gateway.db,
-                bb,
-                "last_lava_cave_anchor",
-                "lava_cave",
-                best[1],
-                writer="mining",
+            props = row.get("properties") or {}
+            if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+                continue
+            if str(props.get("level", "0")) != "0":
+                continue
+            lc = (int(pos[0]), int(pos[1]), int(pos[2]))
+            sources.append((dist3(bb.pos, (lc[0] + 0.5, lc[1] + 0.5, lc[2] + 0.5)), lc))
+        if not sources:
+            return
+        sources.sort(key=lambda pair: pair[0])
+        db = self.ctx.gateway.db
+        save_anchor_landmark(db, bb, "last_lava_cave_anchor", "lava_cave", sources[0][1], writer="mining")
+        if db is None or not hasattr(db, "save_landmark"):
+            return
+        saved: List[Coord3] = []
+        if hasattr(db, "list_landmarks"):
+            for r in db.list_landmarks(bb.dimension, kind="lava_cave"):
+                rname = str(r.get("name") or "")
+                rpos = r.get("pos")
+                if rname.startswith("lava_cave_") and isinstance(rpos, (list, tuple)) and len(rpos) == 3:
+                    saved.append((int(rpos[0]), int(rpos[1]), int(rpos[2])))
+        for _, lc in sources:
+            if any(dist3(lc, prev) <= 16.0 for prev in saved):
+                continue
+            saved.insert(0, lc)
+            saved = saved[:3]
+        for idx, lc in enumerate(saved[:3]):
+            db.save_landmark(bb.dimension, "lava_cave", f"lava_cave_{idx}", lc)
+
+    def _evaluate_descent_site(self, bb: Blackboard, sx: int, sy: int, sz: int) -> Optional[int]:
+        """Return a clean cardinal dir_idx at (sx, sy, sz) with dry surface ring and solid 6-step subsurface."""
+        ring_coords: List[Coord3] = [
+            (sx + ox, sy + oy, sz + oz)
+            for ox in range(-3, 4)
+            for oz in range(-3, 4)
+            for oy in (-1, 0, 1)
+        ]
+        ring_map = self.ctx.gateway.prefetch_blocks(bb.dimension, ring_coords, max_age=3.0)
+        floor = ring_map.get((sx, sy - 1, sz))
+        feet = ring_map.get((sx, sy, sz))
+        head = ring_map.get((sx, sy + 1, sz))
+        walkable_air = PASS_THROUGH_BLOCKS - HAZARD_BLOCKS - LIQUID_BLOCKS
+        if (
+            floor is None or floor.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS | LEAF_BLOCKS)
+            or feet is None or feet.name not in walkable_air
+            or head is None or head.name not in walkable_air
+        ):
+            return None
+        if any(
+            (e := ring_map.get(c)) is not None and e.name in (WATER_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS)
+            for c in ring_coords
+        ):
+            return None
+
+        probe_coords: List[Coord3] = []
+        dir_cells: List[Tuple[int, List[Coord3], List[Coord3]]] = []
+        for idx, (dx, dz) in enumerate(self._dirs):
+            lx, lz = -dz, dx
+            all_cells: List[Coord3] = []
+            subsurface_cells: List[Coord3] = []
+            for step in range(1, 7):
+                cx, cy, cz = sx + step * dx, sy - step, sz + step * dz
+                step_cells = [
+                    (cx, cy - 1, cz),
+                    (cx, cy, cz),
+                    (cx, cy + 1, cz),
+                    (cx, cy + 2, cz),
+                    (cx + lx, cy, cz + lz),
+                    (cx - lx, cy, cz - lz),
+                ]
+                all_cells.extend(step_cells)
+                if step >= 2:
+                    subsurface_cells.extend(step_cells)
+            probe_coords.extend(all_cells)
+            dir_cells.append((idx, all_cells, subsurface_cells))
+
+        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, probe_coords, max_age=3.0)
+        for idx, all_cells, subsurface_cells in dir_cells:
+            if any(
+                (e := fetched.get(c)) is not None and e.name in (WATER_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS)
+                for c in all_cells
+            ):
+                continue
+            air_below = sum(
+                1 for c in subsurface_cells
+                if (e := fetched.get(c)) is not None and e.name in AIR_BLOCKS
             )
+            if air_below >= 4:
+                continue
+            return idx
+        return None
+
+    def _select_clean_descent_site(self, bb: Blackboard, fx: int, fy: int, fz: int) -> Optional[str]:
+        """Ensure a new surface shaft starts on low, dry flat ground without water or shallow caves below."""
+        if self._descent_site_verified:
+            return None
+        if self._descent_site_target is None:
+            cur_dir = self._evaluate_descent_site(bb, fx, fy, fz)
+
+            offsets = (
+                (4, 0), (-4, 0), (0, 4), (0, -4),
+                (4, 4), (-4, 4), (4, -4), (-4, -4),
+                (8, 0), (-8, 0), (0, 8), (0, -8),
+                (12, 0), (-12, 0), (0, 12), (0, -12),
+            )
+            surf_probe: List[Coord3] = [
+                (fx + ox, fy + dy, fz + oz)
+                for ox, oz in offsets
+                for dy in range(-5, 4)
+            ]
+            surf_map = self.ctx.gateway.prefetch_blocks(bb.dimension, surf_probe, max_age=3.0)
+            walkable_air = PASS_THROUGH_BLOCKS - HAZARD_BLOCKS - LIQUID_BLOCKS
+            best: Optional[Tuple[int, float, Coord3, int]] = None
+            for ox, oz in offsets:
+                sx, sz = fx + ox, fz + oz
+                for dy in (-4, -3, -2, -5, -1, 0, 1, 2):
+                    sy = fy + dy
+                    fl = surf_map.get((sx, sy - 1, sz))
+                    ft = surf_map.get((sx, sy, sz))
+                    hd = surf_map.get((sx, sy + 1, sz))
+                    if (
+                        fl is not None and fl.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS | LEAF_BLOCKS)
+                        and ft is not None and ft.name in walkable_air
+                        and hd is not None and hd.name in walkable_air
+                    ):
+                        d_idx = self._evaluate_descent_site(bb, sx, sy, sz)
+                        if d_idx is not None:
+                            dist = dist2_xz((fx, fy, fz), (sx, sy, sz))
+                            key = (sy, dist)
+                            if best is None or key < (best[0], best[1]):
+                                best = (sy, dist, (sx, sy, sz), d_idx)
+                        break
+            if cur_dir is not None and (best is None or best[0] > fy - 2):
+                self._dir_idx = cur_dir
+                self._primary_dir_idx = cur_dir % len(self._dirs)
+                self._descent_site_verified = True
+                return None
+            if best is None:
+                self._descent_site_verified = True
+                return None
+            self._descent_site_target = best[2]
+            self._dir_idx = best[3]
+            self._primary_dir_idx = best[3] % len(self._dirs)
+
+        tx, ty, tz = self._descent_site_target
+        if dist3(bb.pos, (tx + 0.5, float(ty), tz + 0.5)) <= 1.5 or self._descent_site_attempts >= 6:
+            self._descent_site_verified = True
+            self._descent_site_target = None
+            self._surface_anchor_saved = False
+            if bb.writes_this_tick >= 1:
+                return "RUNNING"
+            return None
+
+        self._descent_site_attempts += 1
+        nav = self._nav.step_to(bb, (tx + 0.5, float(ty), tz + 0.5), tolerance=1.2)
+        if nav.status == "UNKNOWN":
+            return "UNKNOWN"
+        if nav.status == "OK":
+            self._descent_site_verified = True
+            self._descent_site_target = None
+            self._surface_anchor_saved = False
+            return "RUNNING" if bb.writes_this_tick >= 1 else None
+        if nav.status == "PROGRESSED":
+            return "RUNNING"
+        self._descent_site_target = None
+        self._descent_site_verified = True
+        return "RUNNING" if bb.writes_this_tick >= 1 else None
 
     def on_tick(self, bb: Blackboard) -> str:
         gather = self.catalogue.gathering.get(self.item)
@@ -1520,7 +1919,8 @@ class MineResourceTask(Task):
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, gather.min_pickaxe, 1))
 
         food_stock = sum(inv.get(name, 0) for name in FOOD_ITEMS if name != "rotten_flesh")
-        daylight = bb.dimension == "overworld" and int(bb.status.get("time_of_day", 1000)) % 24000 < 12000
+        tod = int(bb.status.get("time_of_day", 1000)) % 24000
+        daylight = bb.dimension == "overworld" and tod < 12000
         needs_surface_food = (self.item in _DEEP_OPPORTUNISTIC_ITEMS and daylight and bb.health <= 6
                               and bb.food < 18 and food_stock == 0)
         if needs_surface_food:
@@ -1528,9 +1928,10 @@ class MineResourceTask(Task):
             if is_underground(bb, self.ctx.gateway, min_surface_y=exit_y):
                 return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=exit_y))
 
-        # Stock two meals before a deep descent when animals are already near the entrance.
+        # Stock two meals before a deep descent when animals are already near the entrance (skip optional hunt near dusk).
         if (
             self.item in _DEEP_OPPORTUNISTIC_ITEMS and (fy >= 58 or needs_surface_food) and daylight
+            and (tod < 11500 or needs_surface_food)
             and time.monotonic() >= self._next_food_check and food_stock < 2
         ):
             recent = bb.get("last_pasture_search")
@@ -1650,9 +2051,43 @@ class MineResourceTask(Task):
         grav_clear_collect = (
             bb.inventory_counts.get("cobblestone", 0) + bb.inventory_counts.get("cobbled_deepslate", 0)
         ) < 8
+        if self._gravity_clear_cell is None and is_ug:
+            overhead_grav = self._detect_blocking_gravity(bb, fx, fy, fz)
+            if overhead_grav is not None:
+                self._gravity_clear_cell = overhead_grav
+                self._gravity_clear_next_cell = None
+                self._gravity_clear_top_y = fy + 2
+                self._gravity_clear_count = 0
+                self._gravity_wait_ticks = 0
         grav_res = self._handle_gravity_clear(bb, fx, fy, fz, set(gather.block_types), grav_clear_collect)
         if grav_res is not None:
             return grav_res
+        if (
+            is_ug
+            and inv.get("bucket", 0) >= 1
+            and inv.get("water_bucket", 0) < 1
+            and bb.writes_this_tick == 0
+            and self._steps_since_water_bucket_scan >= 6
+        ):
+            self._steps_since_water_bucket_scan = 0
+            wrows = self.ctx.gateway.scan_blocks(
+                bb.dimension, ["water"], radius=4, limit=4, properties={"level": 0}
+            )
+            for row in wrows:
+                wpos = row.get("pos")
+                wprops = row.get("properties") or {}
+                if not isinstance(wpos, (list, tuple)) or len(wpos) != 3:
+                    continue
+                if str(wprops.get("level", "0")) != "0":
+                    continue
+                wcell = (int(wpos[0]), int(wpos[1]), int(wpos[2]))
+                if self.ctx.gateway.unreachable.is_blocked(bb.dimension, wcell, "fluid_pickup"):
+                    continue
+                w_out = self._fluid.pickup_liquid(bb, wcell, from_current_stance=True)
+                if w_out.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if w_out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                    return "RUNNING"
         roof_res = self._try_cap_exposed_roof(bb, fx, fy, fz)
         if roof_res is not None:
             return roof_res
@@ -1835,6 +2270,12 @@ class MineResourceTask(Task):
                 if self._avoided_primary_shaft or self._shaft_candidate_idx > 0:
                     self._push_shaft_slot(db, bb, (fx, fy, fz))
 
+        # 2.6) Clean new descent site selection when opening a fresh shaft on surface
+        if fy >= 58 and not is_ug and not self._descent_site_verified and self.target_y <= 48:
+            site_res = self._select_clean_descent_site(bb, fx, fy, fz)
+            if site_res is not None:
+                return site_res
+
         gather_types = set(gather.block_types)
         clear_collect = (
             bb.inventory_counts.get("cobblestone", 0)
@@ -1850,6 +2291,10 @@ class MineResourceTask(Task):
         # Also survey from the normal mining band when there was no descent survey.
         if fy <= self.target_y and (self.item in _DEEP_OPPORTUNISTIC_ITEMS or self.item == "coal"):
             self._orient_tunnel_to_ore(bb, (fx, fy, fz), gather.block_types)
+
+        return_step = self._follow_ore_excursion_return(bb, (fx, fy, fz))
+        if return_step is not None:
+            return return_step
         depth = self.target_y
         if self._survey_ore is not None:
             vein_landing = self._survey_ore[1] + 1
@@ -1907,6 +2352,27 @@ class MineResourceTask(Task):
             if step_res is not None:
                 return step_res
 
+        # 4.5) Short guarded upward staircase bypass when cave/water seals both descending & horizontal dirs
+        if is_ug and not climb_to_vein and self._bypass_climb_steps < 4:
+            surface_y = nearby_surface_height(bb, self.ctx.gateway)
+            if fy < surface_y - 6:
+                for avoid_caves, allow_small in cave_modes:
+                    step_res = self._advance_tunnel_step(
+                        bb,
+                        fx,
+                        fy,
+                        fz,
+                        gather_types,
+                        clear_collect,
+                        descending=False,
+                        ascending=True,
+                        avoid_caves=avoid_caves,
+                        allow_small_cave=allow_small,
+                    )
+                    if step_res is not None:
+                        self._bypass_climb_steps += 1
+                        return step_res
+
         if self._try_alternate_vein(bb, (fx, fy, fz), gather.block_types):
             return "RUNNING"
         self._find_detour((fx, fy, fz))
@@ -1916,7 +2382,7 @@ class MineResourceTask(Task):
         if self._try_alternate_vein(bb, (fx, fy, fz), gather.block_types, exhausted=True):
             return "RUNNING"
         if is_ug:
-            # Final anti-deadlock escape only after detour & alternate vein have no cave-safe move.
+            # Never break through into large natural caverns or mob rooms as a fallback; allow small dry pockets only.
             if fy > depth or climb_to_vein:
                 step_res = self._advance_tunnel_step(
                     bb,
@@ -1927,7 +2393,8 @@ class MineResourceTask(Task):
                     clear_collect,
                     descending=not climb_to_vein,
                     ascending=climb_to_vein,
-                    avoid_caves=False,
+                    avoid_caves=True,
+                    allow_small_cave=True,
                 )
                 if step_res is not None:
                     return step_res
@@ -1939,7 +2406,8 @@ class MineResourceTask(Task):
                 gather_types,
                 clear_collect,
                 descending=False,
-                avoid_caves=False,
+                avoid_caves=True,
+                allow_small_cave=True,
             )
             if step_res is not None:
                 return step_res
@@ -1967,7 +2435,10 @@ def ensure_surface_descent_wood(
         return None
     inv = bb.inventory_counts
     wood_eq = wood_equivalents(inv)
-    if wood_eq >= req_wood:
+    tod = int(bb.status.get("time_of_day", 1000)) % 24000
+    # At dusk/night on the surface, descend once holding >= 8 logs (32 plank-eq) instead of lingering for 16-32 logs.
+    effective_req = min(req_wood, 32) if (bb.dimension == "overworld" and tod >= 11500) else req_wood
+    if wood_eq >= effective_req:
         if active_log_child:
             task._clear_child(bb)
         return None
@@ -1984,7 +2455,7 @@ def ensure_surface_descent_wood(
     log_name, has_nearby_logs = nearest_overworld_log(ctx, bb)
     if not has_nearby_logs:
         return None
-    need_logs = min(max(1, (req_wood - wood_eq + 3) // 4), len(rows))
+    need_logs = min(max(1, (effective_req - wood_eq + 3) // 4), len(rows))
     return task.run_child(
         bb,
         AcquireItemTask(ctx, catalogue, log_name, inv.get(log_name, 0) + need_logs),
@@ -2034,7 +2505,17 @@ def ensure_surface_portable_stations(
             owned_table is not None
             and dist3(bb.pos, (owned_table[0] + 0.5, owned_table[1] + 0.5, owned_table[2] + 0.5)) <= 12.0
         )
-        if near_table or _single_species_planks_ready():
+        # Do not preempt active furnace crafting to pick up the crafting_table it just placed.
+        crafting_furnace_with_table = (
+            need_furnace
+            and inv.get("furnace", 0) < 1
+            and near_table
+            and (
+                (active_station is not None and active_station.item == "furnace")
+                or int(inv.get("cobblestone", 0)) + int(inv.get("cobbled_deepslate", 0)) >= 8
+            )
+        )
+        if not crafting_furnace_with_table and (near_table or _single_species_planks_ready()):
             return task.run_child(bb, AcquireItemTask(ctx, catalogue, "crafting_table", 1))
 
     if need_furnace and inv.get("furnace", 0) < 1:

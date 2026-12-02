@@ -6,7 +6,7 @@ import time
 from typing import Optional, Sequence, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import HOSTILE_MOBS, dist3
+from v2.domain import HOSTILE_MOBS, WOOL_ITEMS, dist3
 from v2.primitives.base import PrimitiveContext
 from v2.primitives.combat import CombatPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
@@ -49,9 +49,16 @@ class GatherMobDropTask(Task):
         self._explore_steps = 0
         super().stop(bb)
 
+    def _has_target_wool_or_item(self, bb: Blackboard) -> bool:
+        if bb.inventory_counts.get(self.item, 0) >= self.count:
+            return True
+        if self.item == "white_wool":
+            return any(bb.inventory_counts.get(w, 0) >= self.count for w in WOOL_ITEMS)
+        return False
+
     def is_finished(self, bb: Blackboard) -> bool:
         child = self._active_child
-        return bb.inventory_counts.get(self.item, 0) >= self.count and not (
+        return self._has_target_wool_or_item(bb) and not (
             isinstance(child, AcquireItemTask) and child.item.endswith("_sword") and not child.is_finished(bb)
         )
 
@@ -108,7 +115,7 @@ class GatherMobDropTask(Task):
                 return self.run_child(bb, self._active_child)
             self._clear_child(bb)
 
-        if bb.inventory_counts.get(self.item, 0) >= self.count:
+        if self._has_target_wool_or_item(bb):
             return "COMPLETED"
         self._steps += 1
         if self._steps > self.max_steps:

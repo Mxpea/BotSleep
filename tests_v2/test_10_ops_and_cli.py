@@ -14,7 +14,7 @@ import yaml
 
 from integrations.ninjabrain import __main__ as ninjabrain_cli
 from integrations.ninjabrain import recovery as eye_recovery
-from scripts import botctl, multi_bot_runner
+from scripts import botctl, local_mc_ctl, multi_bot_runner
 from v2.kernel.journal import PendingTransactionJournal
 from v2.kernel.storage import UnifiedWorldDB
 
@@ -444,3 +444,104 @@ class TestOpsAndCliCutover(unittest.TestCase):
             finally:
                 client.close()
                 db.close()
+
+    def test_prepare_and_spread_rejects_under_min_dist_landing(self) -> None:
+        from unittest.mock import patch
+
+        class _FakeRcon:
+            def __init__(self, *_a, **_kw) -> None:
+                self.calls = []
+
+            def command(self, cmd: str) -> str:
+                self.calls.append(cmd)
+                if "locate biome" in cmd:
+                    if "positioned 0 80 0" in cmd:
+                        return "The nearest minecraft:forest is at [678, 70, 133]"
+                    return "The nearest minecraft:forest is at [2160, 70, -116]"
+                if cmd.startswith("spreadplayers "):
+                    return "Spread 1 player"
+                return "ok"
+
+            def disconnect(self) -> None:
+                return None
+
+        class _FakeClient:
+            seq_by_user = {}
+
+            def __init__(self, *_a, username: str = "", **_kw) -> None:
+                self.username = username
+
+            def login(self, **_kw):
+                return {"pos": [0.5, 70.0, 0.5]}
+
+            def get_status(self, **_kw):
+                cnt = self.seq_by_user.get(self.username, 0) + 1
+                self.seq_by_user[self.username] = cnt
+                if self.username == "SleepBot1":
+                    return {"result": {"pos": [0.5, 70.0, 0.5]}}
+                # First spreadplayers drifts inside 1500m, second lands outside 1500m
+                if cnt == 1:
+                    return {"result": {"pos": [1400.0, 72.0, 0.0]}}
+                return {"result": {"pos": [2100.0, 72.0, 0.0]}}
+
+            def save_session(self, *_a) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        base_cfg = yaml.safe_load((REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            lg = Path(td) / "logs"
+            entries = []
+            for idx in (1, 2):
+                cfg, sd, ld = multi_bot_runner.build_bot_config(
+                    base_cfg,
+                    index=idx,
+                    run_id="sp",
+                    api_base_url="http://127.0.0.1:18900/api/v1",
+                    runtime_root=rt,
+                    log_root=lg,
+                )
+                sd.mkdir(parents=True, exist_ok=True)
+                ld.mkdir(parents=True, exist_ok=True)
+                entries.append((idx, cfg, sd, ld))
+
+            with patch.object(multi_bot_runner, "RconManager", _FakeRcon), \
+                 patch.object(multi_bot_runner, "MinecraftAgentClient", _FakeClient), \
+                 patch.object(multi_bot_runner, "_verify_safe_spawn_spot", return_value=True), \
+                 patch.object(multi_bot_runner.time, "sleep", return_value=None):
+                multi_bot_runner._prepare_and_spread(
+                    entries,
+                    [(0, 0), (2000, 0)],
+                    spread=True,
+                    min_dist=1500.0,
+                    login_delay=0.0,
+                    run_id="sp",
+                )
+
+    def test_local_mc_ctl_classify_local_processes_isolation(self) -> None:
+        procs = [
+            {"pid": 100, "ppid": 1, "name": "python.exe", "cmd": r'E:\Program Save\VisualCode\BotSleep\.venv\Scripts\python.exe scripts\multi_bot_runner.py --count 9'},
+            {"pid": 101, "ppid": 100, "name": "python.exe", "cmd": r'E:\Program Save\VisualCode\BotSleep\.venv\Scripts\python.exe main.py --config E:\Program Save\VisualCode\BotSleep\runtime\r1\configs\bot_1.yaml'},
+            {"pid": 102, "ppid": 100, "name": "node.exe", "cmd": r'node src/index.js'},
+            {"pid": 103, "ppid": 102, "name": "node.exe", "cmd": r'node E:\Program Save\VisualCode\mc-agent-api\src\worker.js'},
+            {"pid": 104, "ppid": 1, "name": "java.exe", "cmd": r'"java.exe" -Xmx4G -jar server.jar --nogui'},
+            {"pid": 44580, "ppid": 1, "name": "java.exe", "cmd": r'java -jar target\quarkus-app\quarkus-run.jar'},
+            {"pid": 6588, "ppid": 1, "name": "java.exe", "cmd": r'"java.exe" -Dminecraft.client.jar=1.21.11-Fabric.jar net.fabricmc.loader.impl.launch.knot.KnotClient'},
+            {"pid": 9999, "ppid": 1, "name": "node.exe", "cmd": r'C:\Users\me\AppData\Local\Programs\Antigravity\server.js'},
+            {"pid": 8888, "ppid": 1, "name": "python.exe", "cmd": r'python other_tool.py'},
+        ]
+        got = local_mc_ctl.classify_local_processes(
+            procs,
+            {25565: [104], 25575: [104], 18900: [102]},
+            botsleep_dir=Path(r"E:\Program Save\VisualCode\BotSleep"),
+            server_dir=Path(r"E:\Program Save\VisualCode\minecraft-server"),
+            api_dir=Path(r"E:\Program Save\VisualCode\mc-agent-api"),
+            pid_file_pids=[104],
+        )
+        self.assertEqual(got["runners"], [100])
+        self.assertEqual(got["bots"], [101])
+        self.assertEqual(got["apis"], [102, 103])
+        self.assertEqual(got["servers"], [104])

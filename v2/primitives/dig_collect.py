@@ -30,6 +30,18 @@ _PROTECTED_DROP_WALL_BLOCKS = frozenset({
     "bedrock", "obsidian", "crafting_table", "furnace", "chest",
     "blast_furnace", "smoker", "nether_portal",
 })
+_DIAMOND_TIER_BLOCKS = frozenset({"obsidian", "crying_obsidian", "ancient_debris"})
+_IRON_TIER_BLOCKS = frozenset({
+    "diamond_ore", "deepslate_diamond_ore",
+    "gold_ore", "deepslate_gold_ore",
+    "redstone_ore", "deepslate_redstone_ore",
+    "emerald_ore", "deepslate_emerald_ore",
+})
+_STONE_TIER_BLOCKS = frozenset({
+    "iron_ore", "deepslate_iron_ore",
+    "lapis_ore", "deepslate_lapis_ore",
+    "copper_ore", "deepslate_copper_ore",
+})
 
 
 class DigCollectPrimitive:
@@ -77,6 +89,17 @@ class DigCollectPrimitive:
 
     def _extract_item_drops(self, bb: Blackboard, requested: Optional[str] = None) -> List[Tuple[float, Tuple[float, float, float], str]]:
         drops: List[Tuple[float, Tuple[float, float, float], str]] = []
+        skip_drop_zones: List[Coord3] = []
+        if requested is None:
+            raw_zones = bb.get("declutter_drop_zones")
+            if isinstance(raw_zones, list):
+                now_m = time.monotonic()
+                skip_drop_zones = [
+                    (int(z[1][0]), int(z[1][1]), int(z[1][2]))
+                    for z in raw_zones
+                    if isinstance(z, (list, tuple)) and len(z) == 3 and z[0] == bb.dimension
+                    and isinstance(z[1], (list, tuple)) and len(z[1]) == 3 and float(z[2]) > now_m
+                ]
         for ent in bb.entities:
             if not isinstance(ent, dict) or not self._is_item_entity(ent):
                 continue
@@ -94,6 +117,11 @@ class DigCollectPrimitive:
                 continue
             if requested is None:
                 if not (self.DROP_PICKUP_MIN_DIST < d <= self.DROP_PICKUP_MAX_DIST):
+                    continue
+                if skip_drop_zones and any(
+                    dist3(epos, (zp[0] + 0.5, zp[1] + 0.5, zp[2] + 0.5)) <= 2.2
+                    for zp in skip_drop_zones
+                ):
                     continue
                 if self.ctx.gateway.unreachable.is_edge_blocked(bb.dimension, block_coord(bb.pos), block_coord(epos)):
                     continue
@@ -332,6 +360,18 @@ class DigCollectPrimitive:
             or "deepslate" in name
         )
 
+    @classmethod
+    def _required_pickaxe_tier(cls, name: str) -> Optional[str]:
+        if name in _DIAMOND_TIER_BLOCKS:
+            return "diamond_pickaxe"
+        if name in _IRON_TIER_BLOCKS:
+            return "iron_pickaxe"
+        if name in _STONE_TIER_BLOCKS:
+            return "stone_pickaxe"
+        if cls._is_hard_rock_block(name):
+            return "wooden_pickaxe"
+        return None
+
     def dig_block(self, bb: Blackboard, pos: Coord3, *, collect: bool = True, allow_barehand_escape: bool = False) -> ActionOutcome:
         """Approach if out of dig reach (with two-tier close-approach for collect=True), otherwise dig ONE block."""
         target = (int(pos[0]), int(pos[1]), int(pos[2]))
@@ -346,17 +386,20 @@ class DigCollectPrimitive:
         ore = self.ctx.gateway.peek_block(bb.dimension, target)
         inv_known = bool(bb.inventory_counts) or (isinstance(bb.inventory, dict) and "items" in bb.inventory)
         has_any_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
-        if not allow_barehand_escape and inv_known and not has_any_pick:
-            if ore is None:
+        if not allow_barehand_escape and inv_known:
+            if ore is None and (not has_any_pick or eye_dist <= 4.4):
                 ore = self.ctx.gateway.get_block(bb.dimension, target, allow_fetch=True)
-            if ore is not None and self._is_hard_rock_block(ore.name):
-                bb.last_failure_reason = "dig:no_proper_tool"
-                return ActionOutcome(
-                    "FAILED_LOCAL",
-                    "dig",
-                    reason="no_proper_tool",
-                    details={"pos": list(target), "block": ore.name},
-                )
+            req_tier = self._required_pickaxe_tier(ore.name) if ore is not None else None
+            if req_tier is not None:
+                req_idx = PICKAXE_TIERS.index(req_tier)
+                if not any(bb.inventory_counts.get(t, 0) > 0 for t in PICKAXE_TIERS[: req_idx + 1]):
+                    bb.last_failure_reason = "dig:no_proper_tool"
+                    return ActionOutcome(
+                        "FAILED_LOCAL",
+                        "dig",
+                        reason="no_proper_tool",
+                        details={"pos": list(target), "block": ore.name, "required": req_tier},
+                    )
         if (collect and ore is not None and ore.name.endswith("_ore") and
                 (bb.status.get("submerged") or (bb.status.get("in_water") and bb.status.get("on_ground") is False))
                 and time.monotonic() >= float(bb.get("mining_shore_cooldown_until") or 0.0)):
