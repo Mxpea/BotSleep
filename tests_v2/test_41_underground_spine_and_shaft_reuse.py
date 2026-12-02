@@ -308,6 +308,84 @@ class TestUndergroundSpineAndShaftReuse(unittest.TestCase):
         self.assertEqual(out_esc.status, "OK")
         self.assertEqual(len([w for w in sim.write_calls if w[0] == "dig"]), 2)
 
+    def test_acquire_y54_hillside_hysteresis_retains_return_to_surface(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 52.0, 0.5))
+        sim.fill(-4, 50, -4, 4, 81, 4, "stone")
+        sim.fill(0, 52, 0, 0, 55, 0, "air")
+        sim.give("oak_planks", 1)
+        sim.give("stick", 4)
+        _db, client, gw, journal = self._make_env(sim, "HillsideHysteresisBot")
+        ctx = PrimitiveContext(gw, journal)
+        cat = TaskCatalogue()
+
+        bb = Blackboard()
+        bb.begin_tick()
+        bb.status = client.get_status()["result"]
+        bb.inventory = {"items": [{"name": "oak_planks", "count": 1}, {"name": "stick", "count": 4}]}
+        bb.inventory_counts = dict(sim.inventory_counts)
+        bb.set("last_surface_anchor", (0, 82, 0), writer="test")
+
+        task = AcquireItemTask(ctx, cat, "diamond", 1)
+        with patch.object(ReturnToSurfaceTask, "on_tick", return_value=Status.RUNNING):
+            st1 = task.on_tick(bb)
+        self.assertEqual(st1, Status.RUNNING)
+        self.assertIsInstance(task._active_child, ReturnToSurfaceTask)
+        self.assertEqual(task._active_child.target_y, 82)
+
+        # Unstuck bumps bot from Y=52 to Y=54 inside the Y=82 hillside: child must stay active.
+        sim.pos = (0.5, 54.0, 0.5)
+        bb.begin_tick()
+        bb.status = client.get_status()["result"]
+        bb.inventory = {"items": [{"name": "oak_planks", "count": 1}, {"name": "stick", "count": 4}]}
+        bb.inventory_counts = dict(sim.inventory_counts)
+        with patch.object(ReturnToSurfaceTask, "on_tick", return_value=Status.RUNNING):
+            st2 = task.on_tick(bb)
+        self.assertEqual(st2, Status.RUNNING)
+        self.assertIsInstance(task._active_child, ReturnToSurfaceTask)
+        self.assertEqual(task._active_child.target_y, 82)
+
+        # Fresh AcquireItemTask starting at Y=54 under the hillside roof must escalate immediately.
+        fresh = AcquireItemTask(ctx, cat, "diamond", 1)
+        with patch.object(ReturnToSurfaceTask, "on_tick", return_value=Status.RUNNING):
+            st3 = fresh.on_tick(bb)
+        self.assertEqual(st3, Status.RUNNING)
+        self.assertIsInstance(fresh._active_child, ReturnToSurfaceTask)
+        self.assertEqual(fresh._active_child.target_y, 82)
+
+    def test_return_to_surface_open_or_soft_skips_barehand_stone_dig(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 58.0, 0.5))
+        sim.fill(-3, 57, -3, 3, 62, 3, "stone")
+        sim.fill(0, 58, 0, 0, 59, 0, "air")
+        sim.set_block(0, 58, 1, "dirt")
+        sim.set_block(0, 59, 1, "dirt")
+        sim.set_block(0, 60, 1, "air")
+        sim.set_block(0, 61, 1, "air")
+        sim.set_block(0, 62, 1, "air")
+        _db, client, gw, journal = self._make_env(sim, "SoftOverStoneBot")
+        ctx = PrimitiveContext(gw, journal)
+
+        bb = Blackboard()
+        bb.begin_tick()
+        bb.status = client.get_status()["result"]
+        bb.inventory = {"items": []}
+        bb.inventory_counts = {}
+
+        ret = ReturnToSurfaceTask(ctx, target_y=62)
+        for _ in range(4):
+            bb.begin_tick()
+            bb.status = client.get_status()["result"]
+            st = ret.on_tick(bb)
+            if st == Status.SUCCESS:
+                break
+        dig_targets = [
+            (int(w[1]["x"]), int(w[1]["y"]), int(w[1]["z"]))
+            for w in sim.write_calls
+            if w[0] == "dig" and isinstance(w[1], dict) and "x" in w[1]
+        ]
+        self.assertNotIn((1, 58, 0), dig_targets)
+        self.assertNotIn((1, 59, 0), dig_targets)
+        self.assertEqual(int(bb.get("surface_no_pick_hard_digs", 0) or 0), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1477,11 +1477,11 @@ class AcquireItemTask(Task):
                     return self._pickup_table_at(bb, owned_table, return_on_ok="RUNNING")
         self._reentry_checked = True
 
-        # 0) Underground tool/wood safety guard (fy < 54): craft replacement pick in place or return to surface
+        # 0) Underground tool/wood safety guard (fy < 54 or still beneath a hillside ceiling):
+        #    craft replacement pick in place or mount/keep ReturnToSurfaceTask without re-descending.
         fy = block_coord(bb.pos)[1]
         if (
             bb.dimension == "overworld"
-            and fy < 54
             and self.item not in PICKAXE_TIERS
             and self.item not in OVERWORLD_LOG_TYPES
             and "return_to_surface" not in getattr(bb, "_active_task_stack", ())

@@ -316,7 +316,16 @@ def check_underground_tool_and_wood_guard(
     craft_pick_fn: Optional[Callable[[Blackboard, str], Optional[str]]] = None,
 ) -> Optional[str]:
     """Enforce cross-task underground low-wood abort and depth-scaled pickaxe return margin."""
-    if bb.dimension != "overworld" or fy >= 54:
+    if bb.dimension != "overworld":
+        if bb.get("underground_low_wood"):
+            bb.set("underground_low_wood", False, writer=task.name)
+        return None
+    surface_y = max(62, nearby_surface_height(bb, ctx.gateway))
+    still_underground = fy < 54 or (
+        fy < surface_y
+        and is_underground(bb, ctx.gateway, min_surface_y=min(surface_y, fy + 8))
+    )
+    if not still_underground:
         if bb.get("underground_low_wood"):
             bb.set("underground_low_wood", False, writer=task.name)
         return None
@@ -338,7 +347,6 @@ def check_underground_tool_and_wood_guard(
         if craft_pick_fn is not None
         else select_in_place_replacement_pickaxe(bb, ctx, min_tier)
     )
-    surface_y = max(62, nearby_surface_height(bb, ctx.gateway))
     explicit_dur = has_explicit_pickaxe_durability(bb, min_tier)
 
     if not has_wood:
@@ -1071,6 +1079,9 @@ class ReturnToSurfaceTask(Task):
                             replacement = self._craft_escape_pick(bb)
                             if replacement is not None:
                                 return replacement
+                            if open_or_soft_available and not sealed_underground_no_pick:
+                                blocked = True
+                                break
                             if sealed_underground_no_pick:
                                 if (
                                     self._sealed_barehand_level_digs >= self.SEALED_BAREHAND_DIGS_PER_LEVEL
@@ -1083,11 +1094,16 @@ class ReturnToSurfaceTask(Task):
                                 bb.set("surface_no_pick_origin", bb.pos, writer="surface")
                                 bb.last_failure_reason = "surface_escape:no_pickaxe"
                                 return "NEEDS_AI"
+                        allow_escape = bool(
+                            not is_soft_or_wood
+                            and not has_pick
+                            and (sealed_underground_no_pick or (not open_or_soft_available and hard_digs < 2))
+                        )
                         d_out = self._dig.dig_block(
                             bb,
                             cell,
                             collect=False,
-                            allow_barehand_escape=bool(not is_soft_or_wood and not has_pick),
+                            allow_barehand_escape=allow_escape,
                         )
                         if not is_soft_or_wood and not has_pick and d_out.status == "OK":
                             if sealed_underground_no_pick:
