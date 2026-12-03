@@ -200,7 +200,7 @@ class VirtualMcApiServer:
         properties: Optional[Dict[str, Any]] = None,
     ) -> None:
         key = (int(x), int(y), int(z))
-        if name in AIR_BLOCKS:
+        if name == "air":
             self.blocks.pop(key, None)
             return
         props = dict(properties or {})
@@ -457,7 +457,7 @@ class VirtualMcApiServer:
 
             readonly_eps = {
                 "status", "inventory", "find_blocks", "get_entities",
-                "events", "advancements", "get_block", "stop", "connect", "disconnect",
+                "events", "advancements", "get_block", "get_section", "stop", "connect", "disconnect",
             }
             if ep in readonly_eps:
                 self.read_calls.append((ep, dict(payload or params)))
@@ -544,6 +544,58 @@ class VirtualMcApiServer:
                 "diggable": name not in AIR_BLOCKS | LIQUID_BLOCKS | {"bedrock"},
                 "hardness": 0.0 if name in AIR_BLOCKS else 1.5,
                 "harvest_tool_ok": True,
+            }
+
+        if ep == "get_section":
+            if all(k in payload for k in ("cx", "cy", "cz")):
+                scx, scy, scz = int(payload["cx"]), int(payload["cy"]), int(payload["cz"])
+            else:
+                raw_pos = payload.get("pos") or self.pos
+                scx = int(math.floor(float(raw_pos[0]))) >> 4
+                scy = int(math.floor(float(raw_pos[1]))) >> 4
+                scz = int(math.floor(float(raw_pos[2]))) >> 4
+            ox, oy, oz = scx * 16, scy * 16, scz * 16
+            if math.hypot((ox + 8) - self.pos[0], (oz + 8) - self.pos[2]) > self.loaded_radius + 16:
+                raise SimAPIError("not_loaded", "section not loaded")
+            palette: List[str] = ["occluded"]
+            pal_idx: Dict[str, int] = {"occluded": 0}
+            flat: List[int] = []
+            for dy in range(16):
+                for dz in range(16):
+                    for dx in range(16):
+                        bx, by, bz = ox + dx, oy + dy, oz + dz
+                        bname = self.block_name(bx, by, bz)
+                        vis = bname if (bname in TRANSPARENT_FOR_EXPOSURE or self._is_exposed(bx, by, bz)) else "occluded"
+                        idx = pal_idx.get(vis)
+                        if idx is None:
+                            idx = len(palette)
+                            palette.append(vis)
+                            pal_idx[vis] = idx
+                        flat.append(idx)
+            encoding = str(payload.get("encoding") or "rle")
+            if encoding == "flat":
+                data: Any = flat
+            else:
+                runs: List[List[int]] = []
+                cur = flat[0]
+                run_len = 1
+                for idx in flat[1:]:
+                    if idx == cur:
+                        run_len += 1
+                    else:
+                        runs.append([cur, run_len])
+                        cur = idx
+                        run_len = 1
+                runs.append([cur, run_len])
+                data = runs
+            return {
+                "section": [scx, scy, scz],
+                "origin": [ox, oy, oz],
+                "size": [16, 16, 16],
+                "order": "yzx",
+                "encoding": encoding,
+                "palette": palette,
+                "data": data,
             }
 
         if ep == "find_blocks":
@@ -653,6 +705,15 @@ class VirtualMcApiServer:
             return {"arrived": True, "pos": [round(c, 1) for c in self.pos]}
 
         if ep == "dig":
+            tool_opt = payload.get("tool")
+            if tool_opt is not None and tool_opt not in {"auto", "hand"}:
+                if self.inventory_counts.get(str(tool_opt), 0) < 1:
+                    raise SimAPIError("missing_item", f"missing {tool_opt}")
+                used_tool = str(tool_opt)
+            elif tool_opt == "hand":
+                used_tool = "hand"
+            else:
+                used_tool = self.held_item or "stone_pickaxe"
             bx, by, bz = int(math.floor(payload["x"])), int(math.floor(payload["y"])), int(math.floor(payload["z"]))
             name = self.block_name(bx, by, bz)
             if name in AIR_BLOCKS:
@@ -688,6 +749,12 @@ class VirtualMcApiServer:
             if payload.get("collect", True) and drop:
                 self.give(drop, 1)
                 self.push_event("pickup", item=drop, count=1)
+            return {
+                "dug": name,
+                "dig_ms": 200,
+                "tool": used_tool,
+                "gained": {drop: 1} if (payload.get("collect", True) and drop) else {},
+            }
             return {"dug": name, "pos": [bx, by, bz], "dropped": drop or None}
 
         if ep == "place":

@@ -1,11 +1,11 @@
 # 配置、客户端、生存、赛事与监控验证
 
-## 暂存待解决上游问题（2026-12-02）
+## 暂存待解决上游问题（已于 2026-12-03 跟进解决）
 
-- **挖掘普通石头/深板岩优先使用石镐保留铁镐（上游 `mc-agent-api` `POST /dig` 限制）**：
+- **挖掘普通石头/深板岩优先使用石镐保留铁镐（上游 `mc-agent-api` `703cf97` 已支持）**：
   - 现象：在本地 9-Bot 56 分钟实测（[`logs/local_9b_14400s_20261202_180213`](../logs/local_9b_14400s_20261202_180213)）中，服务端 `BLOCK_BREAK` 统计显示普通石头 `2,675/6,117` 格（44%）及深板岩 `680/788` 格（86%）消耗了 `iron_pickaxe`（累计 `3,355` 格，约浪费 13.4 把铁镐耐久）。
-  - 根因：上游 [`mc-agent-api/src/session.js`](../../mc-agent-api/src/session.js) 的 `/dig` 端点在执行挖掘前会无条件调用 `bot.pathfinder.bestHarvestTool(block)` 并强制切换主手为最快工具，即使 Python 侧预先 `equip("stone_pickaxe")` 也会被覆写。
-  - 状态：**已向赛事组反馈上游需求**（建议 `/dig` 增加可选 `tool` / `keep_held` 参数以保留已有可用工具）；遵守红线不修改 `mc-agent-api` 本地源码，待上游支持后再于 `BotSleep` 接入石头/深板岩优先石镐策略。
+  - 根因：上游 [`mc-agent-api/src/session.js`](../../mc-agent-api/src/session.js) 原 `/dig` 端点会无条件调用最快工具选择并覆写主手；上游已于 `703cf97` 新增显式 `tool` 参数（`auto`/`hand`/物品名），并于 `19d9478` 新增 `/get_section` 16x16x16 区块段查询端点。
+  - 状态：**已完成适配**：`BotSleep` 通过 `v2/domain.py` `select_dig_tool_for_block` 在所有岩石挖掘路径显式指定 `stone_pickaxe` 挖石头/深板岩/铁/铜/煤/青金石、保留 `iron_pickaxe` 挖金/钻石/红石/绿宝石、使用 `diamond_pickaxe` 挖黑曜石；并通过 `VirtualWorldGateway.get_section_blocks` / `section_block_name` / `has_cave_below_column` 接入 `/get_section` 增强地下 `cave_air` 洞穴判定。
 
 ## dev-ink-v2 分支评审回归（2026-11-29）
 

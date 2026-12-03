@@ -26,6 +26,7 @@ from v2.domain import (
     dist2_xz,
     dist3,
     pick_best_item,
+    select_dig_tool_for_block,
 )
 
 _HARD_ROCK_NO_PICK_BLOCKS = frozenset({
@@ -713,14 +714,18 @@ class MultiHopNavigator:
             return NavOutcome("PROGRESSED", action_taken="control", reason=reason, details={"to": list(step.stand_after)})
 
         if step.action == "dig":
+            dig_ent = self.gateway.peek_block(dim, step.target)
             if no_pickaxe:
-                dig_ent = self.gateway.peek_block(dim, step.target)
                 if dig_ent is not None and dig_ent.name in _HARD_ROCK_NO_PICK_BLOCKS:
                     self.gateway.unreachable.record_failure(dim, step.target, "dig", "no_pickaxe_for_stone")
                     return NavOutcome("BLOCKED", action_taken="none", reason="no_pickaxe_for_stone", details={"pos": list(step.target)})
+            dig_tool = select_dig_tool_for_block(dig_ent.name if dig_ent is not None else None, inv)
+            dig_payload: Dict[str, Any] = {"pos": list(step.target)}
+            if dig_tool is not None:
+                dig_payload["tool"] = dig_tool
             res, err_out = self._run_write(
-                "dig", {"pos": list(step.target)}, dim, cur_p,
-                lambda: self.client.dig(list(step.target), collect=True),
+                "dig", dig_payload, dim, cur_p,
+                lambda _dt=dig_tool: self.client.dig(list(step.target), collect=True, tool=_dt),
                 unknown_center=step.target,
             )
             if err_out is not None:

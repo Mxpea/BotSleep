@@ -36,6 +36,7 @@ from v2.domain import (
     dist2_xz,
     dist3,
     pick_best_item,
+    select_dig_tool_for_block,
 )
 from v2.gateway.surface_swim import SurfaceSwimExecutor
 from v2.gateway.world_proxy import VirtualWorldGateway
@@ -357,10 +358,15 @@ class LocalRecoveryBranch(Node):
 
         if self._declutter_stage == "dig1":
             p1 = (cx, fy - 1, cz)
+            p1_ent = self.gateway.peek_block(bb.dimension, p1)
+            t1 = select_dig_tool_for_block(p1_ent.name if p1_ent is not None else None, bb.inventory_counts)
+            pl1: Dict[str, Any] = {"pos": list(p1), "collect": False}
+            if t1 is not None:
+                pl1["tool"] = t1
             bb.last_action_outcome = "recovery_declutter_dig_pit"
             res = self._write_action(
-                bb, "dig", {"pos": list(p1), "collect": False},
-                lambda _c=p1: self.gateway.client.dig(list(_c), collect=False),
+                bb, "dig", pl1,
+                lambda _c=p1, _t=t1: self.gateway.client.dig(list(_c), collect=False, tool=_t),
             )
             if res == Status.RUNNING and not bb.get("pending_frozen"):
                 self.gateway.write_through_dig(bb.dimension, p1)
@@ -373,10 +379,15 @@ class LocalRecoveryBranch(Node):
 
         if self._declutter_stage == "dig2":
             p2 = (cx, fy - 2, cz)
+            p2_ent = self.gateway.peek_block(bb.dimension, p2)
+            t2 = select_dig_tool_for_block(p2_ent.name if p2_ent is not None else None, bb.inventory_counts)
+            pl2: Dict[str, Any] = {"pos": list(p2), "collect": False}
+            if t2 is not None:
+                pl2["tool"] = t2
             bb.last_action_outcome = "recovery_declutter_dig_pit"
             res = self._write_action(
-                bb, "dig", {"pos": list(p2), "collect": False},
-                lambda _c=p2: self.gateway.client.dig(list(_c), collect=False),
+                bb, "dig", pl2,
+                lambda _c=p2, _t=t2: self.gateway.client.dig(list(_c), collect=False, tool=_t),
             )
             if res == Status.RUNNING and not bb.get("pending_frozen"):
                 self.gateway.write_through_dig(bb.dimension, p2)
@@ -572,9 +583,14 @@ class LocalRecoveryBranch(Node):
 
     def _dig_swim_cell(self, bb: Blackboard, c: Coord3, outcome: str) -> Status:
         bb.last_action_outcome = outcome
+        ent = self.gateway.peek_block(bb.dimension, c)
+        dig_tool = select_dig_tool_for_block(ent.name if ent is not None else None, bb.inventory_counts)
+        payload: Dict[str, Any] = {"pos": list(c), "collect": False}
+        if dig_tool is not None:
+            payload["tool"] = dig_tool
         res_status = self._write_action(
-            bb, "dig", {"pos": list(c), "collect": False},
-            lambda _c=c: self.gateway.client.dig(list(_c), collect=False),
+            bb, "dig", payload,
+            lambda _c=c, _t=dig_tool: self.gateway.client.dig(list(_c), collect=False, tool=_t),
         )
         if res_status == Status.RUNNING and not bb.get("pending_frozen"):
             self.gateway.write_through_dig(bb.dimension, c)
@@ -838,8 +854,15 @@ class LocalRecoveryBranch(Node):
             if target.name in STABLE_ROCK_BLOCKS:
                 if not any(bb.inventory_counts.get(pick) for pick in PICKAXE_TIERS):
                     continue
+                dig_tool = select_dig_tool_for_block(target.name, bb.inventory_counts)
+                payload: Dict[str, Any] = {"pos": list(pos), "collect": True}
+                if dig_tool is not None:
+                    payload["tool"] = dig_tool
                 bb.last_action_outcome = "shelter_cut_workbench_space"
-                res = self._write_action(bb, "dig", {"pos": list(pos), "collect": True}, lambda: self.gateway.client.dig(pos))
+                res = self._write_action(
+                    bb, "dig", payload,
+                    lambda _p=pos, _t=dig_tool: self.gateway.client.dig(_p, tool=_t),
+                )
                 if res == Status.RUNNING and not bb.get("pending_frozen"):
                     self.gateway.write_through_dig(bb.dimension, pos)
                     return

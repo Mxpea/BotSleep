@@ -151,6 +151,57 @@ def _surface_ore_safe_from_cave(ctx: PrimitiveContext, bb: Blackboard, cell: Coo
     return True
 
 
+def _underground_block_safe_from_cave(
+    ctx: PrimitiveContext,
+    bb: Blackboard,
+    cell: Coord3,
+    *,
+    hostile_radius: float = 14.0,
+) -> bool:
+    """Reject underground ore/gravel scans exposed to natural cave_air, open caverns, or nearby hostiles."""
+    if not _ore_neighbors_safe(ctx, bb, cell):
+        return False
+    cx, cy, cz = cell
+    center = (cx + 0.5, cy + 0.5, cz + 0.5)
+    for ent in bb.entities:
+        if not isinstance(ent, dict):
+            continue
+        if str(ent.get("name") or "") not in HOSTILE_MOBS and str(ent.get("type") or "") != "hostile":
+            continue
+        epos = ent.get("pos")
+        if isinstance(epos, (list, tuple)) and len(epos) == 3:
+            if abs(float(epos[1]) - cy) <= 6.0 and dist3(center, epos) <= hostile_radius:
+                return False
+    nbs = [(cx + 1, cy, cz), (cx - 1, cy, cz), (cx, cy + 1, cz), (cx, cy - 1, cz), (cx, cy, cz + 1), (cx, cy, cz - 1)]
+    nb_map = ctx.gateway.prefetch_blocks(bb.dimension, nbs, max_age=3.0)
+    for c in nbs:
+        ent = nb_map.get(c)
+        if ent is not None and ent.name == "cave_air":
+            return False
+    air_nbs = [c for c in nbs if (e := nb_map.get(c)) is not None and e.name in AIR_BLOCKS]
+    if not air_nbs:
+        return True
+    probe: List[Coord3] = []
+    for ax, ay, az in air_nbs[:2]:
+        for dy in range(1, 7):
+            probe.append((ax, ay + dy, az))
+        for ox, oz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            probe.append((ax + ox, ay, az + oz))
+    fetched = ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=3.0)
+    for ax, ay, az in air_nbs[:2]:
+        has_rock_roof = any(
+            (e := fetched.get((ax, ay + dy, az))) is not None and e.name not in (AIR_BLOCKS | LEAF_BLOCKS | NON_SOLID_BLOCKS)
+            for dy in range(1, 7)
+        )
+        air_surround = sum(
+            1 for ox, oz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            if (e := fetched.get((ax + ox, ay, az + oz))) is not None and e.name in AIR_BLOCKS
+        )
+        if has_rock_roof and air_surround >= 2:
+            return False
+    return True
+
+
 def _is_valid_trunk_ground(name: Optional[str]) -> bool:
     if name is None or name in (AIR_BLOCKS | LEAF_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS | NON_SOLID_BLOCKS):
         return False
@@ -1663,7 +1714,7 @@ class AcquireItemTask(Task):
                 and self.item not in {"obsidian", "cobblestone", "cobbled_deepslate"}
                 and bb.pos[1] >= 54.0
             )
-            if underground_ore:
+            if underground_ore or mining_gravel:
                 gather_radius = 6
                 max_dy: Optional[float] = 2.0
             elif surface_ore:
@@ -1679,7 +1730,10 @@ class AcquireItemTask(Task):
             if surface_ore or (self.item in {"cobblestone", "cobbled_deepslate"} and bb.pos[1] >= 54.0):
                 def ore_filter(c: Coord3) -> bool:
                     return _surface_ore_safe_from_cave(self.ctx, bb, c)
-            elif mining_gravel or (gather.preferred_y is not None and self.item != "obsidian"):
+            elif mining_gravel or underground_ore:
+                def ore_filter(c: Coord3) -> bool:
+                    return _underground_block_safe_from_cave(self.ctx, bb, c)
+            elif gather.preferred_y is not None and self.item != "obsidian":
                 def ore_filter(c: Coord3) -> bool:
                     return _ore_neighbors_safe(self.ctx, bb, c)
             out = self._dig.dig_nearest_of_types(

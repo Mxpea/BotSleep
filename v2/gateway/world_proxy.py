@@ -23,6 +23,7 @@ from v2.domain import (
     AIR_BLOCKS,
     Coord3,
     GRAVITY_BLOCKS,
+    HAZARD_BLOCKS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     SOFT_OCCLUDERS,
@@ -102,6 +103,8 @@ class VirtualWorldGateway:
         self.db = db
         self.unreachable = unreachable or BlockUnreachableTracker(db=db)
         self._voxels: Dict[Tuple[str, Coord3], VoxelEntry] = {}
+        self._sections: Dict[Tuple[str, Coord3], Tuple[float, List[str], List[int]]] = {}
+        self._section_supported: bool = True
         self.cache_hits = 0
         self.cache_misses = 0
 
@@ -163,14 +166,18 @@ class VirtualWorldGateway:
 
     def write_through_dig(self, dimension: str, coord: Coord3) -> None:
         """Confirmed dig sets the target voxel to air and flags blocks directly above for gravity re-check."""
-        self.put_voxel(dimension, coord, "air", source="EXACT")
-        above = (coord[0], coord[1] + 1, coord[2])
+        c = (int(coord[0]), int(coord[1]), int(coord[2]))
+        self.put_voxel(dimension, c, "air", source="EXACT")
+        self._sections.pop((dimension, (c[0] >> 4, c[1] >> 4, c[2] >> 4)), None)
+        above = (c[0], c[1] + 1, c[2])
         entry = self._voxels.get((dimension, above))
         if entry is not None and entry.name in GRAVITY_BLOCKS:
             entry.must_reverify = True
 
     def write_through_place(self, dimension: str, coord: Coord3, block_name: str) -> None:
-        self.put_voxel(dimension, coord, block_name, source="EXACT")
+        c = (int(coord[0]), int(coord[1]), int(coord[2]))
+        self.put_voxel(dimension, c, block_name, source="EXACT")
+        self._sections.pop((dimension, (c[0] >> 4, c[1] >> 4, c[2] >> 4)), None)
 
     def invalidate_unknown_radius(self, dimension: str, center: Coord3, radius: int = 1) -> None:
         """Invalidate 3x3x3 neighborhood when a write returns action_state=unknown."""
@@ -242,6 +249,92 @@ class VirtualWorldGateway:
             now=time.monotonic(),
         )
         return self._voxels.get((dimension, c))
+
+    def get_section_blocks(
+        self,
+        dimension: str,
+        section_coord: Coord3,
+        *,
+        max_age: float = 3.0,
+    ) -> Optional[Tuple[List[str], List[int]]]:
+        """Fetch & decode one 16x16x16 anti-X-ray section via /get_section without polluting _voxels."""
+        if not self._section_supported or not hasattr(self.client, "get_section"):
+            return None
+        sc = (int(section_coord[0]), int(section_coord[1]), int(section_coord[2]))
+        key = (dimension, sc)
+        now = time.monotonic()
+        cached = self._sections.get(key)
+        if cached is not None and (now - cached[0]) <= float(max_age):
+            return cached[1], cached[2]
+        try:
+            env = self.client.get_section(cx=sc[0], cy=sc[1], cz=sc[2], encoding="rle")
+        except APIError as err:
+            if err.code in {"not_found", "unknown_endpoint", "unsupported", "method_not_allowed"} or getattr(err, "status_code", None) == 404:
+                self._section_supported = False
+                return None
+            if err.code in {"not_loaded", "out_of_range", "rate_limited", "bad_args"}:
+                return None
+            raise
+        res = env.get("result") if isinstance(env, dict) else None
+        if not isinstance(res, dict):
+            return None
+        palette = res.get("palette")
+        data = res.get("data")
+        if not isinstance(palette, list) or not isinstance(data, list):
+            return None
+        enc = str(res.get("encoding") or "rle")
+        if enc == "flat" and len(data) == 4096:
+            flat = [int(v) for v in data]
+        else:
+            flat = []
+            for run in data:
+                if not isinstance(run, (list, tuple)) or len(run) != 2:
+                    return None
+                pidx, rlen = int(run[0]), int(run[1])
+                if rlen > 0:
+                    flat.extend([pidx] * rlen)
+            if len(flat) != 4096:
+                return None
+        pal = [str(p) for p in palette]
+        if len(self._sections) >= 48:
+            self._sections.clear()
+        self._sections[key] = (time.monotonic(), pal, flat)
+        return pal, flat
+
+    def section_block_name(self, dimension: str, coord: Coord3, *, max_age: float = 3.0) -> Optional[str]:
+        """Return block name (or 'occluded') from /get_section for coord, or None if unavailable."""
+        bx, by, bz = int(coord[0]), int(coord[1]), int(coord[2])
+        sec = self.get_section_blocks(dimension, (bx >> 4, by >> 4, bz >> 4), max_age=max_age)
+        if sec is None:
+            return None
+        palette, flat = sec
+        idx = ((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15)
+        pidx = flat[idx]
+        if 0 <= pidx < len(palette):
+            return palette[pidx]
+        return None
+
+    def has_cave_below_column(self, dimension: str, sx: int, sy: int, sz: int, *, depth: int = 16) -> Optional[bool]:
+        """Use /get_section to detect cave_air, liquids, or shallow enclosed voids below (sx, sy, sz)."""
+        if not self._section_supported or not hasattr(self.client, "get_section"):
+            return None
+        air_below_count = 0
+        any_fetched = False
+        shallow_min_y = int(sy) - min(int(depth), 10)
+        for y in range(int(sy) - int(depth), int(sy) - 1):
+            for ox in (-1, 0, 1):
+                for oz in (-1, 0, 1):
+                    name = self.section_block_name(dimension, (sx + ox, y, sz + oz), max_age=5.0)
+                    if name is None:
+                        continue
+                    any_fetched = True
+                    if name == "cave_air" or name in (LIQUID_BLOCKS | HAZARD_BLOCKS):
+                        return True
+                    if shallow_min_y <= y <= sy - 3 and name in AIR_BLOCKS:
+                        air_below_count += 1
+        if not any_fetched:
+            return None
+        return air_below_count >= 6
 
     def prefetch_blocks(
         self,

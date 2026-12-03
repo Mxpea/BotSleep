@@ -58,6 +58,27 @@ STABLE_ROCK_BLOCKS: FrozenSet[str] = frozenset({
     "stone", "deepslate", "cobblestone", "cobbled_deepslate",
     "andesite", "diorite", "granite", "tuff", "sandstone",
 })
+DIAMOND_TIER_BLOCKS: FrozenSet[str] = frozenset({
+    "obsidian", "crying_obsidian", "ancient_debris", "netherite_block",
+})
+IRON_TIER_BLOCKS: FrozenSet[str] = frozenset({
+    "diamond_ore", "deepslate_diamond_ore",
+    "gold_ore", "deepslate_gold_ore",
+    "redstone_ore", "deepslate_redstone_ore",
+    "emerald_ore", "deepslate_emerald_ore",
+    "raw_gold_block", "gold_block", "diamond_block", "emerald_block",
+})
+STONE_TIER_BLOCKS: FrozenSet[str] = frozenset({
+    "iron_ore", "deepslate_iron_ore",
+    "lapis_ore", "deepslate_lapis_ore",
+    "copper_ore", "deepslate_copper_ore",
+    "raw_iron_block", "iron_block", "raw_copper_block", "copper_block", "lapis_block",
+})
+ROCK_STONE_PICK_BLOCKS: FrozenSet[str] = STABLE_ROCK_BLOCKS | frozenset({
+    "coal_ore", "deepslate_coal_ore", "netherrack", "blackstone", "basalt",
+    "calcite", "dripstone_block", "red_sandstone", "smooth_stone",
+    "stone_bricks", "mossy_cobblestone", "end_stone",
+})
 SOFT_OCCLUDERS: FrozenSet[str] = frozenset({
     "short_grass", "tall_grass", "fern", "large_fern", "bush", "dead_bush", "snow",
     "dandelion", "poppy", "sugar_cane", "vine", "leaf_litter", "dirt", "grass_block",
@@ -331,4 +352,24 @@ def is_corpse_recovery_exempt(bb: Any) -> bool:
         and len(drop["pos"]) == 3
         and float(drop.get("loaded_elapsed", 0.0) or 0.0) < 300.0
     )
+
+
+def select_dig_tool_for_block(block_name: Optional[str], inventory_counts: Dict[str, int]) -> Optional[str]:
+    """Choose explicit /dig tool preferring stone_pickaxe for rock/coal/iron and reserving iron_pickaxe for gold/diamond+."""
+    if not block_name:
+        return None
+    if block_name in DIAMOND_TIER_BLOCKS:
+        order = ("diamond_pickaxe", "netherite_pickaxe")
+    elif block_name in IRON_TIER_BLOCKS:
+        order = ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
+    elif block_name in STONE_TIER_BLOCKS:
+        order = ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
+    elif block_name in ROCK_STONE_PICK_BLOCKS or "deepslate" in block_name:
+        order = ("stone_pickaxe", "wooden_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
+    else:
+        return None
+    for item in order:
+        if int(inventory_counts.get(item, 0) or 0) > 0:
+            return item
+    return None
 

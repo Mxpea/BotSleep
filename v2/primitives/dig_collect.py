@@ -9,15 +9,19 @@ from v2.bt.blackboard import Blackboard
 from v2.domain import (
     AIR_BLOCKS,
     Coord3,
+    DIAMOND_TIER_BLOCKS,
     GRAVITY_BLOCKS,
     HAZARD_BLOCKS,
+    IRON_TIER_BLOCKS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     PICKAXE_TIERS,
     STABLE_ROCK_BLOCKS,
+    STONE_TIER_BLOCKS,
     block_coord,
     dist3,
     pick_best_item,
+    select_dig_tool_for_block,
 )
 from v2.gateway.world_proxy import ray_cells
 from v2.primitives.base import ActionOutcome, PrimitiveContext
@@ -29,18 +33,6 @@ _SHELF_MATERIALS = ("cobblestone", "cobbled_deepslate", "dirt", "andesite", "dio
 _PROTECTED_DROP_WALL_BLOCKS = frozenset({
     "bedrock", "obsidian", "crafting_table", "furnace", "chest",
     "blast_furnace", "smoker", "nether_portal",
-})
-_DIAMOND_TIER_BLOCKS = frozenset({"obsidian", "crying_obsidian", "ancient_debris"})
-_IRON_TIER_BLOCKS = frozenset({
-    "diamond_ore", "deepslate_diamond_ore",
-    "gold_ore", "deepslate_gold_ore",
-    "redstone_ore", "deepslate_redstone_ore",
-    "emerald_ore", "deepslate_emerald_ore",
-})
-_STONE_TIER_BLOCKS = frozenset({
-    "iron_ore", "deepslate_iron_ore",
-    "lapis_ore", "deepslate_lapis_ore",
-    "copper_ore", "deepslate_copper_ore",
 })
 
 
@@ -243,11 +235,16 @@ class DigCollectPrimitive:
             if 1 <= len(solid_blockers) <= 2 and len({(c[0], c[2]) for c in solid_blockers}) == 1:
                 bcell = solid_blockers[0]
                 if self._can_dig_thin_drop_wall(bb, bcell):
+                    b_ent = fetched.get(bcell)
+                    dig_tool = select_dig_tool_for_block(b_ent.name if b_ent is not None else None, bb.inventory_counts)
+                    payload = {"pos": list(bcell), "collect": False}
+                    if dig_tool is not None:
+                        payload["tool"] = dig_tool
                     dig_out = self.ctx.execute_write(
                         bb,
                         "dig",
-                        {"pos": list(bcell), "collect": False},
-                        lambda _c=bcell: self.ctx.client.dig(list(_c), collect=False),
+                        payload,
+                        lambda _c=bcell, _t=dig_tool: self.ctx.client.dig(list(_c), collect=False, tool=_t),
                         unknown_center=bcell,
                         record_unreachable_action="dig",
                     )
@@ -362,11 +359,11 @@ class DigCollectPrimitive:
 
     @classmethod
     def _required_pickaxe_tier(cls, name: str) -> Optional[str]:
-        if name in _DIAMOND_TIER_BLOCKS:
+        if name in DIAMOND_TIER_BLOCKS:
             return "diamond_pickaxe"
-        if name in _IRON_TIER_BLOCKS:
+        if name in IRON_TIER_BLOCKS:
             return "iron_pickaxe"
-        if name in _STONE_TIER_BLOCKS:
+        if name in STONE_TIER_BLOCKS:
             return "stone_pickaxe"
         if cls._is_hard_rock_block(name):
             return "wooden_pickaxe"
@@ -462,12 +459,18 @@ class DigCollectPrimitive:
                     return nav_out
 
         api_collect = bool(collect) and (time.monotonic() >= self._skip_upstream_collect_until)
+        if ore is None and eye_dist <= 4.4 and has_any_pick:
+            ore = self.ctx.gateway.get_block(bb.dimension, target, allow_fetch=True)
+        dig_tool = select_dig_tool_for_block(ore.name if ore is not None else None, bb.inventory_counts)
+        dig_payload: Dict[str, Any] = {"pos": list(target), "collect": api_collect}
+        if dig_tool is not None:
+            dig_payload["tool"] = dig_tool
         t0 = time.monotonic()
         out = self.ctx.execute_write(
             bb,
             "dig",
-            {"pos": list(target), "collect": api_collect},
-            lambda: self.ctx.client.dig(list(target), collect=api_collect),
+            dig_payload,
+            lambda: self.ctx.client.dig(list(target), collect=api_collect, tool=dig_tool),
             unknown_center=target,
             record_unreachable_action="dig",
         )

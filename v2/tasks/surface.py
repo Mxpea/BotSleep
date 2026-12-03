@@ -11,6 +11,7 @@ from v2.domain import (
     Coord3,
     GRAVITY_BLOCKS,
     HAZARD_BLOCKS,
+    HOSTILE_MOBS,
     LEAF_BLOCKS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
@@ -629,10 +630,31 @@ class ReturnToSurfaceTask(Task):
                     return "RUNNING"
         return None
 
-    def _staircase_opens_into_cave(self, bb: Blackboard, fx: int, fy: int, fz: int, dx: int, dz: int) -> bool:
-        """Return True when upward 3-high staircase step breaks into a natural cavern or hazard."""
-        if fy >= 58:
+    def _staircase_opens_into_cave(
+        self,
+        bb: Blackboard,
+        fx: int,
+        fy: int,
+        fz: int,
+        dx: int,
+        dz: int,
+        *,
+        underground_here: bool = False,
+    ) -> bool:
+        """Return True when upward 3-high staircase step breaks into a natural cavern, cave_air, or hostile mob."""
+        if fy >= 58 and not underground_here:
             return False
+        for ent in bb.entities:
+            if not isinstance(ent, dict):
+                continue
+            if str(ent.get("name") or "") not in HOSTILE_MOBS and str(ent.get("type") or "") != "hostile":
+                continue
+            epos = ent.get("pos")
+            if not isinstance(epos, (list, tuple)) or len(epos) != 3:
+                continue
+            ex, ey, ez = float(epos[0]), float(epos[1]), float(epos[2])
+            if abs(ey - fy) <= 5.0 and dist3(bb.pos, (ex, ey, ez)) <= 14.0 and dx * (ex - fx) + dz * (ez - fz) > 0:
+                return True
         nx, nz = fx + dx, fz + dz
         ny = fy + 1
         lx, lz = -dz, dx
@@ -649,12 +671,17 @@ class ReturnToSurfaceTask(Task):
         step_cells = [(nx, ny, nz), (nx, ny + 1, nz)]
         probe = envelope + [drop_cell] + step_cells
         fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=3.0)
-        if any((ent := fetched.get(c)) is not None and ent.name in HAZARD_BLOCKS for c in probe):
+        if any(
+            (ent := fetched.get(c)) is not None and (ent.name in HAZARD_BLOCKS or ent.name == "cave_air")
+            for c in probe
+        ):
+            return True
+        if any(self.ctx.gateway.section_block_name(bb.dimension, c, max_age=3.0) == "cave_air" for c in envelope):
             return True
         air_count = sum(
             1 for c in envelope if (ent := fetched.get(c)) is not None and ent.name in AIR_BLOCKS
         )
-        if air_count >= 4:
+        if air_count >= 3:
             return True
         step_open = all((ent := fetched.get(c)) is not None and ent.name in AIR_BLOCKS for c in step_cells)
         front_open = all((ent := fetched.get(c)) is not None and ent.name in AIR_BLOCKS for c in envelope[:2])
@@ -1029,7 +1056,7 @@ class ReturnToSurfaceTask(Task):
         for avoid_caves in cave_passes:
             for _ in range(len(self._dirs)):
                 dx, dz = self._dirs[self._dir_idx % len(self._dirs)]
-                if avoid_caves and self._staircase_opens_into_cave(bb, fx, fy, fz, dx, dz):
+                if avoid_caves and self._staircase_opens_into_cave(bb, fx, fy, fz, dx, dz, underground_here=underground_here):
                     self._dir_idx += 1
                     continue
                 # Clear overhead at current column + headroom at next elevated step (fy+1, fy+2)

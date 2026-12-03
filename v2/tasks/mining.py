@@ -609,7 +609,26 @@ class MineResourceTask(Task):
             ent = fetched.get(c)
             return c not in self._visited_air and ent is not None and ent.name in AIR_BLOCKS
 
-        hard = any((ent := fetched.get(c)) is not None and ent.name in HAZARD_BLOCKS for c in probe)
+        hard = any(
+            (ent := fetched.get(c)) is not None
+            and (ent.name in HAZARD_BLOCKS or (c not in self._visited_air and ent.name == "cave_air"))
+            for c in probe
+        )
+        if not hard:
+            for step in (1, 2, 3):
+                for s in (-1, 0, 1):
+                    for h in (0, 1):
+                        sc = (nx + step * dx + s * lx, ny + h, nz + step * dz + s * lz)
+                        if sc in own_column or sc in self._visited_air:
+                            continue
+                        sname = self.ctx.gateway.section_block_name(bb.dimension, sc, max_age=3.0)
+                        if sname is not None and (sname == "cave_air" or sname in HAZARD_BLOCKS):
+                            hard = True
+                            break
+                    if hard:
+                        break
+                if hard:
+                    break
         if not hard:
             for ent in bb.entities:
                 if not isinstance(ent, dict):
@@ -1195,6 +1214,19 @@ class MineResourceTask(Task):
                     return True
         nbs = [(ox + 1, oy, oz), (ox - 1, oy, oz), (ox, oy + 1, oz), (ox, oy - 1, oz), (ox, oy, oz + 1), (ox, oy, oz - 1)]
         fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, nbs, max_age=3.0)
+        if any(
+            c not in self._visited_air and (e := fetched.get(c)) is not None and e.name == "cave_air"
+            for c in nbs
+        ):
+            return True
+        for sox in (-1, 0, 1):
+            for soy in (-1, 0, 1):
+                for soz in (-1, 0, 1):
+                    sc = (ox + sox, oy + soy, oz + soz)
+                    if sc in self._visited_air:
+                        continue
+                    if self.ctx.gateway.section_block_name(bb.dimension, sc, max_age=3.0) == "cave_air":
+                        return True
         has_solid_nb = any(
             (e := fetched.get(c)) is not None and e.name not in (AIR_BLOCKS | LIQUID_BLOCKS)
             for c in nbs
@@ -1778,6 +1810,8 @@ class MineResourceTask(Task):
             (e := ring_map.get(c)) is not None and e.name in (WATER_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS)
             for c in ring_coords
         ):
+            return None
+        if self.ctx.gateway.has_cave_below_column(bb.dimension, sx, sy, sz, depth=16) is True:
             return None
 
         probe_coords: List[Coord3] = []
@@ -2646,6 +2680,20 @@ class ApproachLavaSourceTask(MineResourceTask):
         self._ensure_trail_loaded(bb)
         self._record_step_and_protect(fx, fy, fz)
         self._sync_trail_to_bb_and_db(bb)
+        hostile_near = any(
+            (str(ent.get("name") or "") in HOSTILE_MOBS or str(ent.get("type") or "") == "hostile")
+            and isinstance(ent.get("pos"), (list, tuple))
+            and len(ent["pos"]) == 3
+            and abs(float(ent["pos"][1]) - fy) <= 6.0
+            and dist3(bb.pos, ent["pos"]) <= 14.0
+            for ent in bb.entities
+            if isinstance(ent, dict)
+        )
+        if hostile_near and (bb.health < 14.0 or not bb.shield_equipped):
+            self.ctx.gateway.unreachable.record_failure(bb.dimension, self.source, "fluid_pickup", "cave_hostiles")
+            self.ctx.gateway.unreachable.record_failure(bb.dimension, self.source, "fluid_pickup", "cave_hostiles")
+            bb.last_failure_reason = "lava_bucket:cave_hostiles"
+            return "NEEDS_AI"
         self._survey_ore = self.source
         if fy >= self.target_y + 3:
             # Reach the edge of the pool before aiming at the source beneath its roof.
@@ -2664,10 +2712,14 @@ class ApproachLavaSourceTask(MineResourceTask):
             if fy > self.target_y
             else (((False, True), (False, False)) if fy < self.target_y else ((False, False),))
         )
-        for descending, ascending in steps:
-            step = self._advance_tunnel_step(bb, fx, fy, fz, set(), False,
-                                            descending=descending, ascending=ascending, avoid_caves=False)
-            if step is not None:
-                return step
+        for avoid_caves in (True, False):
+            for descending, ascending in steps:
+                step = self._advance_tunnel_step(
+                    bb, fx, fy, fz, set(), False,
+                    descending=descending, ascending=ascending,
+                    avoid_caves=avoid_caves,
+                )
+                if step is not None:
+                    return step
         bb.last_failure_reason = "lava_bucket:no_safe_approach"
         return "NEEDS_AI"
