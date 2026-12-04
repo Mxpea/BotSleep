@@ -151,6 +151,7 @@ class HardSafetyBranch(Node):
         self._pending_retreat_check: Optional[Tuple[int, Tuple[float, float, float], float]] = None
         self._retreat_blocked_eid: Optional[int] = None
         self._swim_retreat_stalls: Dict[int, int] = {}
+        self._swim_retreat_pos_stalls: int = 0
         self._swim_retreat_check: Optional[Tuple[int, Tuple[float, float, float], float]] = None
         self._recent_death_records: Deque[Tuple[float, str, Tuple[float, float, float]]] = deque(maxlen=20)
         self._seen_death_count: int = 0
@@ -164,6 +165,7 @@ class HardSafetyBranch(Node):
         self._shield_raised = False
         self._pending_retreat_check = None
         self._swim_retreat_check = None
+        self._swim_retreat_pos_stalls = 0
         self._air_pocket_attempts.clear()
         self._knockback_after = 0.0
         self._drown_last_pos = None
@@ -1574,24 +1576,20 @@ class HardSafetyBranch(Node):
 
         if not st.get("in_water") and not st.get("submerged"):
             self._swim_retreat_stalls.clear()
+            self._swim_retreat_pos_stalls = 0
             self._swim_retreat_check = None
         elif self._swim_retreat_check is not None:
-            s_eid, s_pos, s_dist = self._swim_retreat_check
+            s_eid, s_pos, _s_dist = self._swim_retreat_check
             self._swim_retreat_check = None
-            ent_match = next(
-                (
-                    e for e in bb.entities
-                    if int(e.get("id", -1)) == s_eid and isinstance(e.get("pos"), list) and len(e["pos"]) == 3
-                ),
-                None,
-            )
-            if ent_match is not None:
-                d_now = dist3(bb.pos, ent_match["pos"])
-                moved = dist3(bb.pos, s_pos)
-                if moved < 0.35 and (d_now - s_dist) < 0.35:
+            moved = dist3(bb.pos, s_pos)
+            if moved < 0.45:
+                self._swim_retreat_pos_stalls += 1
+                if s_eid >= 0:
                     self._swim_retreat_stalls[s_eid] = self._swim_retreat_stalls.get(s_eid, 0) + 1
                     self._retreat_path_fails[s_eid] = self._retreat_path_fails.get(s_eid, 0) + 1
-                else:
+            else:
+                self._swim_retreat_pos_stalls = 0
+                if s_eid >= 0:
                     self._swim_retreat_stalls[s_eid] = 0
 
         if self._pending_retreat_check is not None:
@@ -2021,12 +2019,14 @@ class HardSafetyBranch(Node):
                 return burrow_res
 
         if bool(st.get("in_water") or st.get("submerged")):
-            if eid >= 0 and self._swim_retreat_stalls.get(eid, 0) >= 2:
-                if tname != "creeper" and (not occluded or recently_hurt) and ((d <= 3.5 and has_weapon) or d <= 2.5):
+            if (eid >= 0 and self._swim_retreat_stalls.get(eid, 0) >= 2) or self._swim_retreat_pos_stalls >= 2:
+                self._swim_retreat_pos_stalls = 0
+                if eid >= 0:
                     self._swim_retreat_stalls[eid] = 0
+                if tname != "creeper" and (not occluded or recently_hurt) and ((d <= 3.5 and has_weapon) or d <= 2.5):
                     return self._strike_with_best_weapon(bb, threat, tname, max_hits=2 if has_weapon else 1)
-                self._exempt_threats[eid] = now_mono + (6.0 if recently_hurt else 15.0)
-                self._swim_retreat_stalls[eid] = 0
+                if eid >= 0:
+                    self._exempt_threats[eid] = now_mono + (10.0 if recently_hurt else 30.0)
                 self._evasion_active = False
                 bb.set("threat_hysteresis_active", False, writer=self.name)
                 if self._shield_raised or bool(st.get("blocking", False)):
@@ -2047,8 +2047,7 @@ class HardSafetyBranch(Node):
                 return Status.RUNNING
             ok = swim_res.status not in {"FAILED"}
             self._last_retreat_failed = (not ok) or (not found_path)
-            if eid >= 0:
-                self._swim_retreat_check = (eid, bb.pos, d)
+            self._swim_retreat_check = (eid, bb.pos, d)
             return Status.RUNNING
 
         if not found_path:
