@@ -380,9 +380,13 @@ class DigCollectPrimitive:
         eye_dist = dist3(eye, center)
         key = (bb.dimension, target)
 
-        ore = self.ctx.gateway.peek_block(bb.dimension, target)
         inv_known = bool(bb.inventory_counts) or (isinstance(bb.inventory, dict) and "items" in bb.inventory)
         has_any_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+        if eye_dist <= 4.4 and (has_any_pick or inv_known):
+            # A dig, gravel fall or uncertain write may have changed the required tool.
+            ore = self.ctx.gateway.get_block(bb.dimension, target, max_age=2.0)
+        else:
+            ore = self.ctx.gateway.peek_block(bb.dimension, target)
         if not allow_barehand_escape and inv_known:
             if ore is None and (not has_any_pick or eye_dist <= 4.4):
                 ore = self.ctx.gateway.get_block(bb.dimension, target, allow_fetch=True)
@@ -462,15 +466,14 @@ class DigCollectPrimitive:
         if ore is None and eye_dist <= 4.4 and has_any_pick:
             ore = self.ctx.gateway.get_block(bb.dimension, target, allow_fetch=True)
         dig_tool = select_dig_tool_for_block(ore.name if ore is not None else None, bb.inventory_counts)
-        dig_payload: Dict[str, Any] = {"pos": list(target), "collect": api_collect}
-        if dig_tool is not None:
-            dig_payload["tool"] = dig_tool
+        options = {"tool": dig_tool} if dig_tool else {}
+        dig_payload = {"pos": list(target), "collect": api_collect, **options}
         t0 = time.monotonic()
         out = self.ctx.execute_write(
             bb,
             "dig",
             dig_payload,
-            lambda: self.ctx.client.dig(list(target), collect=api_collect, tool=dig_tool),
+            lambda: self.ctx.client.dig(list(target), collect=api_collect, **options),
             unknown_center=target,
             record_unreachable_action="dig",
         )

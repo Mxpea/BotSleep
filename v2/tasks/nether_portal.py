@@ -18,6 +18,7 @@ from v2.bt.blackboard import Blackboard
 from v2.domain import (
     AIR_BLOCKS,
     Coord3,
+    TunnelCourse,
     HAZARD_BLOCKS,
     HOSTILE_MOBS,
     LIQUID_BLOCKS,
@@ -105,7 +106,9 @@ class EnterNetherTask(Task):
         self._underground_search_active: bool = False
         self._underground_blocked: bool = False
         self._underground_ticks: int = 0
-        self._underground_dir_idx: int = 0
+        self._lava_tunnel_course = TunnelCourse()
+        self._lava_forward = 0
+        self._lava_leg_start_y = None
         self._lava_cave_exhausted: bool = False
         self._lava_cave_stalls: int = 0
         self._lava_cave_last_pos: Optional[Tuple[float, float, float]] = None
@@ -668,14 +671,19 @@ class EnterNetherTask(Task):
 
         target_y = self._effective_lava_target_y(bb)
         if fy > target_y:
-            for _ in range(len(dirs)):
-                dx, dz = dirs[self._underground_dir_idx % len(dirs)]
+            if self._lava_leg_start_y is None:
+                self._lava_leg_start_y = fy
+            directions = self._lava_tunnel_course.directions(self._lava_forward, fx, fz)
+            # A boxed-in descent can switch back below the prior gallery once there is rock between floors.
+            if self._lava_leg_start_y - fy >= 4:
+                directions.append((self._lava_forward + 2) % 4)
+            for index in directions:
+                dx, dz = dirs[index]
                 stair_cells = [(fx + dx, fy + 1, fz + dz), (fx + dx, fy, fz + dz), (fx + dx, fy - 1, fz + dz)]
                 floor_after = (fx + dx, fy - 2, fz + dz)
                 fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, stair_cells + [floor_after], max_age=3.0)
                 floor_ent = fetched.get(floor_after)
                 if floor_ent is None or floor_ent.name in NON_SOLID_BLOCKS or floor_ent.name in HAZARD_BLOCKS:
-                    self._underground_dir_idx += 1
                     continue
                 blocked = False
                 for cell in stair_cells:
@@ -687,29 +695,31 @@ class EnterNetherTask(Task):
                         d_out = self._dig.dig_block(bb, cell, collect=True)
                         return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
                 if blocked:
-                    self._underground_dir_idx += 1
                     continue
                 n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(fy - 1), fz + dz + 0.5), tolerance=0.6)
                 if n_out.status == "FAILED_LOCAL":
                     if bb.writes_this_tick >= 1:
                         return "RUNNING"
-                    self._underground_dir_idx += 1
                     continue
+                if index == (self._lava_forward + 2) % 4:
+                    self._lava_forward = index
+                    self._lava_leg_start_y = fy
+                else:
+                    self._lava_tunnel_course.record_step(self._lava_forward, index, fx, fz)
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
             if fy >= 58:
                 return None
 
         # At y <= target_y (or underground staircase blocked by bedrock/void): dig safe 2-high horizontal tunnel
         cobble_total = bb.inventory_counts.get("cobblestone", 0) + bb.inventory_counts.get("cobbled_deepslate", 0)
-        for _ in range(len(dirs)):
-            dx, dz = dirs[self._underground_dir_idx % len(dirs)]
+        for index in self._lava_tunnel_course.directions(self._lava_forward, fx, fz):
+            dx, dz = dirs[index]
             head_cell = (fx + dx, fy + 1, fz + dz)
             feet_cell = (fx + dx, fy, fz + dz)
             floor_cell = (fx + dx, fy - 1, fz + dz)
             fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, [head_cell, feet_cell, floor_cell], max_age=3.0)
             floor_ent = fetched.get(floor_cell)
             if floor_ent is None or floor_ent.name in NON_SOLID_BLOCKS or floor_ent.name in HAZARD_BLOCKS:
-                self._underground_dir_idx += 1
                 continue
             blocked = False
             for cell in (head_cell, feet_cell):
@@ -721,14 +731,13 @@ class EnterNetherTask(Task):
                     d_out = self._dig.dig_block(bb, cell, collect=(cobble_total < 16))
                     return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
             if blocked:
-                self._underground_dir_idx += 1
                 continue
             n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(fy), fz + dz + 0.5), tolerance=0.6)
             if n_out.status == "FAILED_LOCAL":
                 if bb.writes_this_tick >= 1:
                     return "RUNNING"
-                self._underground_dir_idx += 1
                 continue
+            self._lava_tunnel_course.record_step(self._lava_forward, index, fx, fz)
             return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
         return None
 
@@ -1533,6 +1542,9 @@ class EnterNetherTask(Task):
         return _outcome_status(out)
 
     def stop(self, bb: Blackboard) -> None:
+        self._lava_tunnel_course = TunnelCourse()
+        self._lava_forward = 0
+        self._lava_leg_start_y = None
         self._dig.clear_cache()
         self._quench_reclaimed_at = float("-inf")
         self._weapon_prep_steps = 0

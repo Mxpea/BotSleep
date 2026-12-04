@@ -23,6 +23,26 @@ def dist2_xz(a: Sequence[float], b: Sequence[float]) -> float:
     return math.hypot(float(a[0]) - float(b[0]), float(a[2]) - float(b[2]))
 
 
+@dataclass
+class TunnelCourse:
+    """Keep a blind gallery advancing along one axis, including around obstructions."""
+
+    # (forward heading, forward coordinate, side heading) for the current bypass.
+    bypass: Optional[Tuple[int, int, int]] = None
+    started: bool = False
+
+    def directions(self, forward: int, x: int, z: int) -> List[int]:
+        coordinate = x if forward % 2 == 0 else z
+        if self.bypass and self.bypass[:2] == (forward, coordinate):
+            return [forward, self.bypass[2]]
+        return [forward, (forward + 1) % 4, (forward - 1) % 4]
+
+    def record_step(self, forward: int, chosen: int, x: int, z: int) -> None:
+        self.started = True
+        if chosen != forward:
+            self.bypass = (forward, x if forward % 2 == 0 else z, chosen)
+
+
 def surface_waypoint(start: Sequence[float], target: Sequence[float], step: float) -> Tuple[float, float, float]:
     """Bound a surface leg horizontally; the navigator follows the local terrain."""
     x, y, z = start
@@ -77,7 +97,9 @@ STONE_TIER_BLOCKS: FrozenSet[str] = frozenset({
 ROCK_STONE_PICK_BLOCKS: FrozenSet[str] = STABLE_ROCK_BLOCKS | frozenset({
     "coal_ore", "deepslate_coal_ore", "netherrack", "blackstone", "basalt",
     "calcite", "dripstone_block", "red_sandstone", "smooth_stone",
-    "stone_bricks", "mossy_cobblestone", "end_stone",
+    "stone_bricks", "mossy_cobblestone", "end_stone", "smooth_basalt", "nether_quartz_ore",
+    "nether_gold_ore", "gilded_blackstone", "mossy_stone_bricks", "cracked_stone_bricks",
+    "tuff_bricks", "polished_tuff", "chiseled_tuff", "chiseled_tuff_bricks",
 })
 SOFT_OCCLUDERS: FrozenSet[str] = frozenset({
     "short_grass", "tall_grass", "fern", "large_fern", "bush", "dead_bush", "snow",

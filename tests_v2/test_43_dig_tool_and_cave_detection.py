@@ -8,6 +8,8 @@ import unittest
 
 from tests_v2.sim.virtual_mc_api import VirtualMcApiServer, VirtualMcHttpServer
 from v2.bt.blackboard import Blackboard
+from v2.bt.branches.hard_safety import HardSafetyBranch
+from v2.domain import block_coord
 from v2.gateway.world_proxy import VirtualWorldGateway
 from v2.kernel.client import MinecraftAgentClient
 from v2.kernel.journal import PendingTransactionJournal
@@ -82,6 +84,102 @@ class TestDigToolAndCaveDetection(unittest.TestCase):
             self.assertEqual(last_payload.get("tool"), expected_tool, f"cell={cell} payload={last_payload}")
         # Never pollute with iron/diamond pick on stone/iron
         self.assertEqual(self.sim.write_calls[0][1].get("tool"), "stone_pickaxe")
+
+    def test_dig_uses_reverified_block_and_shelter_uses_stone_pick(self) -> None:
+        self.sim.pos = [0.5, 16, 0.5]
+        cell = (1, 17, 0)
+        for tier in ("stone", "iron", "diamond"):
+            self.sim.give(f"{tier}_pickaxe", 1)
+        self.observe()
+        self.gw.write_through_dig("overworld", cell)
+        self.sim.set_block(*cell, "deepslate_iron_ore")
+        self.gw.invalidate_unknown_radius("overworld", cell, radius=0)
+        out = DigCollectPrimitive(self.ctx).dig_block(self.bb, cell, collect=False)
+        self.assertEqual(out.status, "OK")
+        self.assertEqual(self.sim.write_calls[-1][1]["tool"], "stone_pickaxe")
+        self.observe()
+        self.sim.set_block(*cell, "tuff_bricks")
+        self.gw.invalidate_unknown_radius("overworld", cell, radius=0)
+        safety = HardSafetyBranch(self.gw, self.journal)
+        _, _, ok = safety._dig_terrain(self.bb, cell, collect=False)
+        self.assertTrue(ok)
+        self.assertEqual(self.sim.write_calls[-1][1]["tool"], "stone_pickaxe")
+
+    def test_blind_gallery_resumes_heading_after_either_side_of_a_wall(self) -> None:
+        for z, side in ((0, 1), (24, -1)):
+            with self.subTest(side=side):
+                self.sim.fill(-8, 12, z-8, 9, 23, z+8, "stone")
+                self.sim.fill(0, 16, z, 0, 17, z, "air")
+                self.sim.fill(1, 16, z-1, 1, 17, z+1, "bedrock")
+                self.sim.fill(0, 16, z-side, 0, 17, z-side, "bedrock")
+                self.sim.give("stone_pickaxe", 1)
+                self.sim.pos = [0.5, 16, z+0.5]
+                self.observe()
+                task = MineResourceTask(self.ctx, self.cat, "diamond", 1, target_y=16)
+                path = []
+                for _ in range(28):
+                    self.observe()
+                    pos = block_coord(self.bb.pos)
+                    if not path or path[-1] != pos:
+                        path.append(pos)
+                    if pos[0] >= 2:
+                        break
+                    task._record_step_and_protect(*pos, underground=True)
+                    result = task._advance_tunnel_step(self.bb, *pos, set(), False, descending=False, avoid_caves=True)
+                    self.assertIsNotNone(result)
+                    self.assertLessEqual(self.bb.writes_this_tick, 1)
+                self.assertEqual(path, [(0, 16, z), (0, 16, z+side), (0, 16, z+2*side),
+                                        (1, 16, z+2*side), (2, 16, z+2*side)])
+
+    def test_remounted_gallery_refuses_to_cut_back_when_only_reverse_is_open(self) -> None:
+        self.sim.pos = [1.5, 16, 0.5]
+        self.sim.fill(-5, 11, -5, 5, 22, 5, "stone")
+        self.sim.fill(1, 16, 0, 1, 17, 0, "air")
+        self.sim.give("stone_pickaxe", 1)
+        self.observe()
+        task = MineResourceTask(self.ctx, self.cat, "diamond", 1)
+        task._primary_dir_idx = 0
+        task._tunnel_course.record_step(0, 3, 1, 1)
+        task._record_step_and_protect(1, 16, 1, underground=True)
+        task._record_step_and_protect(1, 16, 0, underground=True)
+        task._sync_trail_to_bb_and_db(self.bb)
+        resumed = MineResourceTask(self.ctx, self.cat, "diamond", 1)
+        resumed._ensure_trail_loaded(self.bb)
+        resumed._blocked_approaches.update({(2, 16, 0), (1, 16, -1)})
+        self.assertIsNone(resumed._advance_tunnel_step(self.bb, 1, 16, 0, set(), False,
+                                                       descending=False, avoid_caves=True))
+        self.assertEqual(self.bb.writes_this_tick, 0)
+        resumed._survey_ore = (-2, 16, 0)
+        self.assertEqual(resumed._advance_tunnel_step(self.bb, 1, 16, 0, set(), False,
+                                                      descending=False, avoid_caves=True), "RUNNING")
+        self.assertEqual(self.sim.write_calls[-1][1]["x"], 0)
+
+    def test_tunnel_retreat_checks_every_cell_even_with_a_dry_cavern_floor(self) -> None:
+        self.sim.pos = [0.8, -20, 0.7]
+        self.sim.fill(-5, -23, -5, 8, -14, 6, "stone")
+        self.sim.fill(-4, -20, 0, 0, -19, 0, "air")
+        self.sim.fill(1, -20, -4, 7, -16, 4, "air")
+        self.sim.fill(0, -20, 1, 0, -19, 3, "air")
+        self.sim.fill(1, -20, 1, 1, -19, 3, "stone")
+        self.observe()
+        safety = HardSafetyBranch(self.gw, self.journal)
+        threat = {"id": 5, "name": "creeper", "pos": [-3.5, -20, 0.5]}
+        self.assertEqual(safety._tunnel_retreat_target(self.bb, threat), (0.5, -20.0, 2.5, True))
+        self.sim.fill(0, -23, 1, 0, -22, 1, "air")
+        self.gw.invalidate_unknown_radius("overworld", (0, -22, 1))
+        for bad in ("lava", "air", "water"):
+            self.sim.set_block(0, -21, 1, bad)
+            self.gw.invalidate_unknown_radius("overworld", (0, -21, 1), radius=0)
+            self.assertIsNone(safety._tunnel_retreat_target(self.bb, threat), bad)
+
+    def test_surface_retreat_rejects_a_chamber_between_two_open_air_endpoints(self) -> None:
+        self.sim.pos = [0.5, 70, 0.5]
+        self.sim.fill(-4, 69, -4, 10, 69, 4, "stone")
+        self.sim.fill(3, 77, -3, 5, 78, 3, "stone")
+        self.observe()
+        safety = HardSafetyBranch(self.gw, self.journal)
+        self.assertTrue(safety._crosses_cave_mouth(self.bb, (8.5, 70, 0.5)))
+        self.assertFalse(safety._crosses_cave_mouth(self.bb, (0.5, 70, 4.5)))
 
     def test_get_section_detects_cave_air_column_below_descent_site(self) -> None:
         self.sim.pos = [8.5, 64.0, 8.5]

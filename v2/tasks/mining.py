@@ -11,6 +11,7 @@ from v2.bt.portable_stations import get_owned_station_pos
 from v2.domain import (
     AIR_BLOCKS,
     Coord3,
+    TunnelCourse,
     FOOD_ITEMS,
     GRAVITY_BLOCKS,
     needs_food_to_regenerate,
@@ -210,6 +211,7 @@ class MineResourceTask(Task):
         self._descent_site_attempts: int = 0
         self._bypass_climb_steps: int = 0
         self._steps_since_water_bucket_scan: int = 6
+        self._tunnel_course = TunnelCourse()
         self._primary_dir_idx: Optional[int] = None
         self._ore_excursion_origin: Optional[Coord3] = None
         self._ore_return_steps: int = 0
@@ -244,6 +246,7 @@ class MineResourceTask(Task):
         self._descent_site_attempts = 0
         self._bypass_climb_steps = 0
         self._steps_since_water_bucket_scan = 6
+        self._tunnel_course = TunnelCourse()
         self._primary_dir_idx = None
         self._ore_excursion_origin = None
         self._ore_return_steps = 0
@@ -316,6 +319,8 @@ class MineResourceTask(Task):
         if self._trail_loaded_dim == bb.dimension:
             return
         if self._trail_loaded_dim is not None and self._trail_loaded_dim != bb.dimension:
+            self._primary_dir_idx = None
+            self._tunnel_course = TunnelCourse()
             self._protected_treads.clear()
             self._protected_tread_order.clear()
             self._visited_air.clear()
@@ -344,7 +349,11 @@ class MineResourceTask(Task):
         raw_state = bb.get("mine_trail_state")
         bb_state: Dict[str, Any] = dict(raw_state) if isinstance(raw_state, dict) else {}
         spine_payload = [list(c) for c in self._ascent_spine]
+        course = bb_state.get(bb.dimension, {}).get("tunnel_course")
+        if self._primary_dir_idx is not None and self._survey_ore is None and self._ore_excursion_origin is None:
+            course = {"pos": block_coord(bb.pos), "heading": self._primary_dir_idx, "bypass": self._tunnel_course.bypass}
         bb_state[bb.dimension] = {
+            "tunnel_course": course,
             "protected_treads": [list(c) for c in self._protected_tread_order],
             "visited_air": [list(c) for c in self._visited_air_order],
             "ascent_spine": spine_payload,
@@ -1455,21 +1464,26 @@ class MineResourceTask(Task):
         if self._survey_ore is None:
             if self._primary_dir_idx is None:
                 self._primary_dir_idx = self._dir_idx % len(self._dirs)
-            start_dir = self._primary_dir_idx
+                trail = (bb.get("mine_trail_state") or {}).get(bb.dimension, {})
+                saved = trail.get("tunnel_course")
+                if isinstance(saved, dict) and saved.get("heading") in range(4):
+                    tip = saved.get("pos")
+                    if isinstance(tip, (list, tuple)) and len(tip) == 3 and dist3(tip, (fx, fy, fz)) <= 2:
+                        self._primary_dir_idx = saved["heading"]
+                        self._tunnel_course.started = True
+                        bypass = saved.get("bypass")
+                        if isinstance(bypass, (list, tuple)) and len(bypass) == 3 and bypass[2] in range(4):
+                            self._tunnel_course.bypass = tuple(bypass)
+            forward = self._primary_dir_idx
+            directions = self._tunnel_course.directions(forward, fx, fz)
+            if self._last_step_cell is None and not self._tunnel_course.started:
+                # At a new shaft mouth any of the four faces can be the initial heading.
+                directions.append((forward + 2) % 4)
         else:
-            start_dir = self._dir_idx
-        directions = [(start_dir + n) % len(self._dirs) for n in range(len(self._dirs))]
-
-        def _commit_tunnel_dir(chosen_idx: int) -> None:
-            if (
-                self._survey_ore is None
-                and self._ore_excursion_origin is None
-                and self._primary_dir_idx is not None
-                and chosen_idx != (self._primary_dir_idx + 2) % len(self._dirs)
-            ):
-                self._primary_dir_idx = chosen_idx
-        if self._survey_ore is not None:
+            # A known ore, portal worksite or lava source can legitimately be behind us.
+            forward = None
             ox, _, oz = self._survey_ore
+            directions = [(self._dir_idx + n) % 4 for n in range(4)]
             directions.sort(key=lambda i: self._dirs[i][0] * (ox - fx) + self._dirs[i][1] * (oz - fz), reverse=True)
         risk: Dict[int, Tuple[bool, bool, int]] = {}
         if avoid_caves or self._is_mining_underground(bb, fx, fy, fz):
@@ -1503,11 +1517,12 @@ class MineResourceTask(Task):
             if ascending and any(not fetched.get(c) or fetched[c].name in GRAVITY_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS
                                  for c in ceiling):
                 continue
+            if any(not (ent := fetched.get(cell)) or ent.name == "bedrock" for cell in check_cells):
+                continue
             floor_ent = fetched.get(floor_cell)
             if next_y == fy and floor_ent is not None and floor_ent.name in AIR_BLOCKS:
                 fill = self._fill_level_gap(bb, (fx, fy, fz), dx, dz, require_rock_face=avoid_caves)
                 if fill is not None:
-                    _commit_tunnel_dir(index)
                     return fill
                 self._dir_idx += 1
                 continue
@@ -1561,7 +1576,6 @@ class MineResourceTask(Task):
                             self._gravity_wait_ticks = 0
                     d_out = self._dig.dig_block(bb, cell, collect=is_target or clear_collect)
                     if d_out.status != "FAILED_LOCAL":
-                        _commit_tunnel_dir(index)
                         return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
                     if d_out.reason not in {"interrupted", "not_ready", "dead"}:
                         grav_hit = self._detect_blocking_gravity(bb, fx, fy, fz, check_cells)
@@ -1583,7 +1597,12 @@ class MineResourceTask(Task):
                 continue
             n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(next_y), fz + dz + 0.5), tolerance=0.35)
             if n_out.status != "FAILED_LOCAL":
-                _commit_tunnel_dir(index)
+                if forward is not None:
+                    if index == (forward + 2) % 4:
+                        self._primary_dir_idx = index
+                        self._tunnel_course.record_step(index, index, fx, fz)
+                    else:
+                        self._tunnel_course.record_step(forward, index, fx, fz)
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
             if n_out.reason not in {"interrupted", "not_ready", "dead"}:
                 grav_hit = self._detect_blocking_gravity(bb, fx, fy, fz, check_cells)

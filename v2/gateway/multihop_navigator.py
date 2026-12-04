@@ -714,7 +714,7 @@ class MultiHopNavigator:
             return NavOutcome("PROGRESSED", action_taken="control", reason=reason, details={"to": list(step.stand_after)})
 
         if step.action == "dig":
-            dig_ent = self.gateway.peek_block(dim, step.target)
+            dig_ent = self.gateway.get_block(dim, step.target, max_age=2.0, allow_fetch=True)
             if no_pickaxe:
                 if dig_ent is not None and dig_ent.name in _HARD_ROCK_NO_PICK_BLOCKS:
                     self.gateway.unreachable.record_failure(dim, step.target, "dig", "no_pickaxe_for_stone")
