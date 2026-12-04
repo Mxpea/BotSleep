@@ -651,15 +651,15 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 db.close()
 
     def test_enter_nether_bounded_lava_search_excludes_visited_sectors_and_descends_to_y11(self) -> None:
-        # Case A: Surface has zero lava; deep shaft around 4th wide sector (-Z) leads down to y=11 where (0, 10, -115) lava becomes visible!
+        # Case A: Surface has zero lava; the fourth wide sector has a continuous eastward descent toward a deep lava pool.
         sim_deep = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5), loaded_radius=140)
         sim_deep.fill(-60, 63, -60, 60, 63, 60, "stone")
-        # Solid descent column around (0, 8..63, -52) so staircase spirals down safely without hitting void
-        sim_deep.fill(-6, 8, -58, 6, 63, -46, "stone")
-        # Exposed underground lava cavern at (0, 10, -121): >64m until descending near y<=15
-        sim_deep.fill(-2, 9, -123, 2, 12, -119, "stone")
-        sim_deep.fill(-1, 10, -122, 1, 12, -120, "air")
-        sim_deep.set_block(0, 10, -121, "lava", {"level": "0"})
+        # Keep the full eastward staircase in rock; a blind switchback now needs explicit model approval.
+        sim_deep.fill(-6, 8, -58, 62, 63, -46, "stone")
+        # The pool is outside the surface survey and enters range late in the descent.
+        sim_deep.fill(114, 9, -49, 118, 12, -45, "stone")
+        sim_deep.fill(115, 10, -48, 117, 12, -46, "air")
+        sim_deep.set_block(116, 10, -47, "lava", {"level": "0"})
         sim_deep.give("iron_pickaxe", 1)
         sim_deep.give("water_bucket", 1)
         sim_deep.give("flint_and_steel", 1)
@@ -679,7 +679,9 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 rt.mount_goal(task)
 
                 found_lava = False
+                lowest_y = sim_deep.pos[1]
                 for _ in range(280):
+                    lowest_y = min(lowest_y, sim_deep.pos[1])
                     rt.tick_once()
                     if task._portal_anchor is not None:
                         found_lava = True
@@ -687,7 +689,7 @@ class TestNightSafetyAndFastNether(unittest.TestCase):
                 self.assertTrue(bool(rt.bb.get("excluded_sectors")))
                 self.assertGreaterEqual(len(rt.bb.get("excluded_sectors") or {}), 4)
                 self.assertTrue(found_lava, f"Failed to find y=10 lava; pos={sim_deep.pos}, anchor={task._portal_anchor}")
-                self.assertLessEqual(sim_deep.pos[1], 24.0)
+                self.assertLessEqual(lowest_y, 12.0)
             finally:
                 client.close()
                 db.close()

@@ -38,6 +38,7 @@ from v2.primitives.fluid import FluidPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, convertible_planks
+from v2.tasks import tunnel_heading
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
 from v2.tasks.mining import (
@@ -105,7 +106,6 @@ class EnterNetherTask(Task):
         self._underground_search_active: bool = False
         self._underground_blocked: bool = False
         self._underground_ticks: int = 0
-        self._underground_dir_idx: int = 0
         self._lava_cave_exhausted: bool = False
         self._lava_cave_stalls: int = 0
         self._lava_cave_last_pos: Optional[Tuple[float, float, float]] = None
@@ -667,15 +667,26 @@ class EnterNetherTask(Task):
                 return "RUNNING"
 
         target_y = self._effective_lava_target_y(bb)
+        origin = (fx, fy, fz)
+        heading = tunnel_heading.course(bb, self.ctx.gateway).get("heading")
+
+        def routes(rise: int):
+            if heading is None:
+                return range(4)
+            return tunnel_heading.directions(bb, self.ctx.gateway, origin, heading, rise)
+
         if fy > target_y:
-            for _ in range(len(dirs)):
-                dx, dz = dirs[self._underground_dir_idx % len(dirs)]
+            for index in routes(-1):
+                dx, dz = dirs[index]
                 stair_cells = [(fx + dx, fy + 1, fz + dz), (fx + dx, fy, fz + dz), (fx + dx, fy - 1, fz + dz)]
+                if self.ctx.gateway.mining_roof_hazard(bb.dimension, stair_cells[0], standing=origin, entities=bb.entities):
+                    continue
                 floor_after = (fx + dx, fy - 2, fz + dz)
                 fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, stair_cells + [floor_after], max_age=3.0)
                 floor_ent = fetched.get(floor_after)
                 if floor_ent is None or floor_ent.name in NON_SOLID_BLOCKS or floor_ent.name in HAZARD_BLOCKS:
-                    self._underground_dir_idx += 1
+                    continue
+                if any(not fetched.get(c) or fetched[c].name in {"bedrock", "unknown", "occluded", "void_air"} for c in stair_cells):
                     continue
                 blocked = False
                 for cell in stair_cells:
@@ -685,31 +696,37 @@ class EnterNetherTask(Task):
                             blocked = True
                             break
                         d_out = self._dig.dig_block(bb, cell, collect=True)
+                        if d_out.status == "OK":
+                            tunnel_heading.note_step(bb, self.ctx.gateway, index if heading is None else heading, index, fx, fz)
                         return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
                 if blocked:
-                    self._underground_dir_idx += 1
                     continue
-                n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(fy - 1), fz + dz + 0.5), tolerance=0.6)
+                n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(fy - 1), fz + dz + 0.5), tolerance=0.6,
+                                          avoid_block_breaking=lambda _: True)
                 if n_out.status == "FAILED_LOCAL":
                     if bb.writes_this_tick >= 1:
                         return "RUNNING"
-                    self._underground_dir_idx += 1
                     continue
+                if n_out.status in {"OK", "PROGRESSED"}:
+                    tunnel_heading.note_step(bb, self.ctx.gateway, index if heading is None else heading, index, fx, fz)
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
             if fy >= 58:
                 return None
 
         # At y <= target_y (or underground staircase blocked by bedrock/void): dig safe 2-high horizontal tunnel
         cobble_total = bb.inventory_counts.get("cobblestone", 0) + bb.inventory_counts.get("cobbled_deepslate", 0)
-        for _ in range(len(dirs)):
-            dx, dz = dirs[self._underground_dir_idx % len(dirs)]
+        for index in routes(0):
+            dx, dz = dirs[index]
             head_cell = (fx + dx, fy + 1, fz + dz)
             feet_cell = (fx + dx, fy, fz + dz)
             floor_cell = (fx + dx, fy - 1, fz + dz)
+            if self.ctx.gateway.mining_roof_hazard(bb.dimension, head_cell, standing=origin, entities=bb.entities):
+                continue
             fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, [head_cell, feet_cell, floor_cell], max_age=3.0)
             floor_ent = fetched.get(floor_cell)
             if floor_ent is None or floor_ent.name in NON_SOLID_BLOCKS or floor_ent.name in HAZARD_BLOCKS:
-                self._underground_dir_idx += 1
+                continue
+            if any(not fetched.get(c) or fetched[c].name in {"bedrock", "unknown", "occluded", "void_air"} for c in (head_cell, feet_cell)):
                 continue
             blocked = False
             for cell in (head_cell, feet_cell):
@@ -719,17 +736,22 @@ class EnterNetherTask(Task):
                         blocked = True
                         break
                     d_out = self._dig.dig_block(bb, cell, collect=(cobble_total < 16))
+                    if d_out.status == "OK":
+                        tunnel_heading.note_step(bb, self.ctx.gateway, index if heading is None else heading, index, fx, fz)
                     return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
             if blocked:
-                self._underground_dir_idx += 1
                 continue
-            n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(fy), fz + dz + 0.5), tolerance=0.6)
+            n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(fy), fz + dz + 0.5), tolerance=0.6,
+                                          avoid_block_breaking=lambda _: True)
             if n_out.status == "FAILED_LOCAL":
                 if bb.writes_this_tick >= 1:
                     return "RUNNING"
-                self._underground_dir_idx += 1
                 continue
+            if n_out.status in {"OK", "PROGRESSED"}:
+                tunnel_heading.note_step(bb, self.ctx.gateway, index if heading is None else heading, index, fx, fz)
             return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
+        if tunnel_heading.request_review(bb, self.ctx.gateway, [0, -1] if fy > target_y else [0]):
+            return "RUNNING"
         return None
 
     def _try_navigate_lava_cave_landmark(self, bb: Blackboard) -> Optional[str]:

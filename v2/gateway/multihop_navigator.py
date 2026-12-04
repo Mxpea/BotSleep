@@ -516,13 +516,20 @@ class MultiHopNavigator:
             self.swimmer.reset()
             prev_pos = self._last_pos_for_target.get(key)
             cur_metric_dist = dist2_xz(cur_p, tgt) if xz_only else dist3(cur_p, tgt)
+            prev_metric_dist = (
+                (dist2_xz(prev_pos, tgt) if xz_only else dist3(prev_pos, tgt))
+                if prev_pos is not None
+                else cur_metric_dist
+            )
+            if prev_pos is not None and cur_metric_dist > prev_metric_dist + 3.0:
+                # Returned from another task/excursion far away -> start a fresh approach window
+                self._best_dist_for_target[key] = cur_metric_dist
+                self._stall_counts[key] = 0
+                prior_stalls = 0
+                prev_pos = None
             best_d = self._best_dist_for_target.get(key)
             if best_d is None:
-                best_d = (
-                    (dist2_xz(prev_pos, tgt) if xz_only else dist3(prev_pos, tgt))
-                    if prev_pos is not None
-                    else cur_metric_dist
-                )
+                best_d = prev_metric_dist
                 self._best_dist_for_target[key] = best_d
             no_step_move = prev_pos is not None and dist3(prev_pos, cur_p) < self.MIN_PROGRESS_METERS
             if no_step_move or (prev_pos is not None and (best_d - cur_metric_dist) < 0.45):
@@ -593,10 +600,10 @@ class MultiHopNavigator:
             # move_to failed (e.g. path_not_found across leaves/wall/pit) -> escalate to 3D ONCE, then report BLOCKED
             stalls = self._stall_counts.get(key, 0) + 1
             self._stall_counts[key] = stalls
+            if stalls == 1 or (prior_stalls == 0 and stalls == 2):
+                return NavOutcome("PROGRESSED", action_taken="move_to_fallback_3d", reason=err_out.reason)
             if err_out.reason == "path_not_found" and stalls >= 2:
                 self.gateway.unreachable.record_failure(dim, tgt_cell, "move_to", "path_not_found")
-            if stalls == 1:
-                return NavOutcome("PROGRESSED", action_taken="move_to_fallback_3d", reason=err_out.reason)
             return NavOutcome("BLOCKED", action_taken="move_to_fallback_3d", reason=err_out.reason)
 
         # 3) Local 3D A* step (micro-dig / pillar-up / bridge / swim / climb_shore / detour walk)
@@ -612,9 +619,14 @@ class MultiHopNavigator:
         sub_goal = tgt_cell
         if dist3(start_cell, tgt_cell) > 9.0:
             ratio = 8.0 / max(1e-6, dist3(start_cell, tgt_cell))
+            sub_y = (
+                tgt_cell[1]
+                if abs(tgt_cell[1] - start_cell[1]) <= 6
+                else int(round(start_cell[1] + (tgt_cell[1] - start_cell[1]) * ratio))
+            )
             sub_goal = (
                 int(round(start_cell[0] + (tgt_cell[0] - start_cell[0]) * ratio)),
-                int(round(start_cell[1] + (tgt_cell[1] - start_cell[1]) * ratio)),
+                sub_y,
                 int(round(start_cell[2] + (tgt_cell[2] - start_cell[2]) * ratio)),
             )
 
@@ -714,7 +726,7 @@ class MultiHopNavigator:
             return NavOutcome("PROGRESSED", action_taken="control", reason=reason, details={"to": list(step.stand_after)})
 
         if step.action == "dig":
-            dig_ent = self.gateway.peek_block(dim, step.target)
+            dig_ent = self.gateway.get_block(dim, step.target, max_age=2.0, allow_fetch=True)
             if no_pickaxe:
                 if dig_ent is not None and dig_ent.name in _HARD_ROCK_NO_PICK_BLOCKS:
                     self.gateway.unreachable.record_failure(dim, step.target, "dig", "no_pickaxe_for_stone")

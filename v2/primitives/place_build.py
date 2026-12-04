@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import AIR_BLOCKS, Coord3, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3
+from v2.domain import AIR_BLOCKS, Coord3, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3, select_dig_tool_for_block
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
 
@@ -184,11 +184,14 @@ class PlaceBuildPrimitive:
             )
             if any(nb is not None and nb.name in (HAZARD_BLOCKS | LIQUID_BLOCKS) for nb in neighbors):
                 continue
+            tool = select_dig_tool_for_block(target_ent.name, bb.inventory_counts)
+            options = {"tool": tool} if tool else {}
+            payload = {"pos": list(cell), "collect": False, **options}
             dig_out = self.ctx.execute_write(
                 bb,
                 "dig",
-                {"pos": list(cell), "collect": False},
-                lambda _c=cell: self.ctx.client.dig(list(_c), collect=False),
+                payload,
+                lambda: self.ctx.client.dig(list(cell), collect=False, **options),
                 unknown_center=cell,
                 record_unreachable_action="dig",
             )

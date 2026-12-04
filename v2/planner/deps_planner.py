@@ -7,6 +7,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from v2.tasks import tunnel_heading
 from v2.bt.blackboard import Blackboard
 from v2.bt.goal_mount import ActiveGoalMount
 from v2.bt.kernel import Node, Status
@@ -191,6 +192,19 @@ class DepsPlanner:
         needs_ai: bool = False,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Build OpenAI (messages, tools) strictly bounded to <= 6,600 serialized UTF-8 bytes."""
+        review = bb.get("mining_heading_review")
+        if review:
+            options = [*review["candidates"], "keep"]
+            tool = {"type": "function", "function": {
+                "name": "review_mining_heading", "description": "Confirm one safe new heading or keep the current heading.",
+                "parameters": {"type": "object", "properties": {
+                    "request_id": {"type": "string", "enum": [review["id"]]},
+                    "direction": {"type": "string", "enum": options},
+                }, "required": ["request_id", "direction"]},
+            }}
+            return [{"role": "system", "content": "Review the blocked mine face. Change heading only when the current "
+                     "course and its short bypass are exhausted. Choose keep if evidence is insufficient. Use the tool."},
+                    {"role": "user", "content": json.dumps(review)}], [tool]
         self._refresh_opportunity_signals(bb)
         if self.compiler.objective == "competition":
             has_active_task = bool(
@@ -269,6 +283,14 @@ class DepsPlanner:
         return None, None
 
     def apply_llm_response(self, resp: LLMResponse, bb: Blackboard) -> Tuple[Optional[Any], Dict[str, Any], LLMResponse]:
+        review = bb.get("mining_heading_review")
+        call = resp.tool_calls[0] if len(resp.tool_calls) == 1 else None
+        if review or (call and call.name == "review_mining_heading"):
+            if call and call.name == "review_mining_heading":
+                res = tunnel_heading.apply_review(bb, self.compiler.ctx.gateway, call.arguments)
+            else:
+                res = {"ok": False, "error": "explicit_heading_review_required"}
+            return None, res, resp
         if not resp.tool_calls:
             fb_task, fb_res = self._competition_idle_fallback(bb, "empty_tool_calls")
             if fb_task is not None and fb_res is not None:
@@ -300,6 +322,9 @@ class DepsPlanner:
 
     def plan_once(self, bb: Blackboard, *, needs_ai: bool = False) -> Tuple[Optional[Any], Dict[str, Any], Optional[LLMResponse]]:
         """Execute one planning step: LLM if enabled, else deterministic HorizonSelector fallback."""
+        if self.brain is None and bb.get("mining_heading_review"):
+            tunnel_heading.keep_heading(bb)
+            return None, {"ok": True, "action": "keep_heading", "reason": "no_model"}, None
         self._refresh_opportunity_signals(bb)
         if self.brain is None:
             top = self.horizon.select_top(bb, limit=1)
@@ -529,6 +554,7 @@ class AsyncLLMReplanNode(Node):
             self._submit_same_pos_streak = 0
             self._submit_cooldown_until = 0.0
 
+        was_same_pos_cooldown = now < self._same_pos_cooldown_until or now < self._submit_cooldown_until
         if break_cd:
             self._same_pos_cooldown_until = 0.0
             self._submit_cooldown_until = 0.0
@@ -537,7 +563,7 @@ class AsyncLLMReplanNode(Node):
             bb.set("force_replan_break_cooldown", False, writer=self.name)
             in_same_pos_cooldown = False
         else:
-            in_same_pos_cooldown = now < self._same_pos_cooldown_until or now < self._submit_cooldown_until
+            in_same_pos_cooldown = was_same_pos_cooldown
         if (
             bb.dimension == "overworld"
             and bb.pos[1] < 54.0
@@ -545,7 +571,7 @@ class AsyncLLMReplanNode(Node):
             and not any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
             and (
                 bb.get("underground_unstuck_escape_needed")
-                or (in_same_pos_cooldown and fail_reason in {"surface_escape:no_pickaxe", "unstuck_l4_exhausted"})
+                or (was_same_pos_cooldown and fail_reason in {"surface_escape:no_pickaxe", "unstuck_l4_exhausted"})
             )
         ):
             from v2.tasks.surface import ReturnToSurfaceTask
@@ -571,7 +597,7 @@ class AsyncLLMReplanNode(Node):
             return Status.RUNNING
 
         if in_same_pos_cooldown:
-            if self._same_pos_replan_streak >= 2 and not bb.get("unstuck_needed") and now >= self._cooldown_unstuck_until:
+            if not bb.get("mining_heading_review") and self._same_pos_replan_streak >= 2 and not bb.get("unstuck_needed") and now >= self._cooldown_unstuck_until:
                 self._cooldown_unstuck_until = now + 8.0
                 bb.set("unstuck_needed", True, writer=self.name)
                 bb.set("unstuck_level", min(4, max(1, int(bb.get("unstuck_level", 0) or 0) + 1)), writer=self.name)

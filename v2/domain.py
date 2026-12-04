@@ -77,7 +77,9 @@ STONE_TIER_BLOCKS: FrozenSet[str] = frozenset({
 ROCK_STONE_PICK_BLOCKS: FrozenSet[str] = STABLE_ROCK_BLOCKS | frozenset({
     "coal_ore", "deepslate_coal_ore", "netherrack", "blackstone", "basalt",
     "calcite", "dripstone_block", "red_sandstone", "smooth_stone",
-    "stone_bricks", "mossy_cobblestone", "end_stone",
+    "stone_bricks", "mossy_cobblestone", "end_stone", "smooth_basalt", "nether_quartz_ore",
+    "nether_gold_ore", "gilded_blackstone", "mossy_stone_bricks", "cracked_stone_bricks",
+    "tuff_bricks", "polished_tuff", "chiseled_tuff", "chiseled_tuff_bricks",
 })
 GREEDY_ORE_ITEMS: FrozenSet[str] = frozenset({
     "coal", "raw_iron", "raw_copper", "raw_gold", "diamond",

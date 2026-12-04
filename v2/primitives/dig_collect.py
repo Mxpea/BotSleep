@@ -48,8 +48,9 @@ class DigCollectPrimitive:
     UPSTREAM_COLLECT_WALL_MS = 5500.0
     UPSTREAM_COLLECT_SKIP_SECONDS = 45.0
 
-    def __init__(self, ctx: PrimitiveContext) -> None:
+    def __init__(self, ctx: PrimitiveContext, *, guard_mine_roof: bool = False) -> None:
         self.ctx = ctx
+        self.guard_mine_roof = guard_mine_roof
         self._nav = NavigatePrimitive(ctx)
         self._close_approach_attempts: Dict[Tuple[str, Coord3], int] = {}
         self._vein_queue: List[Coord3] = []
@@ -143,7 +144,8 @@ class DigCollectPrimitive:
                         opening = self._clear_thin_drop_wall(bb, pos)
                     if opening is not None:
                         return opening
-                return self._nav.step_to(bb, pos, tolerance=0.8, allow_floor_opening=True)
+                return self._nav.step_to(bb, pos, tolerance=0.8, allow_floor_opening=True,
+                                         avoid_block_breaking=(lambda c: self._unsafe_mining_cut(bb, c)) if self.guard_mine_roof else None)
         return None
 
     def _record_post_dig_drop_hint(self, bb: Blackboard, target: Coord3) -> None:
@@ -157,9 +159,12 @@ class DigCollectPrimitive:
                 writer="dig_collect",
             )
 
+    def _unsafe_mining_cut(self, bb: Blackboard, cell: Coord3) -> bool:
+        return bool(self.ctx.gateway.mining_roof_hazard(bb.dimension, cell, standing=block_coord(bb.pos), entities=bb.entities))
+
     def _can_dig_thin_drop_wall(self, bb: Blackboard, cell: Coord3) -> bool:
         fx, fy, fz = block_coord(bb.pos)
-        if cell == (fx, fy - 1, fz):
+        if cell == (fx, fy - 1, fz) or (self.guard_mine_roof and self._unsafe_mining_cut(bb, cell)):
             return False
         protected = set(bb.get("protected_cells") or ())
         if cell in protected or self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "dig"):
@@ -209,6 +214,8 @@ class DigCollectPrimitive:
                     return None
         if obstacles:
             cell = obstacles[0]
+            if self.guard_mine_roof and self._unsafe_mining_cut(bb, cell):
+                return None
             above = self.ctx.gateway.get_block(bb.dimension, (cell[0], cell[1] + 1, cell[2]), max_age=2)
             if above is not None and above.name not in GRAVITY_BLOCKS and self._can_dig_thin_drop_wall(bb, cell):
                 return self.dig_block(bb, cell, collect=False)
@@ -305,7 +312,8 @@ class DigCollectPrimitive:
                 return ActionOutcome("PROGRESSED", opening.action, reason=opening.reason, details=opening.details)
             return opening
 
-        nav_out = self._nav.step_to(bb, drop_pos, tolerance=1.0, allow_floor_opening=True)
+        nav_out = self._nav.step_to(bb, drop_pos, tolerance=1.0, allow_floor_opening=True,
+                                    avoid_block_breaking=(lambda c: self._unsafe_mining_cut(bb, c)) if self.guard_mine_roof else None)
         if nav_out.status == "OK":
             bb.set("pending_drop_pickup", None, writer="dig_collect")
             return nav_out
@@ -382,9 +390,13 @@ class DigCollectPrimitive:
         eye_dist = dist3(eye, center)
         key = (bb.dimension, target)
 
-        ore = self.ctx.gateway.peek_block(bb.dimension, target)
         inv_known = bool(bb.inventory_counts) or (isinstance(bb.inventory, dict) and "items" in bb.inventory)
         has_any_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+        if eye_dist <= 4.4 and (has_any_pick or inv_known):
+            # A dig, gravel fall or uncertain write may have changed the required tool.
+            ore = self.ctx.gateway.get_block(bb.dimension, target, max_age=2.0)
+        else:
+            ore = self.ctx.gateway.peek_block(bb.dimension, target)
         if not allow_barehand_escape and inv_known:
             if ore is None and (not has_any_pick or eye_dist <= 4.4):
                 ore = self.ctx.gateway.get_block(bb.dimension, target, allow_fetch=True)
@@ -399,6 +411,11 @@ class DigCollectPrimitive:
                         reason="no_proper_tool",
                         details={"pos": list(target), "block": ore.name, "required": req_tier},
                     )
+        if self.guard_mine_roof or (ore and ore.name.endswith("_ore")):
+            hazard = self.ctx.gateway.mining_roof_hazard(bb.dimension, target, standing=block_coord(bb.pos), entities=bb.entities)
+            if hazard:
+                bb.last_failure_reason = f"dig:{hazard}"
+                return ActionOutcome("FAILED_LOCAL", "dig", reason=hazard, details={"pos": list(target)})
         if (collect and ore is not None and ore.name.endswith("_ore") and
                 (bb.status.get("submerged") or (bb.status.get("in_water") and bb.status.get("on_ground") is False))
                 and time.monotonic() >= float(bb.get("mining_shore_cooldown_until") or 0.0)):
@@ -434,8 +451,9 @@ class DigCollectPrimitive:
                     if bb.writes_this_tick:
                         return ActionOutcome("PROGRESSED", support.action, reason="ore_drop_support_attempt", details=support.details)
 
+        avoid_cut = (lambda c: self._unsafe_mining_cut(bb, c)) if self.guard_mine_roof else None
         if eye_dist > 4.4:
-            nav_out = self._nav.step_to(bb, center, tolerance=2.0)
+            nav_out = self._nav.step_to(bb, center, tolerance=2.0, avoid_block_breaking=avoid_cut)
             if nav_out.status == "FAILED_LOCAL":
                 # Blacklist unreachable far target (e.g. sealed underground cave pocket) so next tick picks another!
                 self.ctx.gateway.unreachable.record_failure(bb.dimension, target, "dig", nav_out.reason)
@@ -446,7 +464,7 @@ class DigCollectPrimitive:
         elif collect and self.CLOSE_APPROACH_MIN_DIST < eye_dist <= self.CLOSE_APPROACH_MAX_DIST:
             attempts = self._close_approach_attempts.get(key, 0)
             if attempts < self.MAX_CLOSE_APPROACH_ATTEMPTS:
-                nav_out = self._nav.step_to(bb, center, tolerance=1.5)
+                nav_out = self._nav.step_to(bb, center, tolerance=1.5, avoid_block_breaking=avoid_cut)
                 if nav_out.status == "OK" and (nav_out.action == "none" or nav_out.reason == "reached"):
                     self._close_approach_attempts[key] = self.MAX_CLOSE_APPROACH_ATTEMPTS
                 elif nav_out.status == "FAILED_LOCAL":
@@ -464,15 +482,14 @@ class DigCollectPrimitive:
         if ore is None and eye_dist <= 4.4 and has_any_pick:
             ore = self.ctx.gateway.get_block(bb.dimension, target, allow_fetch=True)
         dig_tool = select_dig_tool_for_block(ore.name if ore is not None else None, bb.inventory_counts)
-        dig_payload: Dict[str, Any] = {"pos": list(target), "collect": api_collect}
-        if dig_tool is not None:
-            dig_payload["tool"] = dig_tool
+        options = {"tool": dig_tool} if dig_tool else {}
+        dig_payload = {"pos": list(target), "collect": api_collect, **options}
         t0 = time.monotonic()
         out = self.ctx.execute_write(
             bb,
             "dig",
             dig_payload,
-            lambda: self.ctx.client.dig(list(target), collect=api_collect, tool=dig_tool),
+            lambda: self.ctx.client.dig(list(target), collect=api_collect, **options),
             unknown_center=target,
             record_unreachable_action="dig",
         )

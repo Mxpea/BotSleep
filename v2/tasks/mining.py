@@ -41,6 +41,7 @@ from v2.primitives.fluid import FluidPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
 from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier, convertible_planks, nearest_overworld_log, wood_equivalents
+from v2.tasks import tunnel_heading
 from v2.tasks.base import Task
 from v2.tasks.catalogue import OVERWORLD_LOG_TYPES, TaskCatalogue
 from v2.tasks.food import HuntFoodTask, nearby_food_animals
@@ -146,6 +147,8 @@ class MineResourceTask(Task):
     CAVE_SMALL_ALLOW_MAX = 15
     MAX_GRAVITY_CLEARS = 20
 
+    DIRECTED_APPROACH = False
+
     def __init__(
         self,
         ctx: PrimitiveContext,
@@ -167,7 +170,7 @@ class MineResourceTask(Task):
             self.target_y = -53 if gather.preferred_y <= -54 else gather.preferred_y
         else:
             self.target_y = 16
-        self._dig = DigCollectPrimitive(ctx)
+        self._dig = DigCollectPrimitive(ctx, guard_mine_roof=True)
         self._fluid = FluidPrimitive(ctx)
         self._nav = NavigatePrimitive(ctx)
         self._place = PlaceBuildPrimitive(ctx)
@@ -326,6 +329,7 @@ class MineResourceTask(Task):
         if self._trail_loaded_dim == bb.dimension:
             return
         if self._trail_loaded_dim is not None and self._trail_loaded_dim != bb.dimension:
+            self._primary_dir_idx = None
             self._protected_treads.clear()
             self._protected_tread_order.clear()
             self._visited_air.clear()
@@ -355,6 +359,7 @@ class MineResourceTask(Task):
         bb_state: Dict[str, Any] = dict(raw_state) if isinstance(raw_state, dict) else {}
         spine_payload = [list(c) for c in self._ascent_spine]
         bb_state[bb.dimension] = {
+            **bb_state.get(bb.dimension, {}),
             "protected_treads": [list(c) for c in self._protected_tread_order],
             "visited_air": [list(c) for c in self._visited_air_order],
             "ascent_spine": spine_payload,
@@ -498,7 +503,7 @@ class MineResourceTask(Task):
     def _is_safe_to_dig(self, bb: Blackboard, cell: Coord3, *, allow_shallow_floor_water: bool = False,
                         require_dry_faces: bool = False, avoid_cave_breach: bool = False) -> bool:
         self._ensure_trail_loaded(bb)
-        if cell in self._protected_treads:
+        if cell in self._protected_treads or self.ctx.gateway.mining_roof_hazard(bb.dimension, cell, standing=block_coord(bb.pos), entities=bb.entities):
             return False
         if avoid_cave_breach and self._breaches_cave_wall(bb, cell):
             return False
@@ -1318,7 +1323,9 @@ class MineResourceTask(Task):
             if self._primary_dir_idx is None:
                 self._primary_dir_idx = self._dir_idx % len(self._dirs)
             if (
-                vein_dir_idx != self._primary_dir_idx
+                tunnel_heading.course(bb, self.ctx.gateway).get("heading") is not None
+                and dist2_xz(origin, self._survey_ore) <= 4
+                and vein_dir_idx != self._primary_dir_idx
                 and self._ore_excursion_origin is None
                 and self._is_mining_underground(bb, *origin)
             ):
@@ -1474,34 +1481,70 @@ class MineResourceTask(Task):
         allow_small_cave: bool = False,
     ) -> Optional[str]:
         """Try cardinal directions for a checked staircase step or a level mining tunnel."""
-        if self._survey_ore is None:
-            if self._primary_dir_idx is None:
-                self._primary_dir_idx = self._dir_idx % len(self._dirs)
-            start_dir = self._primary_dir_idx
-        else:
-            start_dir = self._dir_idx
-        directions = [(start_dir + n) % len(self._dirs) for n in range(len(self._dirs))]
+        origin = (fx, fy, fz)
+        state = tunnel_heading.course(bb, self.ctx.gateway)
+        if "heading" in state:
+            self._primary_dir_idx = state["heading"]
+        rise = int(ascending) - int(descending)
+        # Only a nearby vein can justify a short excursion away from an established
+        # gallery. Portal worksite/source tasks navigate to explicit destinations.
+        heading = state.get("heading")
+        steer_to = self._survey_ore
+        if steer_to is not None and heading is not None and not self.DIRECTED_APPROACH:
+            dx, dz = self._dirs[heading]
+            ahead = dx * (steer_to[0] - fx) + dz * (steer_to[2] - fz)
+            near = dist2_xz(origin, steer_to) <= 4
+            if self._ore_excursion_origin is not None and dist2_xz(origin, self._ore_excursion_origin) >= 4:
+                near = False
+            if not near and ahead <= 0:
+                steer_to = None
 
-        def _commit_tunnel_dir(chosen_idx: int) -> None:
-            if (
-                self._survey_ore is None
-                and self._ore_excursion_origin is None
-                and self._primary_dir_idx is not None
-                and chosen_idx != (self._primary_dir_idx + 2) % len(self._dirs)
-            ):
-                self._primary_dir_idx = chosen_idx
-        if self._survey_ore is not None:
-            ox, _, oz = self._survey_ore
-            directions.sort(key=lambda i: self._dirs[i][0] * (ox - fx) + self._dirs[i][1] * (oz - fz), reverse=True)
+        starting_faces = []
+        if steer_to is None:
+            forward = self._primary_dir_idx if self._primary_dir_idx is not None else self._dir_idx % 4
+            directions = tunnel_heading.directions(bb, self.ctx.gateway, origin, forward, rise)
+            if not state:
+                directions = list(directions)
+            if not state and self._last_step_cell is None:
+                starting_faces = [i for i in range(4) if i not in directions]
+                directions.extend(starting_faces)
+        else:
+            forward = None
+            ox, _, oz = steer_to
+            directions = [(self._dir_idx + n) % 4 for n in range(4)]
+            gain = {i: self._dirs[i][0] * (ox - fx) + self._dirs[i][1] * (oz - fz) for i in directions}
+            if heading is not None and not self.DIRECTED_APPROACH:
+                if not near:
+                    # A mapped vein ahead may be offset diagonally. Allow a lateral
+                    # cut between forward steps, never an unbounded sideways gallery.
+                    forward = heading
+                    plane = fx if heading % 2 == 0 else fz
+                    lateral = fz if heading % 2 == 0 else fx
+                    bypass = state.get("bypass")
+                    if bypass and bypass[0] == plane and bypass[2] != lateral:
+                        # Another lateral step is justified only to get around a
+                        # verified obstruction with a route back onto the course.
+                        laterals = (set(tunnel_heading.directions(bb, self.ctx.gateway, origin, heading, rise))
+                                    if tunnel_heading.face_blocker(bb, self.ctx.gateway, origin, heading, rise) else set())
+                    elif bypass and bypass[0] == plane:
+                        laterals = {bypass[1]}
+                    else:
+                        laterals = {(heading + 1) % 4, (heading - 1) % 4}
+                    directions = [i for i in directions if i == heading or (gain[i] > 0 and i in laterals)]
+                else:
+                    directions = [i for i in directions if i == heading or gain[i] > 0]
+            directions.sort(key=gain.get, reverse=True)
         risk: Dict[int, Tuple[bool, bool, int]] = {}
-        if avoid_caves or self._is_mining_underground(bb, fx, fy, fz):
-            for i in directions:
-                risk[i] = self._assess_direction_cave_risk(
-                    bb, fx, fy + int(ascending), fz, self._dirs[i][0], self._dirs[i][1], descending=descending
-                )
-            base_order = {i: n for n, i in enumerate(directions)}
-            directions.sort(key=lambda i: (risk[i][0], risk[i][1], risk[i][2], base_order[i]))
+        def cave_risk(index: int) -> Tuple[bool, bool, int]:
+            dx, dz = self._dirs[index]
+            return self._assess_direction_cave_risk(bb, fx, fy + int(ascending), fz, dx, dz, descending=descending)
+
+        if (forward is None or not state) and (avoid_caves or self._is_mining_underground(bb, fx, fy, fz)):
+            risk = {i: cave_risk(i) for i in directions}
+            directions = sorted(directions, key=risk.get)
         for index in directions:
+            record_heading = forward if forward is not None and index not in starting_faces else index
+            record_step = forward is not None or (not state and not self.DIRECTED_APPROACH)
             self._dir_idx = index
             dx, dz = self._dirs[index]
             next_y = fy + int(ascending) - int(descending)
@@ -1525,16 +1568,22 @@ class MineResourceTask(Task):
             if ascending and any(not fetched.get(c) or fetched[c].name in GRAVITY_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS
                                  for c in ceiling):
                 continue
+            if any(not (ent := fetched.get(cell)) or ent.name == "bedrock" for cell in check_cells):
+                continue
+            crowns = [(fx + dx, max(fy, next_y) + 1, fz + dz)]
+            if ascending:
+                crowns.append((fx, fy + 2, fz))
+            if any(self.ctx.gateway.mining_roof_hazard(bb.dimension, crown, standing=origin, entities=bb.entities) for crown in crowns):
+                continue
             floor_ent = fetched.get(floor_cell)
             if next_y == fy and floor_ent is not None and floor_ent.name in AIR_BLOCKS:
                 fill = self._fill_level_gap(bb, (fx, fy, fz), dx, dz, require_rock_face=avoid_caves)
                 if fill is not None:
-                    _commit_tunnel_dir(index)
                     return fill
                 self._dir_idx += 1
                 continue
             if avoid_caves:
-                hard, breached, volume = risk[index]
+                hard, breached, volume = risk.get(index) or cave_risk(index)
                 if hard:
                     self._dir_idx += 1
                     continue
@@ -1583,7 +1632,8 @@ class MineResourceTask(Task):
                             self._gravity_wait_ticks = 0
                     d_out = self._dig.dig_block(bb, cell, collect=is_target or clear_collect)
                     if d_out.status != "FAILED_LOCAL":
-                        _commit_tunnel_dir(index)
+                        if d_out.status == "OK" and record_step:
+                            tunnel_heading.note_step(bb, self.ctx.gateway, record_heading, index, fx, fz)
                         return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
                     if d_out.reason not in {"interrupted", "not_ready", "dead"}:
                         grav_hit = self._detect_blocking_gravity(bb, fx, fy, fz, check_cells)
@@ -1603,9 +1653,12 @@ class MineResourceTask(Task):
             if blocked_by_hazard:
                 self._dir_idx += 1
                 continue
-            n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(next_y), fz + dz + 0.5), tolerance=0.35)
+            n_out = self._nav.step_to(bb, (fx + dx + 0.5, float(next_y), fz + dz + 0.5), tolerance=0.35,
+                                      avoid_block_breaking=lambda _: True)
             if n_out.status != "FAILED_LOCAL":
-                _commit_tunnel_dir(index)
+                if n_out.status in {"OK", "PROGRESSED"} and record_step:
+                    tunnel_heading.note_step(bb, self.ctx.gateway, record_heading, index, fx, fz)
+                    self._primary_dir_idx = tunnel_heading.course(bb, self.ctx.gateway)["heading"]
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
             if n_out.reason not in {"interrupted", "not_ready", "dead"}:
                 grav_hit = self._detect_blocking_gravity(bb, fx, fy, fz, check_cells)
@@ -2586,6 +2639,13 @@ class MineResourceTask(Task):
             )
             if step_res is not None:
                 return step_res
+        rises = [0]
+        if fy > depth:
+            rises.append(-1)
+        if is_ug:
+            rises.append(1)
+        if tunnel_heading.request_review(bb, self.ctx.gateway, rises):
+            return "RUNNING"
         bb.last_failure_reason = "mine:all_directions_blocked"
         return "NEEDS_AI"
 
@@ -2712,6 +2772,8 @@ def ensure_surface_portable_stations(
 class ApproachPortalWorksiteTask(MineResourceTask):
     """Excavate a dry access gallery to a build site embedded in underground rock."""
 
+    DIRECTED_APPROACH = True
+
     def __init__(self, ctx: PrimitiveContext, catalogue: TaskCatalogue, stand: Coord3, front: Coord3) -> None:
         super().__init__(ctx, catalogue, "obsidian", 1, target_y=stand[1])
         self.name = "approach_portal_worksite"
@@ -2792,6 +2854,8 @@ class ApproachPortalWorksiteTask(MineResourceTask):
 
 class ApproachLavaSourceTask(MineResourceTask):
     """Cut a protected staircase to bucket reach of a surveyed underground source."""
+
+    DIRECTED_APPROACH = True
 
     def __init__(self, ctx: PrimitiveContext, catalogue: TaskCatalogue, source: Coord3) -> None:
         super().__init__(ctx, catalogue, "lava_bucket", 1, target_y=source[1] + 1)
