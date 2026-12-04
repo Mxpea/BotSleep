@@ -34,6 +34,7 @@ from scripts.debug_workbench import (
     render_workbench_markdown,
     summarize_competition_scores,
 )
+from scripts.workbench_console import InteractiveWorkbench
 from v2.kernel.client import MinecraftAgentClient
 
 try:
@@ -178,6 +179,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=None, help="Override survival.max_steps")
     parser.add_argument("--keep-connected", action="store_true", help="Pass --keep-connected to each bot worker")
     parser.add_argument("--server-log", default="", help="Optional BotSleepDebug server_events.jsonl for post-run summary")
+    parser.add_argument("--mc-log", default="", help="Optional Leaves mc_server.log path for live workbench tailing")
+    parser.add_argument("--interactive", dest="interactive", action="store_true", default=None, help="Enable interactive workbench console and mixed live log")
+    parser.add_argument("--no-interactive", dest="interactive", action="store_false", help="Disable interactive workbench stdin reader")
     parser.add_argument("--dry-run", action="store_true", help="Generate per-bot configs without connecting or running")
     return parser.parse_args(argv)
 
@@ -438,8 +442,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     api_proc = None
     api_log = None
-    bot_procs: List[Tuple[int, subprocess.Popen]] = []
-    bot_logs = []
+    bot_procs: Dict[int, subprocess.Popen] = {}
+    bot_logs: Dict[int, Any] = {}
     try:
         if args.start_api:
             api_dir = Path(args.api_dir)
@@ -463,31 +467,69 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         for idx, _cfg, _sd, log_dir, cfg_path in bot_entries:
             fh = (log_dir / "stdout.log").open("w", encoding="utf-8", buffering=1)
-            bot_logs.append(fh)
+            bot_logs[idx] = fh
             cmd = [sys.executable, "-u", "main.py", "--config", str(cfg_path)]
             if args.keep_connected:
                 cmd.append("--keep-connected")
             proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=fh, stderr=subprocess.STDOUT)
-            bot_procs.append((idx, proc))
+            bot_procs[idx] = proc
             print(f"Started {args.bot_prefix}{idx} pid={proc.pid}", flush=True)
             if args.launch_delay > 0 and idx < len(bot_entries):
                 time.sleep(args.launch_delay)
 
         results: Dict[int, int] = {}
-        while len(results) < len(bot_procs):
-            for idx, proc in bot_procs:
-                if idx in results:
-                    continue
-                rc = proc.poll()
-                if rc is not None:
-                    results[idx] = rc
-                    print(f"{args.bot_prefix}{idx} exited rc={rc}", flush=True)
-            time.sleep(2.0)
+        interactive = bool(args.interactive) if args.interactive is not None else bool(sys.stdin and sys.stdin.isatty())
+        srv_path = Path(args.server_log) if getattr(args, "server_log", "") else None
+        mc_path = Path(args.mc_log) if getattr(args, "mc_log", "") else (log_root / args.run_id / "mc_server.log")
+        workbench = None
+        if interactive:
+            workbench = InteractiveWorkbench(
+                run_id=args.run_id,
+                root_dir=ROOT,
+                log_root=log_root,
+                runtime_root=runtime_root,
+                bot_prefix=args.bot_prefix,
+                bot_entries=bot_entries,
+                bot_procs=bot_procs,
+                bot_logs=bot_logs,
+                results=results,
+                anchors=anchors,
+                spread=args.spread,
+                min_dist=args.min_dist,
+                keep_connected=args.keep_connected,
+                server_log_path=srv_path,
+                mc_log_path=mc_path,
+                summarizer=summarize_run_bottom_line,
+                rcon_cls=RconManager,
+                client_cls=MinecraftAgentClient,
+                locate_biome_fn=_locate_biome_xz,
+                verify_safe_fn=_verify_safe_spawn_spot,
+            )
+            workbench.print_banner()
+            workbench.start_stdin_reader()
+
+        try:
+            while len(results) < len(bot_entries):
+                for idx, proc in list(bot_procs.items()):
+                    if idx in results:
+                        continue
+                    rc = proc.poll()
+                    if rc is not None:
+                        results[idx] = rc
+                        print(f"{args.bot_prefix}{idx} exited rc={rc}", flush=True)
+                if workbench is not None:
+                    workbench.poll_step()
+                    if workbench.stop_requested:
+                        break
+                    time.sleep(0.5)
+                else:
+                    time.sleep(2.0)
+        except KeyboardInterrupt:
+            print("\n[WORKBENCH] Interrupted; stopping all bots cleanly...", flush=True)
         print("ALL_DONE", results, flush=True)
         run_log_dir = log_root / args.run_id
         if run_log_dir.is_dir():
             try:
-                srv_path = Path(args.server_log) if getattr(args, "server_log", "") else None
                 summary = summarize_run_bottom_line(run_log_dir, server_log_path=srv_path, write_files=True)
                 wb = summary.get("worst_bot") or {}
                 wb_label = wb.get("bot_id") or "-"
@@ -501,7 +543,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"SUMMARY_WARN {exc}", flush=True)
         return 0
     finally:
-        for _idx, proc in bot_procs:
+        for proc in list(bot_procs.values()):
             if proc.poll() is None:
                 try:
                     proc.terminate()
@@ -524,7 +566,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     api_proc.terminate()
                 except Exception:
                     pass
-        for fh in bot_logs:
+        for fh in list(bot_logs.values()):
             try:
                 fh.close()
             except Exception:
