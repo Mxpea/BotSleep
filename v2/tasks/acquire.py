@@ -18,6 +18,7 @@ from v2.domain import (
     FOOD_ITEMS,
     needs_food_to_regenerate,
     FUEL_ITEMS,
+    GREEDY_ORE_ITEMS,
     HAZARD_BLOCKS,
     HOSTILE_MOBS,
     LEAF_BLOCKS,
@@ -486,6 +487,8 @@ class SmeltItemTask(Task):
                 self._vein_bonus_ticks = 6 if missing >= 3 and smelt.input_item in {"raw_iron", "raw_gold"} else 0
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, smelt.input_item, missing))
             if isinstance(self._active_child, AcquireItemTask) and self._active_child.item == smelt.input_item:
+                if not self._active_child.is_finished(bb):
+                    return self.run_child(bb, self._active_child)
                 self._clear_child(bb)
             # Spend spare ticks on an adjacent vein, never on a new tunnel once the order is funded.
             if self._vein_bonus_ticks and raw_have < min(10, max(6, missing + 3)) and bb.health >= 12:
@@ -765,6 +768,10 @@ class AcquireItemTask(Task):
         self._surface_wood_highwater = -1
         self._failed_water_bank: Optional[Tuple[Coord3, float]] = None
         self._water_exit_surface_y: Optional[int] = None
+        self._greedy_vein_active: bool = False
+        self._greedy_vein_anchor: Optional[Coord3] = None
+        self._greedy_vein_cells: Set[Coord3] = set()
+        self._greedy_vein_dug: int = 0
 
     def _try_cast_obsidian_from_lava(self, bb: Blackboard) -> Optional[str]:
         """Cast obsidian by pouring water_bucket beside a nearby stationary lava source when holding diamond_pickaxe."""
@@ -905,6 +912,7 @@ class AcquireItemTask(Task):
     def is_finished(self, bb: Blackboard) -> bool:
         return (
             bb.inventory_counts.get(self.item, 0) >= self.count
+            and not self._greedy_vein_active
             and not self._should_pickup_placed_table(bb)
             and (self._active_child is None or self._active_child.is_finished(bb))
         )
@@ -915,6 +923,7 @@ class AcquireItemTask(Task):
         self._table_pickup_attempted = False
         self._table_pickup_failures = 0
         self._reentry_checked = False
+        self._gravel_replants = 0
         self._trunk_base = None
         self._trunk_step3_done = False
         self._trunk_step3_attempts = 0
@@ -923,6 +932,10 @@ class AcquireItemTask(Task):
         self._surface_wood_steps = 0
         self._surface_wood_highwater = -1
         self._water_exit_surface_y = None
+        self._greedy_vein_active = False
+        self._greedy_vein_anchor = None
+        self._greedy_vein_cells.clear()
+        self._greedy_vein_dug = 0
         super().stop(bb)
 
     def _acquire_liquid_bucket(self, bb: Blackboard, liquid_name: str) -> str:
@@ -1154,19 +1167,35 @@ class AcquireItemTask(Task):
         if not near_ground_cols:
             return None, True
 
-        ground_coords = [(tx, base_y - 1, tz) for tx, base_y, tz, _ in near_ground_cols]
+        ground_coords: List[Coord3] = []
+        for tx, base_y, tz, _ in near_ground_cols:
+            ground_coords.extend(((tx, base_y - 1, tz), (tx, base_y - 2, tz), (tx, base_y - 3, tz)))
         ground_map = self.ctx.gateway.prefetch_blocks(bb.dimension, ground_coords, max_age=10.0)
-        grounded: List[Tuple[int, float, Coord3]] = []
+        grounded: List[Tuple[int, int, float, Coord3]] = []
         for tx, base_y, tz, has_species in near_ground_cols:
-            g_ent = ground_map.get((tx, base_y - 1, tz))
-            if _is_valid_trunk_ground(g_ent.name if g_ent is not None else None):
+            g1 = ground_map.get((tx, base_y - 1, tz))
+            g2 = ground_map.get((tx, base_y - 2, tz))
+            g3 = ground_map.get((tx, base_y - 3, tz))
+            trunk_y: Optional[int] = None
+            is_partial = False
+            if _is_valid_trunk_ground(g1.name if g1 is not None else None):
+                trunk_y = base_y
+            elif g1 is not None and g1.name in AIR_BLOCKS:
+                if _is_valid_trunk_ground(g2.name if g2 is not None else None):
+                    trunk_y = base_y - 1
+                    is_partial = True
+                elif g2 is not None and g2.name in AIR_BLOCKS and _is_valid_trunk_ground(g3.name if g3 is not None else None):
+                    trunk_y = base_y - 2
+                    is_partial = True
+            if trunk_y is not None:
                 hdist = math.hypot((tx + 0.5) - bb.pos[0], (tz + 0.5) - bb.pos[2])
-                grounded.append((0 if has_species else 1, hdist, (tx, base_y, tz)))
+                tier_pri = 0 if (is_partial and hdist <= 10.0) else (1 if has_species else 2)
+                grounded.append((tier_pri, 0 if has_species else 1, hdist, (tx, trunk_y, tz)))
 
         if not grounded:
             return None, True
-        grounded.sort(key=lambda item: (item[0], item[1]))
-        return grounded[0][2], True
+        grounded.sort(key=lambda item: (item[0], item[1], item[2]))
+        return grounded[0][3], True
 
     def _collect_reachable_trunk_logs(self, bb: Blackboard, trunk_base: Coord3) -> List[Coord3]:
         """Step 4: gather bottom-up reachable logs in (tx, base_y+2..+6, tz) and attached 2x2/low-branch logs."""
@@ -1354,12 +1383,12 @@ class AcquireItemTask(Task):
                     continue
                 return "RUNNING"
 
-            # Step 3: step to trunk base (tx + 0.5, float(base_y), tz + 0.5) with tolerance=1.2 (never build scaffolds)
+            # Step 3: step to trunk base (tx + 0.5, float(base_y), tz + 0.5) tightly so Y+4 logs are in eye reach
             approach_pos = (tx + 0.5, float(base_y), tz + 0.5)
-            close_enough = dist2_xz(bb.pos, approach_pos) <= 1.6 and abs(bb.pos[1] - base_y) <= 1.2
-            if not self._trunk_step3_done and not close_enough and dist3(bb.pos, approach_pos) > 1.2:
+            close_enough = dist2_xz(bb.pos, approach_pos) <= 0.9 and abs(bb.pos[1] - base_y) <= 1.2
+            if not self._trunk_step3_done and not close_enough and dist3(bb.pos, approach_pos) > 0.9:
                 self._trunk_step3_attempts += 1
-                nav = self._dig._nav.step_to(bb, approach_pos, tolerance=1.2, allow_scaffold=False)
+                nav = self._dig._nav.step_to(bb, approach_pos, tolerance=0.85, allow_scaffold=False)
                 if nav.status == "UNKNOWN":
                     return "UNKNOWN"
                 if nav.status == "PROGRESSED":
@@ -1511,6 +1540,117 @@ class AcquireItemTask(Task):
             return None
         return min(tiers, key=lambda t: PICKAXE_TIERS.index(t) if t in PICKAXE_TIERS else len(PICKAXE_TIERS))
 
+    def _seed_greedy_vein(self, cell: Coord3) -> None:
+        if self.item not in GREEDY_ORE_ITEMS:
+            return
+        self._greedy_vein_active = True
+        self._greedy_vein_anchor = cell
+        cx, cy, cz = cell
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if dx == 0 and dy == 0 and dz == 0:
+                        continue
+                    self._greedy_vein_cells.add((cx + dx, cy + dy, cz + dz))
+        self._greedy_vein_cells.discard(cell)
+
+    def _clear_greedy_vein(self) -> None:
+        self._greedy_vein_active = False
+        self._greedy_vein_anchor = None
+        self._greedy_vein_cells.clear()
+
+    def _step_greedy_vein(self, bb: Blackboard) -> str:
+        """Finish safely reachable adjacent ore blocks exposed around an already-dug ore block."""
+        drop_out = self._dig.pickup_pending_drop(bb)
+        if drop_out is not None:
+            if drop_out.status == "UNKNOWN":
+                return "UNKNOWN"
+            if drop_out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick >= 1:
+                return "RUNNING"
+
+        gather = self.catalogue.gathering.get(self.item)
+        max_vein_digs = 16 if self.item == "coal" else 12
+        inv = bb.inventory_counts
+        fx, fy, fz = block_coord(bb.pos)
+        inv_dict = bb.inventory if isinstance(bb.inventory, dict) else {}
+        bag_blocked = (
+            "empty_slots" in inv_dict
+            and int(inv_dict.get("empty_slots") or 0) == 0
+            and int(inv.get(self.item, 0)) % 64 == 0
+        )
+        hostile_near = any(
+            isinstance(ent, dict)
+            and (str(ent.get("name") or "") in HOSTILE_MOBS or str(ent.get("type") or "") == "hostile")
+            and isinstance(ent.get("pos"), (list, tuple))
+            and len(ent["pos"]) == 3
+            and abs(float(ent["pos"][1]) - fy) <= 5.0
+            and dist3(bb.pos, ent["pos"]) <= 14.0
+            for ent in bb.entities
+        )
+        if (
+            gather is None
+            or self.item not in GREEDY_ORE_ITEMS
+            or self._greedy_vein_anchor is None
+            or self._greedy_vein_dug >= max_vein_digs
+            or bb.health < 12.0
+            or hostile_near
+            or (gather.min_pickaxe and not _has_pickaxe_tier(inv, gather.min_pickaxe))
+            or bag_blocked
+            or dist3(bb.pos, self._greedy_vein_anchor) > 7.0
+        ):
+            self._clear_greedy_vein()
+            return "COMPLETED"
+
+        under_feet = (fx, fy - 1, fz)
+        protected = set(bb.get("protected_cells") or ()) | {under_feet}
+        block_set = set(gather.block_types)
+        cands = [
+            c for c in self._greedy_vein_cells
+            if c not in protected
+            and (fy - 1) <= c[1] <= (fy + 3)
+            and dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) <= 5.5
+            and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "dig")
+        ]
+        if not cands:
+            self._clear_greedy_vein()
+            return "COMPLETED"
+
+        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, cands, max_age=0.5)
+        ores: List[Coord3] = []
+        for c in cands:
+            ent = fetched.get(c)
+            if ent is not None and ent.name in block_set:
+                ores.append(c)
+            else:
+                self._greedy_vein_cells.discard(c)
+        if not ores:
+            self._clear_greedy_vein()
+            return "COMPLETED"
+
+        ores.sort(key=lambda c: dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)))
+        underground = bb.dimension == "overworld" and bb.pos[1] < 54.0
+        for c in ores:
+            safe = _underground_block_safe_from_cave(self.ctx, bb, c) if underground else _surface_ore_safe_from_cave(self.ctx, bb, c)
+            if not safe:
+                self._greedy_vein_cells.discard(c)
+                continue
+            out = self._dig.dig_block(bb, c, collect=True)
+            if out.status == "UNKNOWN":
+                return "UNKNOWN"
+            if out.status == "OK":
+                self._greedy_vein_dug += 1
+                self._greedy_vein_cells.discard(c)
+                self._seed_greedy_vein(c)
+                return "RUNNING"
+            if out.status == "PROGRESSED":
+                return "RUNNING"
+            self._greedy_vein_cells.discard(c)
+            if bb.writes_this_tick >= 1:
+                return "RUNNING"
+
+        self._clear_greedy_vein()
+        return "COMPLETED"
+
     def on_tick(self, bb: Blackboard) -> str:
         if self._depth > 10:
             bb.last_failure_reason = f"recursion_depth_exceeded:{self.item}"
@@ -1518,6 +1658,17 @@ class AcquireItemTask(Task):
 
         have = bb.inventory_counts.get(self.item, 0)
         if have >= self.count:
+            if (
+                self._active_child is not None
+                and getattr(self._active_child, "_greedy_vein_active", False)
+            ):
+                if not self._active_child.is_finished(bb):
+                    return self.run_child(bb, self._active_child)
+                self._clear_child(bb)
+            if self._greedy_vein_active:
+                greedy_res = self._step_greedy_vein(bb)
+                if greedy_res != "COMPLETED":
+                    return greedy_res
             if self._should_pickup_placed_table(bb):
                 p = self._placed_table_pos or _get_owned_station_pos(bb, self.ctx.gateway.db, "crafting_table")
                 if p is not None:
@@ -1740,6 +1891,8 @@ class AcquireItemTask(Task):
                 bb, gather.block_types, radius=gather_radius, collect=True, max_dy=max_dy, candidate_filter=ore_filter
             )
             if out.status in {"OK", "PROGRESSED"}:
+                if out.status == "OK" and self.item in GREEDY_ORE_ITEMS and self._dig.last_dug_cell is not None:
+                    self._seed_greedy_vein(self._dig.last_dug_cell)
                 self.local_failures = 0
                 return "RUNNING"
             # If the nearest exposed block was an unreachable pocket, it has now been blacklisted -> retry up to 2x,

@@ -61,6 +61,7 @@ class DigCollectPrimitive:
         self._ore_support_attempted: Set[Tuple[str, Coord3]] = set()
         self._shelf_edge_attempts: Set[Tuple[str, Coord3]] = set()
         self._skip_upstream_collect_until: float = 0.0
+        self.last_dug_cell: Optional[Coord3] = None
 
     def clear_cache(self) -> None:
         """Pure-memory reset of vein queue, close-approach attempts, and drop hints."""
@@ -74,6 +75,7 @@ class DigCollectPrimitive:
         self._ore_support_attempted.clear()
         self._shelf_edge_attempts.clear()
         self._skip_upstream_collect_until = 0.0
+        self.last_dug_cell = None
 
     @staticmethod
     def _is_item_entity(ent: Dict[str, Any]) -> bool:
@@ -476,6 +478,7 @@ class DigCollectPrimitive:
         )
         wall_ms = (time.monotonic() - t0) * 1000.0
         if out.status == "OK":
+            self.last_dug_cell = target
             if api_collect:
                 raw_dig_ms = out.details.get("dig_ms") if isinstance(out.details, dict) else None
                 slow_overhead = (

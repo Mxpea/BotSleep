@@ -14,6 +14,7 @@ from v2.domain import (
     HOSTILE_MOBS,
     LEAF_BLOCKS,
     LIQUID_BLOCKS,
+    LOG_BLOCKS,
     NON_SOLID_BLOCKS,
     OVERWORLD_LOG_TYPES,
     PASS_THROUGH_BLOCKS,
@@ -86,8 +87,24 @@ def nearby_surface_height(bb: Blackboard, gateway: VirtualWorldGateway) -> int:
     return max(62, entry[1]) if entry is not None and dist2_xz(bb.pos, entry) <= 64 else 62
 
 
+_NON_UNDERGROUND_OVERHEAD_EXTRA = frozenset({
+    "mushroom_stem", "bee_nest", "mangrove_roots", "muddy_mangrove_roots",
+})
+_NON_UNDERGROUND_OVERHEAD_SUFFIXES = (
+    "_log", "_wood", "_stem", "_hyphae", "_leaves", "_mushroom_block",
+)
+
+
+def is_non_underground_overhead(name: str) -> bool:
+    """Return True for air, non-solid blocks, and tree/fungus canopy/trunk blocks (not underground rock ceilings)."""
+    return (
+        name in (AIR_BLOCKS | LEAF_BLOCKS | LOG_BLOCKS | NON_SOLID_BLOCKS | _NON_UNDERGROUND_OVERHEAD_EXTRA)
+        or name.endswith(_NON_UNDERGROUND_OVERHEAD_SUFFIXES)
+    )
+
+
 def is_underground(bb: Blackboard, gateway: VirtualWorldGateway, *, min_surface_y: int = 58) -> bool:
-    """Return True when overworld bot sits below min_surface_y beneath a solid ceiling."""
+    """Return True when overworld bot sits below min_surface_y beneath a solid non-tree ceiling."""
     if bb.dimension != "overworld":
         return False
     fx, fy, fz = block_coord(bb.pos)
@@ -96,7 +113,7 @@ def is_underground(bb: Blackboard, gateway: VirtualWorldGateway, *, min_surface_
     column = [(fx, fy + dy, fz) for dy in range(2, 8)]
     fetched = gateway.prefetch_blocks(bb.dimension, column, max_age=4.0)
     return any(
-        (ent := fetched.get(c)) is not None and ent.name not in (AIR_BLOCKS | LEAF_BLOCKS | NON_SOLID_BLOCKS)
+        (ent := fetched.get(c)) is not None and not is_non_underground_overhead(ent.name)
         for c in column
     )
 

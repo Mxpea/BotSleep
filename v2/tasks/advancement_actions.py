@@ -234,6 +234,8 @@ class InteractBlockAdvTask(_AdvPluginBase):
             return self._step_plant_seed(bb)
 
         if self.target == "sleep_in_bed":
+            if bb.get("bed_spawn_bound"):
+                return "COMPLETED"
             alt_bed = craftable_bed_from_wool(bb.inventory_counts)
             if (
                 isinstance(self._active_child, AcquireItemTask)
@@ -251,32 +253,10 @@ class InteractBlockAdvTask(_AdvPluginBase):
             if bb.dimension != "overworld":
                 bb.last_failure_reason = "sleep_in_bed:not_overworld"
                 return "NEEDS_AI"
-            tod = int(bb.status.get("time_of_day", 1000)) % 24000
-            is_night_or_rain = 12541 <= tod <= 23458 or bool(bb.status.get("is_raining"))
-            if not is_night_or_rain:
-                if not bb.get("bed_spawn_bound") and not bool(bb.status.get("in_water") or bb.status.get("submerged")):
-                    pos = _as_coord3(placed_beds[0].get("pos")) if placed_beds else None
-                    if pos is None:
-                        pos, st = self._ensure_placed_block(bb, bed_item or "white_bed")
-                        if st is not None or pos is None:
-                            return st or "RUNNING"
-                    out = self._interact_block_step(bb, pos)
-                    if out.status == "UNKNOWN":
-                        return "UNKNOWN"
-                    if out.status == "OK":
-                        bb.set("bed_spawn_bound", (bb.dimension, pos), writer=self.name)
-                        db = self.ctx.gateway.db
-                        if db is not None and hasattr(db, "save_landmark"):
-                            db.save_landmark(bb.dimension, "spawn_bed", "latest", pos)
-                        bb.last_failure_reason = "sleep_in_bed:wait_night"
-                        return "NEEDS_AI"
-                    if out.status == "FAILED_LOCAL":
-                        bb.last_failure_reason = "sleep_in_bed:wait_night"
-                        return "NEEDS_AI"
-                    return "RUNNING"
-                # Bed crafted/secured and spawn bound; defer cleanly until dusk so bot never wastes daytime looping on bed!
-                bb.last_failure_reason = "sleep_in_bed:wait_night"
+            if bool(bb.status.get("in_water") or bb.status.get("submerged")):
+                bb.last_failure_reason = "sleep_in_bed:in_water"
                 return "NEEDS_AI"
+            # Server cannot advance night via sleeping; bed interaction sets respawn point day or night.
             pos = _as_coord3(placed_beds[0].get("pos")) if placed_beds else None
             if pos is None:
                 pos, st = self._ensure_placed_block(bb, bed_item or "white_bed")
@@ -291,6 +271,9 @@ class InteractBlockAdvTask(_AdvPluginBase):
                 if db is not None and hasattr(db, "save_landmark"):
                     db.save_landmark(bb.dimension, "spawn_bed", "latest", pos)
                 return "COMPLETED"
+            if out.status == "FAILED_LOCAL":
+                bb.last_failure_reason = f"sleep_in_bed:{out.reason}"
+                return "NEEDS_AI"
             return "RUNNING"
 
         if self.target == "make_a_sign_glow":

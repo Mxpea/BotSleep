@@ -351,10 +351,9 @@ class CompetitionScheduler:
             # 1) Hard capability gate (don't try diamond/nether tasks before unlocked unless close)
             unmet_caps = (spec.capabilities_req - caps) if spec is not None else frozenset()
             gate_mult = 0.08 if unmet_caps else 1.0
-            if aid == "minecraft:adventure/sleep_in_bed" and not is_night_or_rain and bb.dimension == "overworld":
-                # Wait until dusk once spawn is bound; before binding, allow daytime place+interact immediately
-                if has_bed_item and bed_spawn_bound:
-                    gate_mult *= 0.05
+            if aid == "minecraft:adventure/sleep_in_bed" and bb.dimension == "overworld" and bed_spawn_bound:
+                # Server cannot sleep; once respawn point is bound, stop re-scheduling bed interaction day or night
+                gate_mult *= 0.02
 
             # 2) Opportunistic 24m trigger boost + unseen-entity gating (all unseen entity tasks gated regardless of inventory)
             opp_mult = 2.2 if (is_opp and not unmet_caps) else (1.25 if is_opp else 1.0)
@@ -398,7 +397,7 @@ class CompetitionScheduler:
             decay = 0.55 ** fails
             surface_mult = 1.0
             if bb.dimension == "overworld" and bb.pos[1] >= 56.0:
-                if aid == "minecraft:adventure/sleep_in_bed" and not is_night_or_rain:
+                if aid == "minecraft:adventure/sleep_in_bed":
                     if has_bed_item and not bed_spawn_bound:
                         surface_mult = 2.5
                     elif not has_bed_item and not bed_spawn_bound and tod < 12000 and "sheep" in signals:

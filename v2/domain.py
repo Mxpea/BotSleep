@@ -79,6 +79,10 @@ ROCK_STONE_PICK_BLOCKS: FrozenSet[str] = STABLE_ROCK_BLOCKS | frozenset({
     "calcite", "dripstone_block", "red_sandstone", "smooth_stone",
     "stone_bricks", "mossy_cobblestone", "end_stone",
 })
+GREEDY_ORE_ITEMS: FrozenSet[str] = frozenset({
+    "coal", "raw_iron", "raw_copper", "raw_gold", "diamond",
+    "lapis_lazuli", "redstone", "emerald", "quartz",
+})
 SOFT_OCCLUDERS: FrozenSet[str] = frozenset({
     "short_grass", "tall_grass", "fern", "large_fern", "bush", "dead_bush", "snow",
     "dandelion", "poppy", "sugar_cane", "vine", "leaf_litter", "dirt", "grass_block",

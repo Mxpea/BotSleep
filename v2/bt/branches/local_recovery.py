@@ -100,6 +100,7 @@ class LocalRecoveryBranch(Node):
         enable_auto_sleep: bool = True,
         sleep_radius: int = 16,
         bed_scan_interval: float = 8.0,
+        respawn_bind_only: bool = False,
         unstuck: Optional[PhysicalUnstuckBranch] = None,
     ) -> None:
         super().__init__("LocalRecoveryBranch")
@@ -110,6 +111,7 @@ class LocalRecoveryBranch(Node):
         self.enable_auto_sleep = bool(enable_auto_sleep)
         self.sleep_radius = int(sleep_radius)
         self.bed_scan_interval = max(1.0, float(bed_scan_interval))
+        self.respawn_bind_only = bool(respawn_bind_only)
         self._swimmer = SurfaceSwimExecutor(gateway.client, journal)
         self._unstuck = unstuck or PhysicalUnstuckBranch(gateway, journal)
         self._last_bed_scan_at: float = 0.0
@@ -1198,39 +1200,50 @@ class LocalRecoveryBranch(Node):
                     if trunk_res is not None:
                         return trunk_res
 
-        # 4) Opportunistic auto-sleep at night using cached/throttled typed gateway bed scan
+        # 4) Opportunistic auto-sleep / respawn-point bind using cached/throttled typed gateway bed scan
         if self.enable_auto_sleep and not st.get("is_sleeping", False):
             tod = int(st.get("time_of_day", 1000)) % 24000
-            if 12541 <= tod <= 23458:
-                beds = self._find_nearby_beds(bb)
-                if beds:
-                    bed_coord = beds[0]
-                    bpos = list(bed_coord)
-                    attempts = self._bed_attempts.get(bed_coord, 0) + 1
-                    self._bed_attempts[bed_coord] = attempts
-                    if attempts > 4:
-                        self._bed_attempts.pop(bed_coord, None)
-                        self.gateway.unreachable.record_failure(
-                            bb.dimension, bed_coord, "sleep", "bed_approach_stalled", threshold=1,
-                        )
-                        return Status.FAILURE
-                    dist = math.dist(bb.pos, (bpos[0] + 0.5, bpos[1] + 0.5, bpos[2] + 0.5))
-                    if dist > 2.5:
-                        bb.last_action_outcome = "recovery_approach_bed"
-                        res = self._write_action(
-                            bb, "move_to", {"x": bpos[0], "y": bpos[1], "z": bpos[2], "range": 2.0},
-                            lambda: self.gateway.client.move_to(bpos[0], bpos[1], bpos[2], range=2.0, timeout_ms=8000),
-                        )
-                        if res == Status.FAILURE:
-                            self.gateway.unreachable.record_failure(bb.dimension, bed_coord, "sleep", "approach_failed")
-                        return res
-                    bb.last_action_outcome = "recovery_sleep"
+            if self.respawn_bind_only:
+                if bb.dimension != "overworld" or bool(bb.get("bed_spawn_bound")):
+                    return Status.FAILURE
+            elif not (12541 <= tod <= 23458):
+                return Status.FAILURE
+            beds = self._find_nearby_beds(bb)
+            if beds:
+                bed_coord = beds[0]
+                bpos = list(bed_coord)
+                attempts = self._bed_attempts.get(bed_coord, 0) + 1
+                self._bed_attempts[bed_coord] = attempts
+                if attempts > 4:
+                    self._bed_attempts.pop(bed_coord, None)
+                    self.gateway.unreachable.record_failure(
+                        bb.dimension, bed_coord, "sleep", "bed_approach_stalled", threshold=1,
+                    )
+                    return Status.FAILURE
+                dist = math.dist(bb.pos, (bpos[0] + 0.5, bpos[1] + 0.5, bpos[2] + 0.5))
+                if dist > 2.5:
+                    bb.last_action_outcome = "recovery_approach_bed"
                     res = self._write_action(
-                        bb, "interact", {"pos": bpos},
-                        lambda: self.gateway.client.interact(pos=bpos),
+                        bb, "move_to", {"x": bpos[0], "y": bpos[1], "z": bpos[2], "range": 2.0},
+                        lambda: self.gateway.client.move_to(bpos[0], bpos[1], bpos[2], range=2.0, timeout_ms=8000),
                     )
                     if res == Status.FAILURE:
-                        self.gateway.unreachable.record_failure(bb.dimension, bed_coord, "sleep", "interact_failed")
+                        self.gateway.unreachable.record_failure(bb.dimension, bed_coord, "sleep", "approach_failed")
                     return res
+                bb.last_action_outcome = "recovery_bind_respawn" if self.respawn_bind_only else "recovery_sleep"
+                res = self._write_action(
+                    bb, "interact", {"pos": bpos},
+                    lambda: self.gateway.client.interact(pos=bpos),
+                )
+                if res == Status.FAILURE:
+                    self.gateway.unreachable.record_failure(bb.dimension, bed_coord, "sleep", "interact_failed")
+                elif self.respawn_bind_only and res == Status.RUNNING and not bb.get("pending_frozen"):
+                    bb.set("bed_spawn_bound", (bb.dimension, bed_coord), writer=self.name)
+                    if self.gateway.db is not None and hasattr(self.gateway.db, "save_landmark"):
+                        self.gateway.db.save_landmark(bb.dimension, "spawn_bed", "latest", bed_coord)
+                    self.gateway.unreachable.record_failure(
+                        bb.dimension, bed_coord, "sleep", "respawn_bound", threshold=1,
+                    )
+                return res
 
         return Status.FAILURE

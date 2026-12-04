@@ -13,6 +13,7 @@ from v2.domain import (
     Coord3,
     FOOD_ITEMS,
     GRAVITY_BLOCKS,
+    GREEDY_ORE_ITEMS,
     needs_food_to_regenerate,
     HAZARD_BLOCKS,
     HOSTILE_MOBS,
@@ -48,6 +49,7 @@ from v2.tasks.surface import (
     check_underground_tool_and_wood_guard,
     handle_active_tool_or_surface_child,
     has_explicit_pickaxe_durability,
+    is_non_underground_overhead,
     is_underground,
     load_anchor_landmark,
     nearby_surface_height,
@@ -213,9 +215,13 @@ class MineResourceTask(Task):
         self._primary_dir_idx: Optional[int] = None
         self._ore_excursion_origin: Optional[Coord3] = None
         self._ore_return_steps: int = 0
+        self._greedy_vein_active: bool = False
+        self._greedy_vein_anchor: Optional[Coord3] = None
+        self._greedy_vein_cells: Set[Coord3] = set()
+        self._greedy_vein_dug: int = 0
 
     def is_finished(self, bb: Blackboard) -> bool:
-        return bb.inventory_counts.get(self.item, 0) >= self.count
+        return bb.inventory_counts.get(self.item, 0) >= self.count and not self._greedy_vein_active
 
     def stop(self, bb: Blackboard) -> None:
         self._dig.clear_cache()
@@ -247,6 +253,10 @@ class MineResourceTask(Task):
         self._primary_dir_idx = None
         self._ore_excursion_origin = None
         self._ore_return_steps = 0
+        self._greedy_vein_active = False
+        self._greedy_vein_anchor = None
+        self._greedy_vein_cells.clear()
+        self._greedy_vein_dug = 0
         super().stop(bb)
 
     PROTECTED_STATIONS = frozenset({
@@ -765,6 +775,7 @@ class MineResourceTask(Task):
         inv = bb.inventory_counts
         if (
             not self._is_mining_underground(bb, fx, fy, fz)
+            or (fy >= 58 and not is_underground(bb, self.ctx.gateway, min_surface_y=fy + 1))
             or bb.writes_this_tick >= 1
             or not any(inv.get(p, 0) > 0 for p in PICKAXE_TIERS)
         ):
@@ -847,6 +858,8 @@ class MineResourceTask(Task):
             if b0 in self._visited_air or b1 in self._visited_air:
                 continue
             side_probe.extend((b0, b1, far0, far1, fl))
+            if fy >= 56:
+                side_probe.extend((b0[0], b0[1] + dy, b0[2]) for dy in (2, 3, 4, 5))
             side_tuples.append((sx, sz, b0, b1, far0, far1, fl))
         if not side_tuples:
             return None
@@ -858,6 +871,12 @@ class MineResourceTask(Task):
             ef0 = fetched.get(far0)
             ef1 = fetched.get(far1)
             if fl_ent is None or fl_ent.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS):
+                continue
+            if fy >= 56 and not any(
+                (ce := fetched.get((b0[0], b0[1] + dy, b0[2]))) is not None
+                and not is_non_underground_overhead(ce.name)
+                for dy in (2, 3, 4, 5)
+            ):
                 continue
             far_open = (
                 (ef0 is not None and ef0.name in AIR_BLOCKS and far0 not in self._visited_air)
@@ -1214,19 +1233,20 @@ class MineResourceTask(Task):
                     return True
         nbs = [(ox + 1, oy, oz), (ox - 1, oy, oz), (ox, oy + 1, oz), (ox, oy - 1, oz), (ox, oy, oz + 1), (ox, oy, oz - 1)]
         fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, nbs, max_age=3.0)
-        if any(
-            c not in self._visited_air and (e := fetched.get(c)) is not None and e.name == "cave_air"
-            for c in nbs
-        ):
-            return True
+        cave_air_seeds: List[Coord3] = [
+            c for c in nbs
+            if c not in self._visited_air and (e := fetched.get(c)) is not None and e.name == "cave_air"
+        ]
         for sox in (-1, 0, 1):
             for soy in (-1, 0, 1):
                 for soz in (-1, 0, 1):
                     sc = (ox + sox, oy + soy, oz + soz)
-                    if sc in self._visited_air:
+                    if sc in self._visited_air or sc in cave_air_seeds:
                         continue
                     if self.ctx.gateway.section_block_name(bb.dimension, sc, max_age=3.0) == "cave_air":
-                        return True
+                        cave_air_seeds.append(sc)
+        if cave_air_seeds and self._estimate_cave_volume(bb, cave_air_seeds, max_cells=4) >= 2:
+            return True
         has_solid_nb = any(
             (e := fetched.get(c)) is not None and e.name not in (AIR_BLOCKS | LIQUID_BLOCKS)
             for c in nbs
@@ -1392,6 +1412,8 @@ class MineResourceTask(Task):
         if out.status == "UNKNOWN":
             return "UNKNOWN"
         if out.status in {"OK", "PROGRESSED"}:
+            if out.status == "OK" and self.item in GREEDY_ORE_ITEMS and self._dig.last_dug_cell is not None:
+                self._seed_greedy_vein(self._dig.last_dug_cell)
             return "RUNNING"
         if self._primary_dir_idx is not None:
             self._dir_idx = self._primary_dir_idx
@@ -1928,6 +1950,118 @@ class MineResourceTask(Task):
         self._descent_site_verified = True
         return "RUNNING" if bb.writes_this_tick >= 1 else None
 
+    def _seed_greedy_vein(self, cell: Coord3) -> None:
+        """Record an exposed ore cell's 26-neighborhood for bounded safe vein completion."""
+        if self.item not in GREEDY_ORE_ITEMS:
+            return
+        self._greedy_vein_active = True
+        self._greedy_vein_anchor = cell
+        cx, cy, cz = cell
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if dx == 0 and dy == 0 and dz == 0:
+                        continue
+                    self._greedy_vein_cells.add((cx + dx, cy + dy, cz + dz))
+        self._greedy_vein_cells.discard(cell)
+
+    def _clear_greedy_vein(self) -> None:
+        self._greedy_vein_active = False
+        self._greedy_vein_anchor = None
+        self._greedy_vein_cells.clear()
+
+    def _step_greedy_vein(self, bb: Blackboard, gather: Any, is_ug: bool) -> str:
+        """Finish safely reachable adjacent matching ore blocks in the active vein before exiting."""
+        drop_out = self._dig.pickup_pending_drop(bb)
+        if drop_out is not None:
+            if drop_out.status == "UNKNOWN":
+                return "UNKNOWN"
+            if drop_out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick >= 1:
+                return "RUNNING"
+
+        max_vein_digs = 16 if self.item == "coal" else 12
+        min_tier = gather.min_pickaxe or "wooden_pickaxe"
+        inv = bb.inventory_counts
+        fx, fy, fz = block_coord(bb.pos)
+        inv_dict = bb.inventory if isinstance(bb.inventory, dict) else {}
+        bag_blocked = (
+            "empty_slots" in inv_dict
+            and int(inv_dict.get("empty_slots") or 0) == 0
+            and int(inv.get(self.item, 0)) % 64 == 0
+        )
+        hostile_near = any(
+            isinstance(ent, dict)
+            and (str(ent.get("name") or "") in HOSTILE_MOBS or str(ent.get("type") or "") == "hostile")
+            and isinstance(ent.get("pos"), (list, tuple))
+            and len(ent["pos"]) == 3
+            and abs(float(ent["pos"][1]) - fy) <= 5.0
+            and dist3(bb.pos, ent["pos"]) <= 14.0
+            for ent in bb.entities
+        )
+        if (
+            self.item not in GREEDY_ORE_ITEMS
+            or self._greedy_vein_anchor is None
+            or self._greedy_vein_dug >= max_vein_digs
+            or bb.health < 12.0
+            or hostile_near
+            or (gather.min_pickaxe and not _has_pickaxe_tier(inv, gather.min_pickaxe))
+            or _pickaxe_effective_durability(bb, min_tier) <= 8
+            or bag_blocked
+            or dist3(bb.pos, self._greedy_vein_anchor) > 7.0
+        ):
+            self._clear_greedy_vein()
+            return "COMPLETED"
+
+        under_feet = (fx, fy - 1, fz)
+        protected = self._protected_treads | set(bb.get("protected_cells") or ()) | {under_feet}
+        block_set = set(gather.block_types)
+        cands = [
+            c for c in self._greedy_vein_cells
+            if c not in protected
+            and (fy - 1) <= c[1] <= (fy + 3)
+            and dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)) <= 5.5
+            and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "dig")
+        ]
+        if not cands:
+            self._clear_greedy_vein()
+            return "COMPLETED"
+
+        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, cands, max_age=0.5)
+        ores: List[Coord3] = []
+        for c in cands:
+            ent = fetched.get(c)
+            if ent is not None and ent.name in block_set:
+                ores.append(c)
+            else:
+                self._greedy_vein_cells.discard(c)
+        if not ores:
+            self._clear_greedy_vein()
+            return "COMPLETED"
+
+        ores.sort(key=lambda c: dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)))
+        for c in ores:
+            if self.vein_behind_wall(bb, c) or not self._is_safe_to_dig(
+                bb, c, allow_shallow_floor_water=False, avoid_cave_breach=is_ug
+            ):
+                self._greedy_vein_cells.discard(c)
+                continue
+            out = self._dig.dig_block(bb, c, collect=True)
+            if out.status == "UNKNOWN":
+                return "UNKNOWN"
+            if out.status == "OK":
+                self._greedy_vein_dug += 1
+                self._greedy_vein_cells.discard(c)
+                self._seed_greedy_vein(c)
+                return "RUNNING"
+            if out.status == "PROGRESSED":
+                return "RUNNING"
+            self._greedy_vein_cells.discard(c)
+            if bb.writes_this_tick >= 1:
+                return "RUNNING"
+
+        self._clear_greedy_vein()
+        return "COMPLETED"
+
     def on_tick(self, bb: Blackboard) -> str:
         gather = self.catalogue.gathering.get(self.item)
         if gather is None:
@@ -1939,6 +2073,11 @@ class MineResourceTask(Task):
         child_res = self._handle_active_tool_or_surface_child(bb)
         if child_res is not None:
             return child_res
+
+        if bb.inventory_counts.get(self.item, 0) >= self.count:
+            if self._greedy_vein_active:
+                return self._step_greedy_vein(bb, gather, self._is_mining_underground(bb, fx, fy, fz))
+            return "COMPLETED"
 
         inv = bb.inventory_counts
         min_tier = gather.min_pickaxe or "wooden_pickaxe"
@@ -2145,6 +2284,8 @@ class MineResourceTask(Task):
             and self._is_safe_to_dig(bb, c, allow_shallow_floor_water=False, avoid_cave_breach=is_ug),
         )
         if out.status in {"OK", "PROGRESSED"}:
+            if out.status == "OK" and self.item in GREEDY_ORE_ITEMS and self._dig.last_dug_cell is not None:
+                self._seed_greedy_vein(self._dig.last_dug_cell)
             return "RUNNING"
         if out.status == "UNKNOWN":
             return "UNKNOWN"

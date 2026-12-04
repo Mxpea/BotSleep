@@ -49,6 +49,7 @@ class BTRuntime:
             food_threshold=food_threshold,
             enable_auto_sleep=enable_auto_sleep,
             sleep_radius=sleep_radius,
+            respawn_bind_only=(mode != "sleep"),
             unstuck=self.unstuck,
         )
         self.goal_mount = ActiveGoalMount()
