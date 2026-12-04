@@ -8,9 +8,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from v2.bt.blackboard import Blackboard
 from v2.domain import block_coord, compact_shelter_spec
 from v2.primitives.base import PrimitiveContext
-from v2.tasks.acquire import AcquireItemTask
+from v2.tasks.acquire import AcquireItemTask, _has_pickaxe_tier
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
+from v2.tasks.competition.graph import ADVANCEMENT_GRAPH
 from v2.tasks.competition.manager import CompetitionManager
 from v2.tasks.explore import ExploreUntilTask
 from v2.tasks.mining import MineResourceTask
@@ -173,6 +174,24 @@ class IntentCompiler:
         if self.objective == "competition" and self.competition is not None:
             if name == "select_task":
                 tid = str(args.get("task_id", ""))
+                spec = ADVANCEMENT_GRAPH.get(tid)
+                if (
+                    spec is not None
+                    and "nether" in spec.capabilities_req
+                    and bb.dimension != "the_nether"
+                    and "minecraft:story/enter_the_nether" not in self.competition.completed_ids
+                ):
+                    return None, {
+                        "ok": False,
+                        "error": "requires_nether_dimension",
+                        "hint": "Select minecraft:story/enter_the_nether first",
+                    }
+                if tid == "minecraft:story/form_obsidian" and not _has_pickaxe_tier(bb.inventory_counts, "diamond_pickaxe"):
+                    return None, {
+                        "ok": False,
+                        "error": "requires_diamond_pickaxe",
+                        "hint": "Craft diamond_pickaxe first or select minecraft:story/enter_the_nether",
+                    }
                 res = self.competition.select_task(tid)
                 if not res.get("ok"):
                     res = {**res, "selectable_sample": [e.id for e in self.competition.selectable_tasks()[:5]]}

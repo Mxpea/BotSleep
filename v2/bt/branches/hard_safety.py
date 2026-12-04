@@ -1183,9 +1183,9 @@ class HardSafetyBranch(Node):
         *,
         nearby_threats: Optional[Sequence[Tuple[float, Dict[str, Any]]]] = None,
     ) -> bool:
-        needs_soil = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is None
-        if needs_soil and not self._burrow_threat_dist_ok(bb, nearby_threats=nearby_threats):
+        if not self._burrow_threat_dist_ok(bb, nearby_threats=nearby_threats):
             return False
+        needs_soil = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is None
         valid, _ = self._inspect_burrow_column(bb, block_coord(bb.pos), needs_soil=needs_soil)
         return valid
 
@@ -1906,7 +1906,7 @@ class HardSafetyBranch(Node):
                 and (
                     (unarmed_unshielded and unarmored_unshielded and recent_death)
                     or (
-                        (unarmed_unshielded or death_spiral)
+                        (unarmed_unshielded or death_spiral or (not bb.active_goal_name and unarmored_unshielded))
                         and bool(unoccluded_night_near)
                         and (bb.health <= 16.0 or any(4.5 <= dist <= 14.0 for dist, _ in unoccluded_night_near))
                     )
@@ -1994,15 +1994,25 @@ class HardSafetyBranch(Node):
             if burrow_res is not None:
                 return burrow_res
 
-        # Close-range (< 3.0m) or healthy (<= 3.5m) melee knockback strike against non-creepers with clear LOS
-        urgent_melee = recent_burst_damage and bb.health <= 12.0 and bb.last_hurt_source.rsplit(":", 1)[-1] == "mob_attack"
-        if not urgent_melee and not occluded and tname != "creeper" and has_weapon and (d < 3.0 or (d <= 3.5 and bb.health >= 12.0)):
-            return self._strike_with_best_weapon(bb, threat, tname)
-
-        # Raise shield via posture(shield=True) against ranged mobs, creepers, or low-HP melee threats
+        # Raise shield via posture(shield=True) against ranged mobs, creepers, or low-HP melee threats BEFORE lunging in
         wants_shield = (tname in RANGED_MOBS or tname == "creeper" or bb.health < 12.0) and self._has_shield(bb)
         if wants_shield and not bool(st.get("blocking", False)) and not self._shield_raised:
             return self._raise_shield(bb, tname)
+
+        # Close-range (< 3.0m) or healthy (<= 3.5m) melee knockback strike against non-creepers with clear LOS
+        pack_near = sum(1 for td, _ in self._last_all_near if td <= 4.5) >= 2
+        unsafe_ranged_lunge = (tname in RANGED_MOBS and not self._has_shield(bb) and d >= 2.5 and bb.health < 14.0)
+        urgent_melee = recent_burst_damage and bb.health <= 12.0 and bb.last_hurt_source.rsplit(":", 1)[-1] == "mob_attack"
+        if (
+            not urgent_melee
+            and not pack_near
+            and not unsafe_ranged_lunge
+            and not occluded
+            and tname != "creeper"
+            and has_weapon
+            and (d < 3.0 or (d <= 3.5 and bb.health >= 12.0))
+        ):
+            return self._strike_with_best_weapon(bb, threat, tname, max_hits=1 if bb.health < 12.0 else 2)
 
         # Terrain-aware retreat via Pathfinder3D
         if under_rock:

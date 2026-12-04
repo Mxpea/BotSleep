@@ -55,7 +55,10 @@ class LoopWatchdogNode(Node):
         px, py, pz = bb.pos
         cur_pos = (px, py, pz)
         inv_sig = tuple(sorted((k, int(v)) for k, v in bb.inventory_counts.items() if v > 0))
-        sig = (math.floor(px), math.floor(py), math.floor(pz), bb.active_goal_name, bb.last_action_outcome, inv_sig)
+        sig = (
+            math.floor(px), math.floor(py), math.floor(pz),
+            bb.active_goal_name, bb.last_action_outcome, inv_sig, bb.writes_this_tick > 0,
+        )
         level = bb.get("active_mining_level")
         fresh_dig = (
             level is not None and level[0] == bb.tick_index - 1
@@ -172,7 +175,12 @@ class LoopWatchdogNode(Node):
                 return Status.SUCCESS
 
         # Count exact occurrences of current signature in recent window
-        if bb.active_goal_name and not waiting_in_shelter and bb.last_action_outcome not in {"smelt_waiting_furnace", "nether_portal_waiting"}:
+        if (
+            bb.active_goal_name
+            and not waiting_in_shelter
+            and bb.last_action_outcome not in {"smelt_waiting_furnace", "nether_portal_waiting"}
+            and not (in_water and bb.last_action_outcome == "nav:progressed:control")
+        ):
             repeats = sum(1 for s in self._signatures if s == sig)
             if repeats >= self.max_repeats:
                 self.stalled = True

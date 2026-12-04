@@ -86,7 +86,7 @@ def face_blocker(bb: Blackboard, gw: VirtualWorldGateway, origin: Coord3, index:
     neighbors = {(cx + dx, cy, cz + dz) for cx, cy, cz in cuts
                  for dx, dz in DIRECTIONS} - set(cuts)
     exposed = gw.prefetch_blocks(dim, neighbors, max_age=0.5)
-    if any(not exposed.get(c) or exposed[c].name in {"occluded", "unknown", "void_air"} for c in neighbors):
+    if any(not exposed.get(c) or exposed[c].name in {"unknown", "void_air"} for c in neighbors):
         return "unknown"
     if any(exposed[c].name in LIQUID_BLOCKS | HAZARD_BLOCKS for c in neighbors):
         return "adjacent_fluid_or_hazard"

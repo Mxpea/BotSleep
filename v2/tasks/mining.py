@@ -503,7 +503,10 @@ class MineResourceTask(Task):
     def _is_safe_to_dig(self, bb: Blackboard, cell: Coord3, *, allow_shallow_floor_water: bool = False,
                         require_dry_faces: bool = False, avoid_cave_breach: bool = False) -> bool:
         self._ensure_trail_loaded(bb)
-        if cell in self._protected_treads or self.ctx.gateway.mining_roof_hazard(bb.dimension, cell, standing=block_coord(bb.pos), entities=bb.entities):
+        if cell in self._protected_treads or (
+            self._dig.guard_mine_roof
+            and self.ctx.gateway.mining_roof_hazard(bb.dimension, cell, standing=block_coord(bb.pos), entities=bb.entities)
+        ):
             return False
         if avoid_cave_breach and self._breaches_cave_wall(bb, cell):
             return False
@@ -1499,15 +1502,20 @@ class MineResourceTask(Task):
             if not near and ahead <= 0:
                 steer_to = None
 
+        is_ug_step = self._is_mining_underground(bb, fx, fy, fz)
         starting_faces = []
         if steer_to is None:
             forward = self._primary_dir_idx if self._primary_dir_idx is not None else self._dir_idx % 4
-            directions = tunnel_heading.directions(bb, self.ctx.gateway, origin, forward, rise)
-            if not state:
-                directions = list(directions)
-            if not state and self._last_step_cell is None:
-                starting_faces = [i for i in range(4) if i not in directions]
-                directions.extend(starting_faces)
+            if not is_ug_step and not self.DIRECTED_APPROACH:
+                directions = [(forward + n) % 4 for n in range(4)]
+                starting_faces = list(directions)
+            else:
+                directions = tunnel_heading.directions(bb, self.ctx.gateway, origin, forward, rise)
+                if not state:
+                    directions = list(directions)
+                if not state and self._last_step_cell is None:
+                    starting_faces = [i for i in range(4) if i not in directions]
+                    directions.extend(starting_faces)
         else:
             forward = None
             ox, _, oz = steer_to
@@ -1573,7 +1581,10 @@ class MineResourceTask(Task):
             crowns = [(fx + dx, max(fy, next_y) + 1, fz + dz)]
             if ascending:
                 crowns.append((fx, fy + 2, fz))
-            if any(self.ctx.gateway.mining_roof_hazard(bb.dimension, crown, standing=origin, entities=bb.entities) for crown in crowns):
+            if self._dig.guard_mine_roof and any(
+                self.ctx.gateway.mining_roof_hazard(bb.dimension, crown, standing=origin, entities=bb.entities)
+                for crown in crowns
+            ):
                 continue
             floor_ent = fetched.get(floor_cell)
             if next_y == fy and floor_ent is not None and floor_ent.name in AIR_BLOCKS:
@@ -2266,6 +2277,7 @@ class MineResourceTask(Task):
 
         self._update_mining_anchors(bb, fx, fy, fz)
         is_ug = self._is_mining_underground(bb, fx, fy, fz)
+        self._dig.guard_mine_roof = is_ug
         self._record_step_and_protect(fx, fy, fz, underground=is_ug)
         progress_y = self.target_y
         if self.item == "gravel" and self._survey_ore is not None:
