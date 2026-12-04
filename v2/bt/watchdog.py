@@ -49,6 +49,9 @@ class LoopWatchdogNode(Node):
         return max(dist3(p, center) for p in points)
 
     def update(self, bb: Blackboard) -> Status:
+        if bb.get("mining_heading_review"):
+            self._signatures.clear()
+            return Status.SUCCESS
         px, py, pz = bb.pos
         cur_pos = (px, py, pz)
         inv_sig = tuple(sorted((k, int(v)) for k, v in bb.inventory_counts.items() if v > 0))

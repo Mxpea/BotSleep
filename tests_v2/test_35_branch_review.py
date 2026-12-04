@@ -1155,7 +1155,8 @@ class TestBranchReview(unittest.TestCase):
         self.observe()
         self.assertIsNone(task._follow_detour(self.bb, block_coord(self.bb.pos)))
         attempted = []
-        def fail_once(bb, dest, *, tolerance):
+        def fail_once(bb, dest, *, tolerance, avoid_block_breaking):
+            self.assertTrue(avoid_block_breaking((1, 47, 0)))
             attempted.append(dest)
             self.assertLess(tolerance, 0.5)
             if len(attempted) == 1:

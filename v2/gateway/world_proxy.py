@@ -24,6 +24,7 @@ from v2.domain import (
     Coord3,
     GRAVITY_BLOCKS,
     HAZARD_BLOCKS,
+    HOSTILE_MOBS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     SOFT_OCCLUDERS,
@@ -198,6 +199,102 @@ class VirtualWorldGateway:
             if e is not None and (e.name in GRAVITY_BLOCKS or e.name in LIQUID_BLOCKS):
                 return True
         return False
+
+    def mining_roof_hazard(
+        self, dimension: str, face: Coord3, *, standing: Optional[Coord3] = None,
+        entities: Sequence[Dict[str, Any]] = (),
+    ) -> Optional[str]:
+        """Check the roof that would remain after removing this face, including falling material."""
+        x, y, z = face
+        # A supported solid directly over the cut closes the path from above.
+        for dy in range(1, 10):
+            roof = self.get_block(dimension, (x, y + dy, z), max_age=1.0)
+            if roof is None or roof.name in {"occluded", "unknown", "void_air"}:
+                return "unknown_roof"
+            if roof.name in LIQUID_BLOCKS | HAZARD_BLOCKS or str(roof.properties.get("waterlogged")).lower() == "true":
+                return "wet_or_hazardous_roof"
+            if roof.name not in GRAVITY_BLOCKS and roof.name != "pointed_dripstone":
+                break
+        else:
+            return "unverified_falling_column"
+        if roof.name not in NON_SOLID_BLOCKS:
+            return None
+        if roof.name == "cave_air":
+            return "overhead_cave"
+        base = y + dy
+        cells = [(x, base + h, z) for h in range(1, 5)]
+        blocks = self.prefetch_blocks(dimension, cells, max_age=1.0)
+        if any(not blocks.get(c) or blocks[c].name in {"unknown", "occluded"} for c in cells):
+            return "unknown_roof"
+        # Count only the connected air below the first stable cap. Two cleared
+        # head cells in our own narrow stair do not imply a monster chamber.
+        height = 1
+        for c in cells:
+            name = blocks[c].name
+            if name in {"cave_air", "void_air"} | LIQUID_BLOCKS | HAZARD_BLOCKS:
+                return "overhead_cave"
+            if name not in NON_SOLID_BLOCKS:
+                break
+            height += 1
+        for entity in entities:
+            pos = entity.get("pos")
+            if (entity.get("name") in HOSTILE_MOBS or entity.get("type") == "hostile") and isinstance(pos, (list, tuple)) and len(pos) == 3:
+                if base <= pos[1] < base + height and math.hypot(pos[0] - x - .5, pos[2] - z - .5) <= 1:
+                    return "overhead_hostile"
+        if standing is not None and dy == 1 and height >= 2:
+            sx, sy, sz = standing
+            if y + 1 == sy and math.hypot(sx - x, sz - z) <= 4:
+                # Lowering the floor of an existing work bay cannot open a new
+                # overhead entrance if the bot can already walk under this roof.
+                path = ray_cells((sx + .5, sy, sz + .5), (x + .5, sy, z + .5))
+                passage = [(cx, cy + dh, cz) for cx, cy, cz in path for dh in (0, 1)]
+                entries = self.prefetch_blocks(dimension, passage, max_age=1.0)
+                if all(entries.get(c) and entries[c].name == "air" for c in passage):
+                    return None
+        if height == 1 and standing is not None and y <= standing[1]:
+            return None  # The cleared head cell still has an intact ceiling.
+        if height < 4:
+            cardinal = ((1, 0), (-1, 0), (0, 1), (0, -1))
+            for h in range(max(1, height - 1)):
+                levels = range(min(2, height))
+                sides = [[(x + dx, base + h + dh, z + dz) for dh in levels] for dx, dz in cardinal]
+                cells_to_read = [c for column in sides for c in column]
+                side_map = self.prefetch_blocks(dimension, cells_to_read, max_age=1.0)
+                if any(not side_map.get(c) or side_map[c].name in {"unknown", "occluded"} for c in cells_to_read):
+                    return "unknown_roof"
+                open_sides = [all(side_map[c].name in AIR_BLOCKS for c in column) for column in sides]
+                if any(open_sides[:2]) and any(open_sides[2:]):
+                    return "overhead_opening"
+                # A narrow mouth can open sideways into a chamber one block away.
+                for (dx, dz), opened in zip(cardinal, open_sides):
+                    if not opened:
+                        continue
+                    wings = [[(x + dx + sign*dz, base + h + dh, z + dz + sign*dx) for dh in levels]
+                             for sign in (-1, 1)]
+                    entries = self.prefetch_blocks(dimension, [c for wing in wings for c in wing], max_age=1.0)
+                    if any(not entries.get(c) or entries[c].name in {"unknown", "occluded"} for wing in wings for c in wing):
+                        return "unknown_roof"
+                    if all(entries[c].name in AIR_BLOCKS for wing in wings for c in wing):
+                        return "overhead_opening"
+            return None
+        if dimension.removeprefix("minecraft:") == "the_nether":
+            return "overhead_opening"
+        if standing is not None:
+            sx, sy, sz = standing
+            cap = self.get_block(dimension, (sx, sy + 2, sz), max_age=1.0)
+            if cap and cap.name not in NON_SOLID_BLOCKS:
+                return "overhead_opening"
+        # In a mountain cavern the ceiling can be well above the opening.
+        for h in range(5, 25):
+            name = self.section_block_name(dimension, (x, base + h, z))
+            if name is None:
+                ent = self.get_block(dimension, (x, base + h, z), max_age=1.0)
+                if ent is None:
+                    return "unknown_roof"
+                name = ent.name
+            if name in {"cave_air", "void_air"} or name not in AIR_BLOCKS:
+                return "overhead_opening"
+        return None
 
     def peek_block(self, dimension: str, coord: Coord3) -> Optional[VoxelEntry]:
         return self._voxels.get((dimension, (int(coord[0]), int(coord[1]), int(coord[2]))))
