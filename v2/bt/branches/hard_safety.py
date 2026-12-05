@@ -24,7 +24,9 @@ from v2.domain import (
     FOOD_ITEMS,
     HAZARD_BLOCKS,
     HOSTILE_MOBS,
+    LEAF_BLOCKS,
     LIQUID_BLOCKS,
+    LOG_BLOCKS,
     NON_SOLID_BLOCKS,
     OVERWORLD_LOG_TYPES,
     PASS_THROUGH_BLOCKS,
@@ -134,6 +136,7 @@ class HardSafetyBranch(Node):
         self._burrow_side_after: Optional[float] = None
         self._burrow_side_target: Optional[Tuple[str, Coord3]] = None
         self._burrow_settle_stalls: int = 0
+        self._burrow_cap_failures: int = 0
         self._burrow_cooldown_until: float = 0.0
         self._knockback_after: float = 0.0
         self._arrow_cover_retry_after: float = 0.0
@@ -162,6 +165,7 @@ class HardSafetyBranch(Node):
         self._burrow_origin = None
         self._burrow_deep = False
         self._burrow_settle_stalls = 0
+        self._burrow_cap_failures = 0
         self._last_dry_footing = None
         self._shield_raised = False
         self._pending_retreat_check = None
@@ -1226,6 +1230,27 @@ class HardSafetyBranch(Node):
                 return False, True
         return True, False
 
+    def _in_enclosed_pit(self, bb: Blackboard, origin: Coord3) -> bool:
+        """True when already standing inside an enclosed >=2-deep 1x1 pit so burrowing will not dig even deeper."""
+        fx, fy, fz = origin
+        sides = [
+            (fx + dx, fy + oy, fz + dz)
+            for oy in (1, 2)
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        ]
+        blocks = self.gateway.prefetch_blocks(bb.dimension, sides, max_age=2.0)
+        solid_lower = sum(
+            1 for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            if (b := blocks.get((fx + dx, fy + 1, fz + dz))) is not None
+            and b.name not in (NON_SOLID_BLOCKS | LEAF_BLOCKS | LOG_BLOCKS)
+        )
+        solid_upper = sum(
+            1 for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            if (b := blocks.get((fx + dx, fy + 2, fz + dz))) is not None
+            and b.name not in (NON_SOLID_BLOCKS | LEAF_BLOCKS | LOG_BLOCKS)
+        )
+        return solid_lower >= 4 and solid_upper >= 3
+
     def _can_safe_burrow(
         self,
         bb: Blackboard,
@@ -1234,8 +1259,11 @@ class HardSafetyBranch(Node):
     ) -> bool:
         if not self._burrow_threat_dist_ok(bb, nearby_threats=nearby_threats):
             return False
+        origin = block_coord(bb.pos)
+        if self._in_enclosed_pit(bb, origin):
+            return False
         needs_soil = pick_best_item(bb.inventory_counts, SCAFFOLD_BLOCKS) is None
-        valid, _ = self._inspect_burrow_column(bb, block_coord(bb.pos), needs_soil=needs_soil)
+        valid, _ = self._inspect_burrow_column(bb, origin, needs_soil=needs_soil)
         return valid
 
     def _find_adjacent_burrow_step(
@@ -1327,7 +1355,18 @@ class HardSafetyBranch(Node):
         if self._burrow_origin is None:
             if time.monotonic() < self._burrow_cooldown_until:
                 return None
-            if not self._can_safe_burrow(bb, nearby_threats=nearby_threats):
+            origin_now = block_coord(bb.pos)
+            # If already inside a >=2-deep 1x1 pit with a cap block available, cap directly instead of digging deeper.
+            if (
+                self._in_enclosed_pit(bb, origin_now)
+                and self._burrow_threat_dist_ok(bb, nearby_threats=nearby_threats)
+                and pick_best_item(bb.inventory_counts, _BURROW_CAP_BLOCKS) is not None
+            ):
+                self._burrow_origin = (origin_now[0], origin_now[1] + 2, origin_now[2])
+                self._burrow_deep = False
+                self._burrow_settle_stalls = 0
+                self._burrow_cap_failures = 0
+            elif not self._can_safe_burrow(bb, nearby_threats=nearby_threats):
                 step_cell = self._find_adjacent_burrow_step(bb, nearby_threats=nearby_threats)
                 if step_cell is None:
                     return None
@@ -1354,9 +1393,11 @@ class HardSafetyBranch(Node):
                         self._last_write_error_code or "move_failed",
                     )
                 return status_ret
-            self._burrow_origin = block_coord(bb.pos)
-            self._burrow_deep = False
-            self._burrow_settle_stalls = 0
+            else:
+                self._burrow_origin = origin_now
+                self._burrow_deep = False
+                self._burrow_settle_stalls = 0
+                self._burrow_cap_failures = 0
 
         bx, start_fy, bz = self._burrow_origin
         cur = block_coord(bb.pos)
@@ -1463,15 +1504,24 @@ class HardSafetyBranch(Node):
             bb.last_action_outcome = "safety_burrow_sealed"
             self._burrow_origin = None
             self._burrow_deep = False
+            self._burrow_cap_failures = 0
             self._last_retreat_failed = False
             self._evasion_active = False
             bb.set("threat_hysteresis_active", False, writer=self.name)
-        elif "no_support" in bb.last_action_outcome and not self._burrow_deep:
-            if not self._try_deepen_burrow(bb, bx, target_y):
+        elif ("no_support" in bb.last_action_outcome or self._burrow_cap_failures == 0) and not self._burrow_deep:
+            self._burrow_cap_failures += 1
+            if not self._in_enclosed_pit(bb, cur) and self._try_deepen_burrow(bb, bx, target_y):
+                return status_ret
+            if self._burrow_cap_failures >= 2 or self._in_enclosed_pit(bb, cur):
                 self._burrow_origin = None
+                self._burrow_deep = False
+                self._burrow_cap_failures = 0
+                self._burrow_cooldown_until = time.monotonic() + 20.0
         else:
             self._burrow_origin = None
             self._burrow_deep = False
+            self._burrow_cap_failures = 0
+            self._burrow_cooldown_until = time.monotonic() + 20.0
         return status_ret
 
     def _extend_burrow_away_from_mobs(self, bb: Blackboard, hostiles: List[Dict[str, Any]]) -> Optional[Status]:

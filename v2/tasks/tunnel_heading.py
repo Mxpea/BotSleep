@@ -45,6 +45,11 @@ def _save(bb: Blackboard, gw: VirtualWorldGateway, state: dict) -> None:
         bb.set(key, state, writer="mining")
 
 
+def switch_heading(bb: Blackboard, gw: VirtualWorldGateway, heading: int) -> None:
+    """Persist a pivoted cardinal mining heading and clear any stale lateral bypass."""
+    _save(bb, gw, {"heading": int(heading) % 4})
+
+
 def note_step(bb: Blackboard, gw: VirtualWorldGateway, forward: int, chosen: int, x: int, z: int) -> None:
     """Commit the initial heading or account for a small lateral bypass."""
     state = course(bb, gw)

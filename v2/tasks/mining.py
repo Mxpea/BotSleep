@@ -1482,6 +1482,7 @@ class MineResourceTask(Task):
         avoid_caves: bool,
         ascending: bool = False,
         allow_small_cave: bool = False,
+        ignore_heading: bool = False,
     ) -> Optional[str]:
         """Try cardinal directions for a checked staircase step or a level mining tunnel."""
         origin = (fx, fy, fz)
@@ -1506,7 +1507,7 @@ class MineResourceTask(Task):
         starting_faces = []
         if steer_to is None:
             forward = self._primary_dir_idx if self._primary_dir_idx is not None else self._dir_idx % 4
-            if not is_ug_step and not self.DIRECTED_APPROACH:
+            if ignore_heading or (not is_ug_step and not self.DIRECTED_APPROACH):
                 directions = [(forward + n) % 4 for n in range(4)]
                 starting_faces = list(directions)
             else:
@@ -1644,7 +1645,11 @@ class MineResourceTask(Task):
                     d_out = self._dig.dig_block(bb, cell, collect=is_target or clear_collect)
                     if d_out.status != "FAILED_LOCAL":
                         if d_out.status == "OK" and record_step:
-                            tunnel_heading.note_step(bb, self.ctx.gateway, record_heading, index, fx, fz)
+                            if ignore_heading and state and index != state.get("heading"):
+                                tunnel_heading.switch_heading(bb, self.ctx.gateway, index)
+                                self._primary_dir_idx = index
+                            else:
+                                tunnel_heading.note_step(bb, self.ctx.gateway, record_heading, index, fx, fz)
                         return "RUNNING" if d_out.status in {"OK", "PROGRESSED"} else d_out.status
                     if d_out.reason not in {"interrupted", "not_ready", "dead"}:
                         grav_hit = self._detect_blocking_gravity(bb, fx, fy, fz, check_cells)
@@ -1668,8 +1673,12 @@ class MineResourceTask(Task):
                                       avoid_block_breaking=lambda _: True)
             if n_out.status != "FAILED_LOCAL":
                 if n_out.status in {"OK", "PROGRESSED"} and record_step:
-                    tunnel_heading.note_step(bb, self.ctx.gateway, record_heading, index, fx, fz)
-                    self._primary_dir_idx = tunnel_heading.course(bb, self.ctx.gateway)["heading"]
+                    if ignore_heading and state and index != state.get("heading"):
+                        tunnel_heading.switch_heading(bb, self.ctx.gateway, index)
+                        self._primary_dir_idx = index
+                    else:
+                        tunnel_heading.note_step(bb, self.ctx.gateway, record_heading, index, fx, fz)
+                        self._primary_dir_idx = tunnel_heading.course(bb, self.ctx.gateway)["heading"]
                 return "RUNNING" if n_out.status in {"OK", "PROGRESSED"} else n_out.status
             if n_out.reason not in {"interrupted", "not_ready", "dead"}:
                 grav_hit = self._detect_blocking_gravity(bb, fx, fy, fz, check_cells)
@@ -2522,7 +2531,12 @@ class MineResourceTask(Task):
             + bb.inventory_counts.get("cobbled_deepslate", 0)
         ) < 8
 
-        cave_modes = ((True, False), (True, True)) if is_ug else ((False, False),)
+        shallow = fy >= 56
+        cave_modes = (
+            ((True, False), (True, True), (False, False))
+            if (is_ug and shallow)
+            else (((True, False), (True, True)) if is_ug else ((False, False),))
+        )
 
         detour_step = self._follow_detour(bb, (fx, fy, fz))
         if detour_step is not None:
@@ -2656,7 +2670,43 @@ class MineResourceTask(Task):
             rises.append(-1)
         if is_ug:
             rises.append(1)
-        if tunnel_heading.request_review(bb, self.ctx.gateway, rises):
+        if not shallow and tunnel_heading.request_review(bb, self.ctx.gateway, rises):
+            return "RUNNING"
+        # Heading-locked galleries (or exhausted bypasses) can dead-end on shallow hillside air/old stairs;
+        # pivot to any clean unvisited cardinal step before failing with mine:all_directions_blocked.
+        fallback_cave_modes = ((True, True), (False, False)) if shallow else ((True, True),)
+        for avoid_caves, allow_small in fallback_cave_modes:
+            if fy > depth or climb_to_vein:
+                step_res = self._advance_tunnel_step(
+                    bb,
+                    fx,
+                    fy,
+                    fz,
+                    gather_types,
+                    clear_collect,
+                    descending=not climb_to_vein,
+                    ascending=climb_to_vein,
+                    avoid_caves=avoid_caves,
+                    allow_small_cave=allow_small,
+                    ignore_heading=True,
+                )
+                if step_res is not None:
+                    return step_res
+            step_res = self._advance_tunnel_step(
+                bb,
+                fx,
+                fy,
+                fz,
+                gather_types,
+                clear_collect,
+                descending=False,
+                avoid_caves=avoid_caves,
+                allow_small_cave=allow_small,
+                ignore_heading=True,
+            )
+            if step_res is not None:
+                return step_res
+        if shallow and tunnel_heading.request_review(bb, self.ctx.gateway, rises):
             return "RUNNING"
         bb.last_failure_reason = "mine:all_directions_blocked"
         return "NEEDS_AI"

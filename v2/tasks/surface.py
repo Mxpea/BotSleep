@@ -342,7 +342,7 @@ def check_underground_tool_and_wood_guard(
         return None
     surface_y = max(62, nearby_surface_height(bb, ctx.gateway))
     still_underground = fy < 54 or (
-        fy < surface_y
+        fy < surface_y - 4
         and is_underground(bb, ctx.gateway, min_surface_y=min(surface_y, fy + 8))
     )
     if not still_underground:

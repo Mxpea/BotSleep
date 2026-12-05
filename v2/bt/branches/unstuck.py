@@ -24,13 +24,16 @@ from v2.domain import (
     Coord3,
     HAZARD_BLOCKS,
     LEAF_BLOCKS,
+    LIQUID_BLOCKS,
     LOG_BLOCKS,
     NON_SOLID_BLOCKS,
+    PASS_THROUGH_BLOCKS,
     PICKAXE_TIERS,
     SOFT_OCCLUDERS,
     block_coord,
     dist2_xz,
     dist3,
+    select_dig_tool_for_block,
 )
 from v2.gateway.multihop_navigator import MultiHopNavigator
 from v2.gateway.pathfinder_3d import Pathfinder3D
@@ -472,17 +475,138 @@ class PhysicalUnstuckBranch(Node):
             for c in column
         )
 
+    def _is_in_enclosed_pit(self, bb: Blackboard, fx: int, fy: int, fz: int) -> bool:
+        """Return True when all 4 cardinal exits at (fy, fy+1) are blocked (e.g. inside an open 挖3填1 pit)."""
+        wall_cells = [
+            (fx + dx, fy + oy, fz + dz)
+            for oy in (0, 1, 2)
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        ]
+        fetched = self.gateway.prefetch_blocks(bb.dimension, wall_cells, max_age=2.0)
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, nz = fx + dx, fz + dz
+            e_feet = fetched.get((nx, fy, nz))
+            e_head = fetched.get((nx, fy + 1, nz))
+            walkable_pass = (
+                e_feet is not None and e_feet.name in PASS_THROUGH_BLOCKS and e_feet.name not in HAZARD_BLOCKS
+                and e_head is not None and e_head.name in PASS_THROUGH_BLOCKS and e_head.name not in HAZARD_BLOCKS
+            )
+            e_high = fetched.get((nx, fy + 2, nz))
+            stepup_open = (
+                e_feet is not None and e_feet.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS)
+                and e_head is not None and e_head.name in PASS_THROUGH_BLOCKS and e_head.name not in HAZARD_BLOCKS
+                and e_high is not None and e_high.name in PASS_THROUGH_BLOCKS and e_high.name not in HAZARD_BLOCKS
+            )
+            if walkable_pass or stepup_open:
+                return False
+        return True
+
+    def _try_direct_pit_escape_dig(
+        self, bb: Blackboard, fx: int, fy: int, fz: int, has_pick: bool,
+    ) -> Optional[Status]:
+        """Direct 1-block staircase/overhead clear fallback when Pathfinder3D cannot exit a narrow pit."""
+        if (
+            not has_pick
+            and (
+                self._l3_no_pick_digs >= self.L3_BAREHAND_DIGS_PER_LEVEL
+                or self._l3_no_pick_total_digs >= self.L3_BAREHAND_MAX_TOTAL_DIGS
+            )
+        ):
+            return None
+
+        def _diggable_non_hazard(cell: Coord3, ent: Any) -> bool:
+            return (
+                ent is not None
+                and ent.name not in (AIR_BLOCKS | PASS_THROUGH_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS)
+                and ent.name != "bedrock"
+                and not self.gateway.unreachable.is_blocked(bb.dimension, cell, "dig")
+            )
+
+        def _exec_dig(cell: Coord3, ent_name: str, label: str) -> Status:
+            tool = select_dig_tool_for_block(ent_name, bb.inventory_counts)
+            payload: Dict[str, Any] = {"pos": list(cell), "collect": True}
+            if tool is not None:
+                payload["tool"] = tool
+            status, ok = self._write_action(
+                bb,
+                "dig",
+                payload,
+                lambda _c=cell, _t=tool: self.gateway.client.dig(list(_c), collect=True, tool=_t),
+                unknown_center=cell,
+                outcome_label=label,
+            )
+            if ok:
+                self.gateway.write_through_dig(bb.dimension, cell)
+                if not has_pick:
+                    self._l3_no_pick_digs += 1
+                    self._l3_no_pick_total_digs += 1
+                    self._l3_no_pick_highest_y = (
+                        fy if self._l3_no_pick_highest_y is None else max(self._l3_no_pick_highest_y, fy)
+                    )
+                    if self._l3_no_pick_origin is None:
+                        self._l3_no_pick_origin = bb.pos
+            return status
+
+        probe: List[Coord3] = [(fx, fy + 2, fz), (fx, fy + 3, fz)]
+        cardinals = ((1, 0), (0, 1), (-1, 0), (0, -1))
+        for dx, dz in cardinals:
+            nx, nz = fx + dx, fz + dz
+            for oy in (0, 1, 2, 3):
+                probe.append((nx, fy + oy, nz))
+            for sx, sz in cardinals:
+                for oy in (1, 2):
+                    probe.append((nx + sx, fy + oy, nz + sz))
+        fetched = self.gateway.prefetch_blocks(bb.dimension, probe, max_age=1.0)
+
+        head_cap = (fx, fy + 2, fz)
+        head_ent = fetched.get(head_cap)
+        head_above = fetched.get((fx, fy + 3, fz))
+        # Prefer clearing an immediate 1-block roof/burrow cap straight overhead when non-hazardous.
+        if (
+            _diggable_non_hazard(head_cap, head_ent)
+            and head_above is not None
+            and head_above.name not in (LIQUID_BLOCKS | HAZARD_BLOCKS)
+        ):
+            return _exec_dig(head_cap, head_ent.name, "unstuck_l3_pit_overhead_dig")
+
+        # Otherwise clear a 1-step upward staircase toward a rotating cardinal rim.
+        rot = self._l1_cycle % 4
+        ordered = [cardinals[(rot + i) % 4] for i in range(4)]
+        for dx, dz in ordered:
+            nx, nz = fx + dx, fz + dz
+            step_floor = fetched.get((nx, fy, nz))
+            if step_floor is None or step_floor.name in (NON_SOLID_BLOCKS | LIQUID_BLOCKS | HAZARD_BLOCKS):
+                continue
+            sides_safe = all(
+                (se := fetched.get((nx + sx, fy + oy, nz + sz))) is not None
+                and se.name not in (LIQUID_BLOCKS | HAZARD_BLOCKS)
+                for oy in (1, 2)
+                for sx, sz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            )
+            if not sides_safe:
+                continue
+            above_stair = fetched.get((nx, fy + 3, nz))
+            if above_stair is not None and above_stair.name in (LIQUID_BLOCKS | HAZARD_BLOCKS):
+                continue
+            for cell in ((fx, fy + 2, fz), (nx, fy + 2, nz), (nx, fy + 1, nz)):
+                ent = fetched.get(cell)
+                if _diggable_non_hazard(cell, ent):
+                    return _exec_dig(cell, ent.name, "unstuck_l3_pit_staircase_dig")
+        return None
+
     def _try_l3_vertical_or_canopy(self, bb: Blackboard) -> Optional[Status]:
         """L3: tall-canopy lateral-to-trunk descent OR 3D staircase pit escape."""
         canopy_res = self.try_canopy_lateral_to_trunk(bb)
         if canopy_res is not None:
             return canopy_res
 
-        # Otherwise attempt a 3D staircase climb upward (+4 Y, +4 X/Z) to escape pits/holes
+        # Otherwise attempt a 3D staircase climb upward (+3/+4 Y, +4 X/Z) to escape pits/holes
         fx, fy, fz = block_coord(bb.pos)
         has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
         underground_here = self._is_enclosed_underground(bb, fx, fy, fz)
-        if not underground_here or has_pick or (
+        pit_trapped = self._is_in_enclosed_pit(bb, fx, fy, fz)
+        enclosed_here = underground_here or pit_trapped
+        if not enclosed_here or has_pick or (
             self._l3_no_pick_origin is not None and dist3(bb.pos, self._l3_no_pick_origin) >= 12.0
         ):
             self._l3_no_pick_digs = 0
@@ -500,13 +624,14 @@ class PhysicalUnstuckBranch(Node):
             tolerance=1.5,
             inventory_counts=bb.inventory_counts,
             prefer_3d=True,
+            allow_floor_opening=has_pick or pit_trapped,
             threat_positions=bb.get("active_threat_positions"),
             avoid_hard_rock_without_pick=True,
         )
         if (
             out.status not in {"PROGRESSED", "REACHED", "UNKNOWN"}
             and out.action_taken in {"none", "pathfinder_3d"}
-            and underground_here
+            and enclosed_here
             and not has_pick
             and self._l3_no_pick_digs < self.L3_BAREHAND_DIGS_PER_LEVEL
             and self._l3_no_pick_total_digs < self.L3_BAREHAND_MAX_TOTAL_DIGS
@@ -521,6 +646,7 @@ class PhysicalUnstuckBranch(Node):
                 tolerance=1.5,
                 inventory_counts=bb.inventory_counts,
                 prefer_3d=True,
+                allow_floor_opening=True,
                 threat_positions=bb.get("active_threat_positions"),
                 avoid_hard_rock_without_pick=False,
             )
@@ -535,6 +661,7 @@ class PhysicalUnstuckBranch(Node):
                     tolerance=1.5,
                     inventory_counts=bb.inventory_counts,
                     prefer_3d=True,
+                    allow_floor_opening=True,
                     threat_positions=bb.get("active_threat_positions"),
                     avoid_hard_rock_without_pick=False,
                 )
@@ -551,7 +678,7 @@ class PhysicalUnstuckBranch(Node):
                     "unstuck_l3_sealed_barehand_dig",
                     f"y={fy} level_digs={self._l3_no_pick_digs} total={self._l3_no_pick_total_digs}",
                 )
-        if out.action_taken != "none":
+        if out.action_taken not in {"none", "pathfinder_3d"}:
             bb.writes_this_tick += 1
         if out.status == "UNKNOWN":
             bb.set("pending_frozen", True, writer=self.name)
@@ -560,6 +687,10 @@ class PhysicalUnstuckBranch(Node):
         if out.status in {"PROGRESSED", "REACHED"}:
             bb.last_action_outcome = f"unstuck_l3_vertical:{out.action_taken}"
             return Status.RUNNING
+        if enclosed_here and not bb.writes_this_tick:
+            direct = self._try_direct_pit_escape_dig(bb, fx, fy, fz, has_pick)
+            if direct is not None:
+                return direct
         return None
 
     def _run_l4_sector_relocate(self, bb: Blackboard) -> Status:
@@ -613,7 +744,7 @@ class PhysicalUnstuckBranch(Node):
             nearby_entities=bb.entities,
             avoid_hard_rock_without_pick=True,
         )
-        if out.action_taken != "none":
+        if out.action_taken not in {"none", "pathfinder_3d"}:
             bb.writes_this_tick += 1
         if out.status == "UNKNOWN":
             bb.set("pending_frozen", True, writer=self.name)

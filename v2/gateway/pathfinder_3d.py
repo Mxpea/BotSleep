@@ -13,10 +13,12 @@ from v2.domain import (
     GRAVITY_BLOCKS,
     HAZARD_BLOCKS,
     LIQUID_BLOCKS,
+    LOG_BLOCKS,
     NON_SOLID_BLOCKS,
     PASS_THROUGH_BLOCKS,
     SCAFFOLD_BLOCKS,
     SOFT_OCCLUDERS,
+    STABLE_ROCK_BLOCKS,
     WATER_BLOCKS,
     dist3,
 )
@@ -158,7 +160,10 @@ class Pathfinder3D:
 
         diggable = MICRO_DIG_ALLOWED
         if allow_floor_opening:
-            diggable = diggable | {"andesite", "diorite", "granite", "tuff"}
+            diggable = diggable | STABLE_ROCK_BLOCKS | LOG_BLOCKS | frozenset({
+                "coal_ore", "deepslate_coal_ore", "copper_ore", "deepslate_copper_ore",
+                "iron_ore", "deepslate_iron_ore",
+            })
 
         def can_dig_cell(c: Coord3) -> bool:
             if not allow_dig or avoid_fn(c) or gw.unreachable.is_blocked(dimension, c, "dig"):
