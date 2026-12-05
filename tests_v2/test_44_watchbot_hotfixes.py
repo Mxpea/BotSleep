@@ -185,6 +185,56 @@ class TestWatchBotHotfixes(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_land_retreat_zero_displacement_yields_even_with_valid_path(self) -> None:
+        # Open flat terrain where retreat pathfinder finds a path every tick, but bot stays at same pos
+        # (e.g. target within move_to range=1.5) while spider jitters >= 0.4m.
+        sim = VirtualMcApiServer(spawn_pos=(6056.5, 73.0, 39.3))
+        sim.fill(6045, 72, 28, 6068, 72, 50, "grass_block")
+        sim.fill(6045, 73, 28, 6068, 76, 50, "air")
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "LandStallBot", "w_land")
+            client = MinecraftAgentClient(srv.base_url, "LandStallBot", "pw")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                safety = HardSafetyBranch(gw, PendingTransactionJournal(db))
+                bb = Blackboard()
+
+                statuses = []
+                outcomes = []
+                for idx in range(5):
+                    bb.begin_tick()
+                    bb.status = {
+                        "pos": [6056.5, 73.0, 39.3],
+                        "dimension": "overworld",
+                        "health": 20.0,
+                        "food": 20,
+                        "in_water": False,
+                        "submerged": False,
+                        "blocking": False,
+                    }
+                    bb.inventory = {"offhand": None, "slots": [{"name": "stone_pickaxe", "count": 1}]}
+                    bb.inventory_counts = {"stone_pickaxe": 1}
+                    bb.entities = [
+                        {
+                            "id": 882,
+                            "name": "spider",
+                            "pos": [6052.0 - idx * 0.5, 73.0, 39.3],
+                            "distance": 4.5 + idx * 0.5,
+                        }
+                    ]
+                    bb.recent_events = []
+                    statuses.append(safety.tick(bb))
+                    outcomes.append(bb.last_action_outcome)
+
+                self.assertEqual(statuses[:4], [Status.RUNNING] * 4)
+                self.assertEqual(statuses[4], Status.FAILURE)
+                self.assertEqual(outcomes[4], "safety_retreat_stalled_yield:spider")
+            finally:
+                client.close()
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

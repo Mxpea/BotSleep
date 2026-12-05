@@ -149,6 +149,7 @@ class HardSafetyBranch(Node):
         self._exempt_threats: Dict[int, float] = {}
         self._walled_positions: Dict[int, Tuple[Coord3, Coord3]] = {}
         self._pending_retreat_check: Optional[Tuple[int, Tuple[float, float, float], float]] = None
+        self._land_retreat_pos_stalls: int = 0
         self._retreat_blocked_eid: Optional[int] = None
         self._swim_retreat_stalls: Dict[int, int] = {}
         self._swim_retreat_pos_stalls: int = 0
@@ -164,6 +165,7 @@ class HardSafetyBranch(Node):
         self._last_dry_footing = None
         self._shield_raised = False
         self._pending_retreat_check = None
+        self._land_retreat_pos_stalls = 0
         self._swim_retreat_check = None
         self._swim_retreat_pos_stalls = 0
         self._air_pocket_attempts.clear()
@@ -1593,21 +1595,16 @@ class HardSafetyBranch(Node):
                     self._swim_retreat_stalls[s_eid] = 0
 
         if self._pending_retreat_check is not None:
-            prev_eid, start_pos, start_dist = self._pending_retreat_check
+            prev_eid, start_pos, _start_dist = self._pending_retreat_check
             self._pending_retreat_check = None
-            ent_match = next(
-                (
-                    e for e in bb.entities
-                    if int(e.get("id", -1)) == prev_eid and isinstance(e.get("pos"), list) and len(e["pos"]) == 3
-                ),
-                None,
-            )
-            if ent_match is not None:
-                d_now = dist3(bb.pos, ent_match["pos"])
-                moved = dist3(bb.pos, start_pos)
-                if moved < 0.35 and (d_now - start_dist) < 0.35:
+            moved = dist3(bb.pos, start_pos)
+            if moved < 0.35:
+                self._land_retreat_pos_stalls += 1
+                if prev_eid >= 0:
                     self._retreat_path_fails[prev_eid] = self._retreat_path_fails.get(prev_eid, 0) + 1
-                else:
+            else:
+                self._land_retreat_pos_stalls = 0
+                if prev_eid >= 0:
                     self._retreat_path_fails[prev_eid] = 0
 
         # 1) In lava or on fire -> immediate water bucket douse or jump-escape
@@ -2084,6 +2081,21 @@ class HardSafetyBranch(Node):
             bb.last_action_outcome = f"safety_retreat_blocked:{tname}"
             if under_rock or (occluded and not recently_hurt):
                 return Status.RUNNING
+            return Status.FAILURE
+
+        if self._land_retreat_pos_stalls >= 4 or (eid >= 0 and self._retreat_path_fails.get(eid, 0) >= 4):
+            self._land_retreat_pos_stalls = 0
+            if eid >= 0:
+                self._retreat_path_fails[eid] = 0
+            if tname != "creeper" and (not occluded or recently_hurt) and ((d <= 3.5 and has_weapon) or d <= 2.5):
+                return self._strike_with_best_weapon(bb, threat, tname, max_hits=2 if has_weapon else 1)
+            if eid >= 0:
+                self._exempt_threats[eid] = now_mono + (8.0 if recently_hurt else 25.0)
+            self._evasion_active = False
+            bb.set("threat_hysteresis_active", False, writer=self.name)
+            if self._shield_raised or bool(st.get("blocking", False)):
+                return self._lower_shield(bb)
+            bb.last_action_outcome = f"safety_retreat_stalled_yield:{tname}"
             return Status.FAILURE
 
         return self._retreat_on_land(bb, threat, (rx, ry, rz), tunnel_step=under_rock)
