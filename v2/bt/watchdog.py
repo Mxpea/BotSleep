@@ -8,7 +8,7 @@ from typing import Deque, Optional, Tuple
 
 from v2.bt.blackboard import Blackboard
 from v2.bt.kernel import Node, Status
-from v2.domain import dist2_xz, dist3
+from v2.domain import block_coord, dist2_xz, dist3
 
 
 class LoopWatchdogNode(Node):
@@ -49,16 +49,36 @@ class LoopWatchdogNode(Node):
         return max(dist3(p, center) for p in points)
 
     def update(self, bb: Blackboard) -> Status:
+        if bb.get("mining_heading_review"):
+            self._signatures.clear()
+            return Status.SUCCESS
         px, py, pz = bb.pos
         cur_pos = (px, py, pz)
         inv_sig = tuple(sorted((k, int(v)) for k, v in bb.inventory_counts.items() if v > 0))
-        sig = (math.floor(px), math.floor(py), math.floor(pz), bb.active_goal_name, bb.last_action_outcome, inv_sig)
+        quant = 4.0 if bb.last_action_outcome.startswith("nav:progressed:") else 1.0
+        sig = (
+            math.floor(px * quant), math.floor(py * quant), math.floor(pz * quant),
+            bb.active_goal_name, bb.last_action_outcome, inv_sig, bb.writes_this_tick > 0,
+        )
+        level = bb.get("active_mining_level")
+        fresh_dig = (
+            level is not None and level[0] == bb.tick_index - 1
+            and bb.last_action_outcome.startswith("dig:ok@")
+            and not any(previous[4] == bb.last_action_outcome for previous in self._signatures)
+        )
+        planted = bb.get("planted_gravel_for_flint")
+        if (planted and 0 < bb.tick_index - planted[0] <= 6 and planted[1] == bb.active_goal_name
+                and bb.last_action_outcome.startswith("dig:ok@") and self._last_inv_sig is not None
+                and bb.inventory_counts.get("gravel", 0) >= planted[2] > dict(self._last_inv_sig).get("gravel", 0)):
+            # The planted block was picked up again. This is one completed loot roll.
+            self._signatures.clear()
+            bb.set("planted_gravel_for_flint", None, writer=self.name)
         self._signatures.append(sig)
 
         # Reset physical stall state whenever inventory changes or player escapes >= 3.5m from unstuck origin
         unstuck_level = int(bb.get("unstuck_level", 0) or 0)
         unstuck_origin = bb.get("unstuck_origin")
-        if self._last_inv_sig is not None and inv_sig != self._last_inv_sig:
+        if fresh_dig or (self._last_inv_sig is not None and inv_sig != self._last_inv_sig):
             self._sphere_positions.clear()
             self._pace_positions.clear()
             self._ticks_since_unstuck = 0
@@ -76,16 +96,18 @@ class LoopWatchdogNode(Node):
             unstuck_level = 0
         self._last_inv_sig = inv_sig
 
-        # Bounding-Sphere progress invariant (ignores idle, sleeping, frozen, furnace wait, or active safety preemption;
-        # stays active when in_water/submerged even between goals so bobbing still escalates PhysicalUnstuckBranch)
+        # Bounding-Sphere progress invariant (ignores surface idle, sleeping, frozen, furnace wait, or active safety preemption;
+        # stays active when in_water/submerged or underground in overworld (fy < 54) even between goals)
         in_water = bool(bb.status.get("in_water") or bb.status.get("submerged"))
+        underground_overworld = bb.dimension == "overworld" and block_coord(bb.pos)[1] < 54
+        waiting_in_shelter = bb.last_action_outcome == "waiting_in_shelter" and not bb.get("shelter_wait_credit_exhausted")
         skip_sphere = (
             bb.paused
             or bool(bb.get("pending_frozen"))
             or bool(bb.status.get("is_sleeping", False))
-            or bb.last_action_outcome in {"smelt_waiting_furnace", "nether_portal_waiting"}
+            or waiting_in_shelter or bb.last_action_outcome in {"smelt_waiting_furnace", "nether_portal_waiting"}
             or bb.active_branch in {"HardSafetyBranch", "PendingUnknownGuard"}
-            or (not bb.active_goal_name and unstuck_level == 0 and not in_water)
+            or (not bb.active_goal_name and unstuck_level == 0 and not in_water and not underground_overworld)
         )
         sphere_stalled = False
         if not skip_sphere:
@@ -154,9 +176,20 @@ class LoopWatchdogNode(Node):
                 return Status.SUCCESS
 
         # Count exact occurrences of current signature in recent window
-        if bb.active_goal_name and bb.last_action_outcome not in {"smelt_waiting_furnace", "nether_portal_waiting"}:
+        if (
+            bb.active_goal_name
+            and not waiting_in_shelter
+            and bb.last_action_outcome not in {"smelt_waiting_furnace", "nether_portal_waiting"}
+            and not bb.last_action_outcome.startswith("window/view:ok@")
+            and not (in_water and bb.last_action_outcome == "nav:progressed:control")
+        ):
             repeats = sum(1 for s in self._signatures if s == sig)
-            if repeats >= self.max_repeats:
+            req_repeats = (
+                min(self.window, max(self.max_repeats + 3, 9))
+                if bb.last_action_outcome.startswith("window/act:ok@")
+                else self.max_repeats
+            )
+            if repeats >= req_repeats:
                 self.stalled = True
                 self.stall_signature = f"{bb.active_goal_name}@{sig[:3]}:{bb.last_action_outcome}"
                 bb.set("watchdog_stalled", True, writer=self.name)

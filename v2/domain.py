@@ -23,6 +23,16 @@ def dist2_xz(a: Sequence[float], b: Sequence[float]) -> float:
     return math.hypot(float(a[0]) - float(b[0]), float(a[2]) - float(b[2]))
 
 
+def surface_waypoint(start: Sequence[float], target: Sequence[float], step: float) -> Tuple[float, float, float]:
+    """Bound a surface leg horizontally; the navigator follows the local terrain."""
+    x, y, z = start
+    distance = dist2_xz(start, target)
+    if distance <= step:
+        return (float(target[0]), float(y), float(target[2]))
+    return (x + (target[0] - x) * step / distance, y, z + (target[2] - z) * step / distance)
+
+
+
 AIR_BLOCKS: FrozenSet[str] = frozenset({"air", "cave_air", "void_air"})
 LIQUID_BLOCKS: FrozenSet[str] = frozenset({"water", "lava", "flowing_water", "flowing_lava"})
 WATER_BLOCKS: FrozenSet[str] = frozenset({"water", "flowing_water"})
@@ -44,6 +54,37 @@ NON_SOLID_BLOCKS: FrozenSet[str] = PASS_THROUGH_BLOCKS | LIQUID_BLOCKS
 HAZARD_BLOCKS: FrozenSet[str] = LAVA_BLOCKS | frozenset({
     "fire", "soul_fire", "campfire", "soul_campfire", "magma_block", "cactus", "sweet_berry_bush", "wither_rose",
 })
+STABLE_ROCK_BLOCKS: FrozenSet[str] = frozenset({
+    "stone", "deepslate", "cobblestone", "cobbled_deepslate",
+    "andesite", "diorite", "granite", "tuff", "sandstone",
+})
+DIAMOND_TIER_BLOCKS: FrozenSet[str] = frozenset({
+    "obsidian", "crying_obsidian", "ancient_debris", "netherite_block",
+})
+IRON_TIER_BLOCKS: FrozenSet[str] = frozenset({
+    "diamond_ore", "deepslate_diamond_ore",
+    "gold_ore", "deepslate_gold_ore",
+    "redstone_ore", "deepslate_redstone_ore",
+    "emerald_ore", "deepslate_emerald_ore",
+    "raw_gold_block", "gold_block", "diamond_block", "emerald_block",
+})
+STONE_TIER_BLOCKS: FrozenSet[str] = frozenset({
+    "iron_ore", "deepslate_iron_ore",
+    "lapis_ore", "deepslate_lapis_ore",
+    "copper_ore", "deepslate_copper_ore",
+    "raw_iron_block", "iron_block", "raw_copper_block", "copper_block", "lapis_block",
+})
+ROCK_STONE_PICK_BLOCKS: FrozenSet[str] = STABLE_ROCK_BLOCKS | frozenset({
+    "coal_ore", "deepslate_coal_ore", "netherrack", "blackstone", "basalt",
+    "calcite", "dripstone_block", "red_sandstone", "smooth_stone",
+    "stone_bricks", "mossy_cobblestone", "end_stone", "smooth_basalt", "nether_quartz_ore",
+    "nether_gold_ore", "gilded_blackstone", "mossy_stone_bricks", "cracked_stone_bricks",
+    "tuff_bricks", "polished_tuff", "chiseled_tuff", "chiseled_tuff_bricks",
+})
+GREEDY_ORE_ITEMS: FrozenSet[str] = frozenset({
+    "coal", "raw_iron", "raw_copper", "raw_gold", "diamond",
+    "lapis_lazuli", "redstone", "emerald", "quartz",
+})
 SOFT_OCCLUDERS: FrozenSet[str] = frozenset({
     "short_grass", "tall_grass", "fern", "large_fern", "bush", "dead_bush", "snow",
     "dandelion", "poppy", "sugar_cane", "vine", "leaf_litter", "dirt", "grass_block",
@@ -60,6 +101,10 @@ LEAF_BLOCKS: FrozenSet[str] = frozenset({
     "dark_oak_leaves", "mangrove_leaves", "cherry_leaves", "pale_oak_leaves",
     "azalea_leaves", "flowering_azalea_leaves",
 })
+OVERWORLD_LOG_TYPES: Tuple[str, ...] = (
+    "oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+    "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log",
+)
 PLANK_ITEMS: FrozenSet[str] = frozenset({
     "oak_planks", "birch_planks", "spruce_planks", "jungle_planks", "acacia_planks",
     "dark_oak_planks", "mangrove_planks", "cherry_planks", "pale_oak_planks",
@@ -74,6 +119,12 @@ FUEL_ITEMS: Tuple[str, ...] = (
     "oak_planks", "birch_planks", "spruce_planks", "jungle_planks", "acacia_planks", "dark_oak_planks",
     "oak_log", "birch_log", "spruce_log", "jungle_log", "stick",
 )
+
+
+def needs_food_to_regenerate(health: float, food: int) -> bool:
+    return 0 < health < 20 and food < 18
+
+
 FOOD_ITEMS: Dict[str, int] = {
     "cooked_beef": 8, "cooked_porkchop": 8, "golden_carrot": 6, "cooked_mutton": 6,
     "cooked_salmon": 6, "cooked_chicken": 6, "bread": 5, "baked_potato": 5,
@@ -104,6 +155,16 @@ BED_BLOCKS: Tuple[str, ...] = (
     "brown_bed", "cyan_bed", "gray_bed", "light_blue_bed", "light_gray_bed",
     "lime_bed", "magenta_bed", "orange_bed", "pink_bed", "purple_bed",
 )
+WOOL_ITEMS: Tuple[str, ...] = tuple(b.removesuffix("_bed") + "_wool" for b in BED_BLOCKS)
+WOOL_TO_BED: Dict[str, str] = {w: w.removesuffix("_wool") + "_bed" for w in WOOL_ITEMS}
+
+
+def craftable_bed_from_wool(inventory_counts: Dict[str, int]) -> Optional[str]:
+    """Return the matching bed item name if 3+ wool of any color are carried (preferring white)."""
+    for wool in WOOL_ITEMS:
+        if int(inventory_counts.get(wool, 0)) >= 3:
+            return WOOL_TO_BED[wool]
+    return None
 BOAT_ITEMS: Tuple[str, ...] = (
     "oak_boat", "spruce_boat", "birch_boat", "jungle_boat", "acacia_boat",
     "dark_oak_boat", "mangrove_boat", "cherry_boat", "pale_oak_boat", "bamboo_raft",
@@ -253,4 +314,68 @@ DEEP_DARK_BLOCKS: FrozenSet[str] = frozenset({
 })
 
 STONE_MOLD_ITEMS: Tuple[str, ...] = ("cobblestone", "cobbled_deepslate")
+
+
+def has_in_place_wood_for_pickaxe(inv: Dict[str, int], *, has_nearby_table: bool = False) -> bool:
+    """Return True when single-species wood/sticks cover crafting_table (if needed) + 2 sticks."""
+    rem_planks: Dict[str, int] = {}
+    for plank in PLANK_ITEMS:
+        species = plank.removesuffix("_planks")
+        if species in {"crimson", "warped"}:
+            total = int(inv.get(plank, 0) or 0) + 4 * int(inv.get(f"{species}_stem", 0) or 0)
+        elif species == "bamboo":
+            total = int(inv.get(plank, 0) or 0) + 2 * int(inv.get("bamboo_block", 0) or 0)
+        else:
+            total = int(inv.get(plank, 0) or 0) + 4 * int(inv.get(f"{species}_log", 0) or 0)
+        if total > 0:
+            rem_planks[plank] = total
+
+    def _reserve(needed: int) -> bool:
+        cand = min((p for p, cnt in rem_planks.items() if cnt >= needed), key=lambda p: rem_planks[p], default=None)
+        if cand is None:
+            return False
+        rem_planks[cand] -= needed
+        return True
+
+    has_table = bool(int(inv.get("crafting_table", 0) or 0) > 0 or has_nearby_table)
+    if not has_table and not _reserve(4):
+        return False
+    need_sticks = max(0, 2 - int(inv.get("stick", 0) or 0))
+    if need_sticks > 0 and not _reserve(2):
+        return False
+    return True
+
+
+def is_corpse_recovery_exempt(bb: Any) -> bool:
+    """Return True when active corpse-recovery flow exempts low-wood underground warnings/aborts."""
+    if getattr(bb, "active_goal_name", "") == "recover_corpse":
+        return True
+    drop = bb.get("active_corpse_drop") if hasattr(bb, "get") else None
+    return (
+        isinstance(drop, dict)
+        and drop.get("deferred_distance") is None
+        and isinstance(drop.get("pos"), (list, tuple))
+        and len(drop["pos"]) == 3
+        and float(drop.get("loaded_elapsed", 0.0) or 0.0) < 300.0
+    )
+
+
+def select_dig_tool_for_block(block_name: Optional[str], inventory_counts: Dict[str, int]) -> Optional[str]:
+    """Choose explicit /dig tool preferring stone_pickaxe for rock/coal/iron and reserving iron_pickaxe for gold/diamond+."""
+    if not block_name:
+        return None
+    if block_name in DIAMOND_TIER_BLOCKS:
+        order = ("diamond_pickaxe", "netherite_pickaxe")
+    elif block_name in IRON_TIER_BLOCKS:
+        order = ("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
+    elif block_name in STONE_TIER_BLOCKS:
+        order = ("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
+    elif block_name in ROCK_STONE_PICK_BLOCKS or "deepslate" in block_name:
+        order = ("stone_pickaxe", "wooden_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe")
+    else:
+        return None
+    for item in order:
+        if int(inventory_counts.get(item, 0) or 0) > 0:
+            return item
+    return None
 

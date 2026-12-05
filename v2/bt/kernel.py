@@ -56,7 +56,10 @@ class PrioritySelector(Node):
 
     def update(self, bb: Blackboard) -> Status:
         for idx, child in enumerate(self.children):
+            writes_before = bb.writes_this_tick
             status = child.tick(bb)
+            if status == Status.FAILURE and bb.writes_this_tick > writes_before:
+                status = Status.RUNNING
             if status != Status.FAILURE:
                 prev_idx = self._active_index
                 self._active_index = idx if status == Status.RUNNING else None

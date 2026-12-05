@@ -6,6 +6,7 @@ from typing import Optional, Protocol, runtime_checkable
 
 from v2.bt.blackboard import Blackboard
 from v2.bt.kernel import Node, Status
+from v2.domain import block_coord
 
 
 @runtime_checkable
@@ -35,6 +36,8 @@ class ActiveGoalMount(Node):
             self._goal.stop(bb)
         self._goal = goal
         if bb is not None:
+            if bb.get("mining_heading_review"):
+                bb.set("mining_heading_review", None, writer=self.name)
             bb.active_goal_name = goal.name if goal is not None else ""
             bb.goal_status = "RUNNING" if goal is not None else "IDLE"
 
@@ -42,6 +45,15 @@ class ActiveGoalMount(Node):
         if self._goal is None or bb.paused:
             bb.goal_status = "IDLE"
             return Status.FAILURE
+
+        review = bb.get("mining_heading_review")
+        if review:
+            if (review["goal"] == self._goal.name and review["dimension"] == bb.dimension
+                    and review["pos"] == list(block_coord(bb.pos))):
+                bb.goal_status = "RUNNING"
+                bb.last_action_outcome = "mine:awaiting_heading_review"
+                return Status.FAILURE  # Yield to planner while retaining the original parent task.
+            bb.set("mining_heading_review", None, writer=self.name)
 
         if bb.get("watchdog_stalled"):
             reason = str(bb.get("watchdog_reason") or "watchdog_stalled")
@@ -57,6 +69,9 @@ class ActiveGoalMount(Node):
         bb.active_goal_name = self._goal.name
         outcome = self._goal.tick(bb)
         bb.goal_status = outcome
+        if outcome == "RUNNING" and bb.get("mining_heading_review"):
+            bb.goal_status = "RUNNING"
+            return Status.FAILURE
         if outcome == "RUNNING":
             return Status.RUNNING
         if outcome == "UNKNOWN":

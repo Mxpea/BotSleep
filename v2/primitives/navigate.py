@@ -23,6 +23,8 @@ class NavigatePrimitive:
         prefer_3d: bool = False,
         xz_only: bool = False,
         avoid_hard_rock_without_pick: Optional[bool] = None,
+        allow_floor_opening: bool = False,
+        allow_scaffold: bool = True,
     ) -> ActionOutcome:
         protected = bb.get("protected_cells")
         if protected:
@@ -46,8 +48,10 @@ class NavigatePrimitive:
             threat_positions=bb.get("active_threat_positions"),
             nearby_entities=bb.entities,
             avoid_hard_rock_without_pick=avoid_hard_rock_without_pick,
+            allow_floor_opening=allow_floor_opening,
+            allow_scaffold=allow_scaffold,
         )
-        if out.action_taken != "none":
+        if out.action_taken not in {"none", "pathfinder_3d"}:
             bb.writes_this_tick += 1
         bb.set("fast_tick_once", out.reason == "pillar_jump_launch", writer="navigate")
         bb.last_action_outcome = f"nav:{out.status.lower()}:{out.action_taken}"

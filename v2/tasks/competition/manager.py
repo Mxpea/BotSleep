@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from v2.kernel.client import MinecraftAgentClient
 from v2.kernel.storage import UnifiedWorldDB
@@ -24,6 +24,17 @@ COMPETITION_TOOL_NAMES = (
     "force_exit_task",
     "end_competition",
 )
+
+
+_CORE_SPINE_ADVANCEMENTS: FrozenSet[str] = frozenset({
+    "minecraft:story/mine_stone",
+    "minecraft:story/upgrade_tools",
+    "minecraft:story/smelt_iron",
+    "minecraft:story/iron_tools",
+    "minecraft:story/obtain_armor",
+    "minecraft:story/mine_diamond",
+    "minecraft:story/shiny_gear",
+})
 
 
 _CORE_DEFERRED_RELEASE_ORDER: Dict[str, int] = {
@@ -54,11 +65,13 @@ class CompetitionManager:
         defer_seconds: float = 300.0,
         reset: bool = False,
         allow_early_end: bool = False,
+        unlimited: bool = False,
     ) -> None:
         self.catalogue = catalogue
         self.catalog: Dict[str, CompetitionEntry] = scoring_catalog(eligibility_overrides)
         self.db = db
         self.defer_seconds = float(defer_seconds)
+        self.unlimited = unlimited
         self.allow_early_end: bool = bool(allow_early_end)
         self.completed_ids: set[str] = set()
         self.active_task_id: Optional[str] = None
@@ -81,18 +94,21 @@ class CompetitionManager:
         for aid in saved.get("completed_ids") or []:
             if isinstance(aid, str) and aid in self.catalog:
                 self.completed_ids.add(aid)
-        active = saved.get("active_task_id")
-        if isinstance(active, str) and active in self.catalog and active not in self.completed_ids:
-            self.active_task_id = active
         self.progress_note = str(saved.get("progress_note") or "")
         raw_def = saved.get("deferred_until")
         if isinstance(raw_def, dict):
             self.deferred_until = {str(k): float(v) for k, v in raw_def.items() if isinstance(v, (int, float))}
+        active = saved.get("active_task_id")
+        if isinstance(active, str) and active in self.catalog and active not in self.completed_ids:
+            if self.deferred_until.get(active, 0.0) <= time.time():
+                self.active_task_id = active
         raw_fail = saved.get("failure_counts")
         if isinstance(raw_fail, dict):
             self.failure_counts = {str(k): max(0, int(v)) for k, v in raw_fail.items() if isinstance(v, (int, float))}
         self.ended = bool(saved.get("ended", False))
         self.end_reason = str(saved.get("end_reason") or "")
+        if not self.unlimited and "unlimited" in saved:
+            self.unlimited = bool(saved.get("unlimited"))
 
     def sync_server_advancements(self, client: MinecraftAgentClient) -> Dict[str, Any]:
         """Server `/advancements` (`status == 'completed'`) is the ONLY scoring truth."""
@@ -168,6 +184,8 @@ class CompetitionManager:
             return {"ok": False, "error": "already_completed"}
         if not self.is_executable(task_id):
             return {"ok": False, "error": "no_executable_route"}
+        if self.deferred_until.get(task_id, 0.0) > time.time():
+            return {"ok": False, "error": "task_deferred", "task_id": task_id}
         self.active_task_id = task_id
         self.progress_note = "selected"
         self._persist()
@@ -199,6 +217,11 @@ class CompetitionManager:
         fails = self.failure_counts.get(target, 0) + 1
         self.failure_counts[target] = fails
         backoff = min(1800.0, self.defer_seconds * float(2 ** max(0, fails - 1)))
+        if target in _CORE_SPINE_ADVANCEMENTS:
+            if fails == 1:
+                backoff = min(backoff, 90.0)
+            elif fails == 2:
+                backoff = min(backoff, 120.0)
         self.deferred_until[target] = time.time() + backoff
         self.active_task_id = None
         self.progress_note = reason
@@ -208,7 +231,7 @@ class CompetitionManager:
     def _has_uncompleted_executable(self) -> bool:
         return any(aid not in self.completed_ids and self.is_executable(aid) for aid in self.catalog)
 
-    def release_earliest_deferred(self, now: Optional[float] = None, *, force: bool = False) -> Optional[str]:
+    def release_earliest_deferred(self, now: Optional[float] = None, *, force: bool = False, eligible: Optional[set[str]] = None) -> Optional[str]:
         """Clear the earliest-expiring deferred entry when no selectable tasks remain (tie-breaking to core story/mining)."""
         ts = time.time() if now is None else float(now)
         if not force and self.selectable_tasks(now=ts):
@@ -216,7 +239,7 @@ class CompetitionManager:
         cands = [
             (aid, float(exp))
             for aid, exp in self.deferred_until.items()
-            if aid in self.catalog and aid not in self.completed_ids and self.is_executable(aid)
+            if (eligible is None or aid in eligible) and aid in self.catalog and aid not in self.completed_ids and self.is_executable(aid)
         ]
         if not cands:
             return None
@@ -245,18 +268,17 @@ class CompetitionManager:
                 rem_val = float(remaining_seconds)
             except (TypeError, ValueError):
                 rem_val = None
+        is_inf_remaining = rem_val is not None and math.isinf(rem_val) and rem_val > 0
         if (
             not self.allow_early_end
             and not force
-            and rem_val is not None
-            and math.isfinite(rem_val)
-            and rem_val > 60.0
+            and (self.unlimited or is_inf_remaining or (rem_val is not None and math.isfinite(rem_val) and rem_val > 60.0))
             and self._has_uncompleted_executable()
         ):
             return {
                 "ok": False,
                 "error": "competition_time_remaining",
-                "remaining_seconds": round(rem_val, 1),
+                "remaining_seconds": None if (self.unlimited or is_inf_remaining) else round(rem_val, 1),
             }
         self.ended = True
         self.end_reason = reason
@@ -300,4 +322,5 @@ class CompetitionManager:
                 "failure_counts": self.failure_counts,
                 "ended": self.ended,
                 "end_reason": self.end_reason,
+                "unlimited": self.unlimited,
             })

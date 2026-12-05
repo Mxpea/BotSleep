@@ -5,9 +5,12 @@ from __future__ import annotations
 from typing import Optional
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import AIR_BLOCKS, Coord3, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3
+from v2.domain import AIR_BLOCKS, Coord3, HAZARD_BLOCKS, LIQUID_BLOCKS, NON_SOLID_BLOCKS, block_coord, dist3, select_dig_tool_for_block
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.navigate import NavigatePrimitive
+
+
+_SITE_REJECTIONS = frozenset({"no_support", "no_support_precheck", "blocked_by_self", "occupied", "place_failed"})
 
 
 class PlaceBuildPrimitive:
@@ -15,6 +18,7 @@ class PlaceBuildPrimitive:
         self.ctx = ctx
         self._nav = NavigatePrimitive(ctx)
         self._auto_place_failed_at: Optional[tuple[str, Coord3]] = None
+        self._rejected_sites: set[Coord3] = set()
 
     def _has_known_no_support(self, bb: Blackboard, cell: Coord3) -> bool:
         """Return True only when all 6 orthogonal neighbors are known and all are non-solid."""
@@ -39,10 +43,12 @@ class PlaceBuildPrimitive:
             bb.last_failure_reason = f"place:missing_{item}"
             return ActionOutcome("FAILED_LOCAL", "place", reason=f"missing_{item}")
         t = (int(target[0]), int(target[1]), int(target[2]))
-        fx, fy, fz = block_coord(bb.pos)
-        if t in {(fx, fy, fz), (fx, fy + 1, fz)}:
+        px, py, pz = bb.pos
+        # Position is rounded by the API. Check the player's width at block seams.
+        if (abs(px - (t[0] + .5)) < .8 and abs(pz - (t[2] + .5)) < .8
+                and t[1] < py + 1.8 and t[1] + 1 > py):
             # Step 2.5 blocks away laterally with tight tolerance so place_block never fails with blocked_by_self
-            return self._nav.step_to(bb, (t[0] + 0.5, float(fy), t[2] + 2.5), tolerance=0.5, xz_only=True)
+            return self._nav.step_to(bb, (t[0] + 0.5, py, t[2] + 2.5), tolerance=0.5, xz_only=True)
         center = (t[0] + 0.5, t[1] + 0.5, t[2] + 0.5)
         if dist3(bb.pos, center) > 4.5:
             return self._nav.step_to(bb, center, tolerance=3.2)
@@ -67,7 +73,7 @@ class PlaceBuildPrimitive:
         return out
 
     def place_near_player(self, bb: Blackboard, item: str) -> ActionOutcome:
-        """Use upstream POST /place {item} (1ms autoPlaceSite + auto-sneak) first; fall back to local probing on no_support."""
+        """Try automatic placement, then probe alternative sites after a confirmed site rejection."""
         if bb.inventory_counts.get(item, 0) < 1:
             bb.last_failure_reason = f"place:missing_{item}"
             return ActionOutcome("FAILED_LOCAL", "place", reason=f"missing_{item}")
@@ -76,10 +82,13 @@ class PlaceBuildPrimitive:
             return ActionOutcome("FAILED_LOCAL", "place", reason="in_water_no_support")
 
         cur_cell = block_coord(bb.pos)
-        # 1) Try upstream 1ms in-memory autoPlaceSite unless it already returned no_support at this exact cell
+        here = (bb.dimension, cur_cell)
+        if self._auto_place_failed_at != here:
+            self._rejected_sites.clear()
+        # Try automatic placement once from this position.
         if (
             self._auto_place_failed_at != (bb.dimension, cur_cell)
-            and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, cur_cell, "place_auto")
+            and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, cur_cell, "place_auto", min_failures=1)
         ):
             out = self.ctx.execute_write(
                 bb,
@@ -100,12 +109,13 @@ class PlaceBuildPrimitive:
                 return out
             if out.status == "UNKNOWN":
                 return out
-            if out.reason == "no_support":
+            if out.reason in _SITE_REJECTIONS:
                 self._auto_place_failed_at = (bb.dimension, cur_cell)
                 # Strict Single-Write Macro-Tick: local probe runs on next tick
-                return ActionOutcome("PROGRESSED", "place", reason="auto_place_no_support_fallback")
+                return ActionOutcome("PROGRESSED", "place", reason="try_next_place_site")
             return out
 
+        self._auto_place_failed_at = here
         # 2) Fallback: local block probing around player (fy, fy+1, fy-1) skipping blacklisted cells
         fx, fy, fz = cur_cell
         offsets = [(2, 0), (-2, 0), (0, 2), (0, -2), (1, 1), (-1, 1), (1, -1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -119,14 +129,19 @@ class PlaceBuildPrimitive:
         for oy in dy_order:
             for ox, oz in offsets:
                 cell = (fx + ox, fy + oy, fz + oz)
-                if self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "place"):
+                if cell in self._rejected_sites or self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "place", min_failures=1):
                     continue
                 below = (fx + ox, fy + oy - 1, fz + oz)
                 c_ent = fetched.get(cell)
                 b_ent = fetched.get(below)
                 if c_ent is not None and c_ent.name in AIR_BLOCKS and b_ent is not None and b_ent.name not in NON_SOLID_BLOCKS:
-                    self._auto_place_failed_at = None
-                    return self.place_at(bb, item, cell)
+                    out = self.place_at(bb, item, cell)
+                    if out.status == "FAILED_LOCAL" and out.reason in _SITE_REJECTIONS:
+                        self._rejected_sites.add(cell)
+                        return ActionOutcome("PROGRESSED", "place", reason="try_next_place_site")
+                    if out.status == "OK":
+                        self._auto_place_failed_at = None
+                    return out
 
         # 3) Narrow tunnel / corner fallback: safely dig a 1x1 side alcove with solid floor and zero liquid/hazard neighbors
         protected_blocks = frozenset({
@@ -150,7 +165,7 @@ class PlaceBuildPrimitive:
             cx, cy, cz = cell
             if self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "dig"):
                 continue
-            if self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "place"):
+            if cell in self._rejected_sites or self.ctx.gateway.unreachable.is_blocked(bb.dimension, cell, "place", min_failures=1):
                 continue
             target_ent = alcove_fetched.get(cell)
             below_ent = alcove_fetched.get((cx, cy - 1, cz))
@@ -169,11 +184,14 @@ class PlaceBuildPrimitive:
             )
             if any(nb is not None and nb.name in (HAZARD_BLOCKS | LIQUID_BLOCKS) for nb in neighbors):
                 continue
+            tool = select_dig_tool_for_block(target_ent.name, bb.inventory_counts)
+            options = {"tool": tool} if tool else {}
+            payload = {"pos": list(cell), "collect": False, **options}
             dig_out = self.ctx.execute_write(
                 bb,
                 "dig",
-                {"pos": list(cell), "collect": False},
-                lambda _c=cell: self.ctx.client.dig(list(_c), collect=False),
+                payload,
+                lambda: self.ctx.client.dig(list(cell), collect=False, **options),
                 unknown_center=cell,
                 record_unreachable_action="dig",
             )
@@ -183,5 +201,6 @@ class PlaceBuildPrimitive:
                 return ActionOutcome("PROGRESSED", "dig", reason="place_alcove_cleared", details={"pos": list(cell)})
             return dig_out
 
+        self._auto_place_failed_at = None
         bb.last_failure_reason = "place:no_adjacent_clear_spot"
         return ActionOutcome("FAILED_LOCAL", "place", reason="no_adjacent_clear_spot")

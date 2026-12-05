@@ -95,10 +95,11 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 db.close()
 
     def test_return_to_surface_refuses_bare_hand_stone_dig(self) -> None:
-        sim = VirtualMcApiServer(spawn_pos=(0.5, 40.0, 0.5))
-        sim.fill(-3, 38, -3, 3, 45, 3, "stone")
-        sim.set_block(0, 40, 0, "air")
-        sim.set_block(0, 41, 0, "air")
+        # Above sealed-underground threshold (fy >= 58), bare-hand stone digging still escalates after 2 digs
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 58.0, 0.5))
+        sim.fill(-3, 56, -3, 3, 63, 3, "stone")
+        sim.set_block(0, 58, 0, "air")
+        sim.set_block(0, 59, 0, "air")
 
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
             db = UnifiedWorldDB.for_scope(td, srv.base_url, "NoPickSurfaceBot", "w1")
@@ -109,7 +110,7 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 gw = VirtualWorldGateway(client, db=db)
                 ctx = PrimitiveContext(gw, journal)
                 rt = BTRuntime(gw, journal, enable_auto_sleep=False)
-                task = ReturnToSurfaceTask(ctx)
+                task = ReturnToSurfaceTask(ctx, target_y=64)
                 rt.mount_goal(task)
                 # After 2 bare-hand stone digs reporting 'no proper tool', task must escalate cleanly to NEEDS_AI
                 orig_dig = client.dig
@@ -191,6 +192,161 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_new_smelt_order_keeps_mining_after_checking_empty_owned_furnace(self) -> None:
+        furnace = (0, 13, 1)
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+        sim.set_block(*furnace, "furnace")
+        sim.fill(-2, 12, -2, 14, 12, 3, "stone")
+        sim.give("coal", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "EmptyFurnaceBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "EmptyFurnaceBot", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                cat = TaskCatalogue()
+                bb = Blackboard()
+                bb.status = client.get_status()["result"]
+                bb.inventory_counts = dict(sim.inventory_counts)
+                bb.set("owned_portable_stations", {"furnace": {"dim": bb.dimension, "pos": list(furnace)}}, writer="test")
+                first = SmeltItemTask(ctx, cat, "iron_ingot", 3)
+                self.assertEqual(first.tick(bb), "RUNNING")
+                self.assertEqual(sim.write_calls[-1][0], "window/view")
+                first.stop(bb)
+                sim.pos = [12.5, 13.0, 0.5]
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                second = SmeltItemTask(ctx, cat, "iron_ingot", 2)
+                with patch.object(second, "run_child", return_value="RUNNING") as mine:
+                    self.assertEqual(second.tick(bb), "RUNNING")
+                    mine.assert_called_once()
+                    self.assertEqual(mine.call_args.args[1].item, "raw_iron")
+                    self.assertEqual(bb.writes_this_tick, 0)
+                # Loading a new batch must invalidate that earlier empty-window observation.
+                sim.pos = [0.5, 13.0, 0.5]
+                sim.give("raw_iron", 1)
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                bb.inventory_counts = dict(sim.inventory_counts)
+                placed = first._container.load_furnace(bb, furnace, input_item="raw_iron", input_count=1)
+                self.assertEqual(placed.status, "OK")
+                self.assertIsNone(bb.get("last_empty_furnace"))
+                sim.pos = [12.5, 13.0, 0.5]
+                bb.begin_tick()
+                bb.status = client.get_status()["result"]
+                bb.inventory_counts = dict(sim.inventory_counts)
+                resumed = SmeltItemTask(ctx, cat, "iron_ingot", 2)
+                with patch.object(resumed, "run_child") as mine:
+                    self.assertEqual(resumed.tick(bb), "RUNNING")
+                    mine.assert_not_called()
+                    self.assertEqual(sim.write_calls[-1][0], "move_to")
+                    self.assertLess(sim.pos[0], 12.5)
+            finally:
+                client.close()
+                db.close()
+
+    def test_smelt_returns_to_furnace_after_mining_shortfall(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-4, 63, -4, 14, 63, 4, "stone")
+        sim.set_block(10, 64, 0, "furnace")
+        sim.set_block(2, 64, 0, "iron_ore")
+        sim.set_block(3, 64, 0, "iron_ore")
+        sim.smelt_ticks_required = 1
+        sim.give("iron_ingot", 1)
+        sim.give("coal", 1)
+        sim.give("stone_pickaxe", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ShortfallBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ShortfallBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(SmeltItemTask(ctx, TaskCatalogue(), "iron_ingot", 3, poll_interval_seconds=0))
+                for _ in range(25):
+                    rt.tick_once()
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertEqual(rt.bb.goal_status, "COMPLETED")
+                self.assertEqual(sim.inventory_counts.get("iron_ingot"), 3)
+                self.assertEqual(sum(ep == "dig" for ep, _ in sim.write_calls), 2)
+            finally:
+                client.close()
+                db.close()
+
+    def test_resume_refuels_loaded_furnace_without_remining_its_input(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
+        sim.fill(-4, 63, -4, 14, 63, 4, "stone")
+        furnace = (10, 64, 0)
+        sim.set_block(*furnace, "furnace")
+        sim.containers[furnace] = {"type": "furnace", "input": {"name": "raw_iron", "count": 3},
+                                   "fuel": None, "output": None, "remaining_ticks": 0}
+        sim.give("stone_pickaxe", 1)
+        sim.give("iron_ingot", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "RelightBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "RelightBot", "pass")
+            try:
+                client.login()
+                db.save_checkpoint("owned_portable_stations", {"furnace": {"dim": "overworld", "pos": list(furnace)}})
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                task = SmeltItemTask(ctx, TaskCatalogue(), "iron_ingot", 4, poll_interval_seconds=0)
+                rt.mount_goal(task)
+                seeking_coal = 0
+                for _ in range(24):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if task._active_child:
+                        self.assertNotEqual(task._active_child.name, "acquire:raw_ironx3")
+                        if task._active_child.name == "acquire:coalx1":
+                            seeking_coal += 1
+                            if seeking_coal == 2:
+                                sim.give("birch_planks", 2)
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertGreaterEqual(seeking_coal, 2)
+                self.assertEqual(sim.inventory_counts.get("iron_ingot"), 4)
+                fuel_ops = [op for name, args in sim.write_calls if name == "window/act"
+                            for op in args["ops"] if op.get("to") == "fuel"]
+                self.assertEqual([(op["item"], op["count"]) for op in fuel_ops], [("birch_planks", 2)])
+            finally:
+                client.close()
+                db.close()
+
+    def test_underground_iron_smelt_with_last_log_keeps_handles_for_iron_pick(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-3, 15, -3, 3, 15, 3, "stone")
+        sim.set_block(1, 16, 0, "furnace")
+        sim.give("raw_iron", 3)
+        sim.give("oak_log", 1)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HandleReserveBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HandleReserveBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(SmeltItemTask(ctx, TaskCatalogue(), "iron_ingot", 3, poll_interval_seconds=0))
+                for _ in range(30):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if rt.bb.goal_status == "COMPLETED":
+                        break
+                self.assertEqual(sim.inventory_counts.get("iron_ingot"), 3)
+                self.assertGreaterEqual(sim.inventory_counts.get("stick", 0), 2)
+                fuels = [op for name, args in sim.write_calls if name == "window/act"
+                         for op in args["ops"] if op.get("to") == "fuel"]
+                self.assertEqual([(op["item"], op["count"]) for op in fuels], [("oak_planks", 2)])
+            finally:
+                client.close()
+                db.close()
+
     def test_mine_resource_opportunistically_harvests_diamond_gold_and_coal(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 16.0, 0.5))
         sim.fill(-3, 14, -3, 3, 19, 3, "stone")
@@ -217,6 +373,35 @@ class TestFastDigSmeltAndMidgame(unittest.TestCase):
                         break
 
                 self.assertEqual(sim.inventory_counts.get("diamond", 0), 1)
+            finally:
+                client.close()
+                db.close()
+
+    def test_lapis_miner_with_stone_pick_takes_just_enough_exposed_iron_for_upgrade(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16.0, 0.5))
+        sim.fill(-3, 15, -3, 3, 15, 3, "stone")
+        sim.set_block(1, 16, 0, "iron_ore")
+        sim.set_block(2, 16, 0, "deepslate_iron_ore")
+        sim.give("stone_pickaxe", 1)
+        sim.give("raw_iron", 2)
+        sim.give("coal", 4)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "MineUpgradeBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "MineUpgradeBot", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                task = MineResourceTask(ctx, TaskCatalogue(), "lapis_lazuli", 1, target_y=0)
+                bb = Blackboard()
+                bb.status = {"dimension": "overworld", "pos": [0.5, 16.0, 0.5]}
+                bb.begin_tick()
+                bb.inventory_counts = dict(sim.inventory_counts)
+                self.assertEqual(task._mine_opportunistic_ores(bb, 16), "RUNNING")
+                self.assertEqual(sim.inventory_counts.get("raw_iron"), 3)
+                bb.begin_tick()
+                bb.inventory_counts = dict(sim.inventory_counts)
+                self.assertIsNone(task._mine_opportunistic_ores(bb, 16))
+                self.assertEqual(bb.writes_this_tick, 0)
             finally:
                 client.close()
                 db.close()

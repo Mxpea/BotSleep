@@ -65,6 +65,12 @@ class PrimitiveContext:
             if err.code == "not_ready":
                 # Transient chunk/world reload window (~3.5s after respawn): do not poison unreachable or failure reason
                 return ActionOutcome("PROGRESSED", endpoint, reason="not_ready", details=err.details)
+            if endpoint == "dig" and err.code == "interrupted":
+                # A hit can interrupt either the break or the subsequent pickup.
+                # Reobserve the block and drops before the goal chooses its next action.
+                if unknown_center is not None:
+                    self.gateway.invalidate_unknown_radius(bb.dimension, unknown_center, radius=0)
+                return ActionOutcome("PROGRESSED", endpoint, reason="interrupted", details=err.details)
             bb.last_failure_reason = f"{endpoint}:{err.code}"
             failures = list(bb.get("recent_primitive_failures") or ())
             failures.append({

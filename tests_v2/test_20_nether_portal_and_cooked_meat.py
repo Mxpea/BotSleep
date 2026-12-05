@@ -13,10 +13,38 @@ from v2.gateway import VirtualWorldGateway
 from v2.kernel import MinecraftAgentClient, PendingTransactionJournal, UnifiedWorldDB
 from v2.planner import HorizonSelector
 from v2.primitives import PrimitiveContext
-from v2.tasks import EnterNetherTask, SmeltItemTask, TaskCatalogue
+from v2.tasks import AcquireItemTask, EnterNetherTask, SmeltItemTask, TaskCatalogue
 
 
 class TestNetherPortalAndCookedMeat(unittest.TestCase):
+    def test_obsidian_gather_checks_dry_underground_blocks_before_ascending(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 2, 0.5))
+        sim.fill(-5, 1, -5, 5, 1, 5, "deepslate")
+        sim.fill(-5, 5, -5, 5, 5, 5, "deepslate")
+        sim.set_block(1, 2, 0, "obsidian")
+        sim.set_block(2, 2, 0, "lava")
+        sim.set_block(-2, 2, 0, "obsidian")
+        sim.give("diamond_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "LocalObsidian", "w1")
+            client = MinecraftAgentClient(srv.base_url, "LocalObsidian", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(AcquireItemTask(ctx, TaskCatalogue(), "obsidian", 1))
+                for _ in range(8):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.inventory_counts.get("obsidian"):
+                        break
+                self.assertEqual(sim.inventory_counts.get("obsidian", 0), 1)
+                self.assertEqual(sim.block_name(1, 2, 0), "obsidian")
+                self.assertEqual(sim.pos[1], 2)
+            finally:
+                client.close()
+                db.close()
+
     def test_local_recovery_water_stall_digs_overhang_and_respects_cooldown(self) -> None:
         # Phase 1: trapped in water with solid bank floor (1,61,0) and rock overhang at (1,63,0) -> must dig overhang
         sim = VirtualMcApiServer(spawn_pos=(0.5, 61.0, 0.5))

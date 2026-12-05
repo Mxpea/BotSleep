@@ -23,10 +23,27 @@ class Task(ABC):
         self.local_failures: int = 0
 
     def tick(self, bb: Blackboard) -> str:
-        if self.is_finished(bb):
-            self._clear_child(bb)
-            return "COMPLETED"
-        return self.on_tick(bb)
+        stack = getattr(bb, "_active_task_stack", None)
+        if stack is None:
+            stack = []
+            setattr(bb, "_active_task_stack", stack)
+        if len(stack) >= 16 or self.name in stack:
+            bb.last_failure_reason = f"task_cycle:{self.name}"
+            return "NEEDS_AI"
+        stack.append(self.name)
+        try:
+            if self.is_finished(bb):
+                self._clear_child(bb)
+                return "COMPLETED"
+            return self.on_tick(bb)
+        finally:
+            if stack and stack[-1] == self.name:
+                stack.pop()
+            else:
+                try:
+                    stack.remove(self.name)
+                except ValueError:
+                    pass
 
     def run_child(self, bb: Blackboard, child: "Task") -> str:
         """Run a child task, reusing the existing stateful child instance when its name matches."""

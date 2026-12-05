@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tempfile
 import unittest
 
@@ -13,6 +14,152 @@ from v2.primitives import CombatPrimitive, ContainerPrimitive, DigCollectPrimiti
 
 
 class TestAntiDeadlockAndHysteresis(unittest.TestCase):
+    def test_target_below_nearby_column_keeps_height_in_server_navigation_goal(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
+        sim.fill(-3, 75, -3, 8, 75, 3, "stone")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DeepGoal", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DeepGoal", "pass")
+            try:
+                client.login()
+                nav = MultiHopNavigator(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                nav.step_toward((3.5, 21, 0.5), client.get_status()["result"])
+                move = [body for ep, body in sim.write_calls if ep == "move_to"][-1]
+                self.assertEqual(move.get("y"), 21)
+            finally:
+                client.close()
+                db.close()
+
+    def test_hurt_during_slow_terrain_reads_yields_to_safety_before_moving(self) -> None:
+        from unittest.mock import patch
+
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 64, 0.5))
+        sim.fill(-5, 63, -5, 12, 63, 5, "stone")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HurtDuringSurvey", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HurtDuringSurvey", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                nav = MultiHopNavigator(gw, PendingTransactionJournal(db))
+                status = client.get_status()["result"]
+                batches = []
+                prefetch = gw.prefetch_blocks
+
+                def hurt_while_reading(dim, cells, **kwargs):
+                    batches.append(len(cells))
+                    sim.health = 8.0
+                    return prefetch(dim, cells, **kwargs)
+
+                with patch.object(gw, "prefetch_blocks", side_effect=hurt_while_reading), \
+                     patch.object(nav, "ROUTE_HEALTH_RECHECK_SECONDS", 0.0, create=True):
+                    out = nav.step_toward((7.5, 64, 0.5), status, prefer_3d=True, inventory_counts={"stone_pickaxe": 1})
+                self.assertEqual(out.reason, "hurt_during_route_probe")
+                self.assertEqual(out.action_taken, "none")
+                self.assertTrue(batches and max(batches) <= 24)
+                self.assertFalse(sim.write_calls)
+                self.assertFalse(gw.unreachable.is_blocked("overworld", (7, 64, 0), "navigate"))
+
+                dry_status = client.get_status()["result"]
+                def flood_while_reading(dim, cells, **kwargs):
+                    sim.set_block(0, 65, 0, "water")
+                    return prefetch(dim, cells, **kwargs)
+
+                with (patch.object(gw, "prefetch_blocks", side_effect=flood_while_reading),
+                      patch.object(nav, "ROUTE_HEALTH_RECHECK_SECONDS", 0.0)):
+                    out = nav.step_toward((7.5, 64, 0.5), dry_status, prefer_3d=True)
+                self.assertEqual((out.reason, out.action_taken), ("submerged_during_route_probe", "none"))
+                self.assertFalse(sim.write_calls)
+                sim.set_block(0, 65, 0, "air")
+
+                wounded_status = client.get_status()["result"]
+                def respawn_while_reading(dim, cells, **kwargs):
+                    sim.health = 15.0
+                    sim.pos = [20.5, 67, 0.5]
+                    return prefetch(dim, cells, **kwargs)
+
+                with (patch.object(gw, "prefetch_blocks", side_effect=respawn_while_reading),
+                      patch.object(nav, "ROUTE_HEALTH_RECHECK_SECONDS", 0.0)):
+                    out = nav.step_toward((7.5, 64, 0.5), wounded_status, prefer_3d=True, inventory_counts={"stone_pickaxe": 1})
+                self.assertEqual(out.reason, "displaced_during_route_probe")
+                self.assertFalse(sim.write_calls)
+            finally:
+                client.close()
+                db.close()
+
+    def test_dry_route_keeps_a_liquid_backed_wall_intact(self) -> None:
+        for backing in ("stone", "water", "lava"):
+            with self.subTest(backing=backing):
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 6, 0.5))
+                sim.fill(-3, 3, -3, 7, 10, 3, "bedrock")
+                sim.fill(0, 6, 0, 4, 7, 0, "air")
+                sim.set_block(1, 7, 0, "stone")
+                sim.set_block(1, 7, 1, backing)
+                with VirtualMcHttpServer(sim) as srv:
+                    client = MinecraftAgentClient(srv.base_url, "WetWall", "pass")
+                    try:
+                        client.login()
+                        route = Pathfinder3D(VirtualWorldGateway(client)).plan(
+                            "overworld", (0, 6, 0), (4, 6, 0), tolerance=0.5,
+                        )
+                        if backing == "stone":
+                            self.assertEqual((route[0].action, route[0].target), ("dig", (1, 7, 0)))
+                        else:
+                            self.assertIsNone(route)
+                    finally:
+                        client.close()
+
+    def test_lower_drop_behind_mine_floor_uses_adjacent_dry_landing(self) -> None:
+        start, goal = (0, 13, 0), (2, 10, 0)
+        for leak in (False, True):
+            with self.subTest(leak=leak):
+                sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+                sim.fill(-4, 8, -4, 5, 16, 4, "bedrock")
+                sim.fill(0, 13, 0, 2, 14, 0, "air")
+                sim.fill(1, 10, 0, 2, 11, 0, "air")
+                sim.set_block(1, 12, 0, "stone")
+                if leak:
+                    sim.set_block(1, 12, 1, "lava")
+                with VirtualMcHttpServer(sim) as srv:
+                    client = MinecraftAgentClient(srv.base_url, "ShelfMiner", "pass")
+                    try:
+                        client.login()
+                        pf = Pathfinder3D(VirtualWorldGateway(client))
+                        self.assertIsNone(pf.plan("overworld", start, goal, tolerance=0.5))
+                        route = pf.plan("overworld", start, goal, tolerance=0.5, allow_floor_opening=True)
+                        if leak:
+                            self.assertIsNone(route)
+                        else:
+                            self.assertIsNotNone(route)
+                            self.assertEqual(route[0].action, "dig")
+                            self.assertEqual(route[0].target, (1, 12, 0))
+                            self.assertEqual(route[0].stand_after, (1, 10, 0))
+                    finally:
+                        client.close()
+
+    def test_requested_drop_under_an_andesite_ceiling_has_a_pickaxe_route(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 10, 0.5))
+        sim.fill(-3, 7, -2, 5, 13, 2, "bedrock")
+        sim.fill(0, 10, 0, 1, 11, 0, "air")
+        sim.set_block(2, 8, 0, "cobblestone")
+        sim.set_block(2, 9, 0, "air")
+        sim.fill(2, 10, 0, 2, 11, 0, "andesite")
+        with VirtualMcHttpServer(sim) as srv:
+            client = MinecraftAgentClient(srv.base_url, "AndesiteMiner", "pass")
+            try:
+                client.login()
+                pf = Pathfinder3D(VirtualWorldGateway(client))
+                route = pf.plan("overworld", (0, 10, 0), (2, 9, 0), tolerance=0.5, allow_floor_opening=True)
+                self.assertIsNotNone(route)
+                digs = [s for s in route if s.action == "dig"]
+                self.assertEqual(digs[0].stand_after, (2, 9, 0))
+                self.assertIn(digs[0].target, {(2, 10, 0), (2, 11, 0)})
+                bare = pf.plan("overworld", (0, 10, 0), (2, 9, 0), tolerance=0.5, allow_floor_opening=True,
+                               avoid_block_breaking=lambda c: sim.block_name(*c) == "andesite")
+                self.assertIsNone(bare)
+            finally:
+                client.close()
+
     def test_hysteresis_enter_exit_radii_and_shield_raise_lower(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim.fill(-20, 63, -20, 20, 63, 20, "stone")
@@ -225,6 +372,36 @@ class TestAntiDeadlockAndHysteresis(unittest.TestCase):
             finally:
                 client.close()
                 db.close()
+
+    def test_wounded_player_leaves_a_four_block_canopy_drop_by_a_lower_ledge(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 76, 0.5))
+        sim.fill(-3, 71, -3, 3, 71, 3, "stone")
+        sim.set_block(0, 75, 0, "birch_leaves")
+        sim.set_block(1, 72, 0, "stone")
+        sim.health = 14
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "CanopyLedge", "w1")
+            client = MinecraftAgentClient(srv.base_url, "CanopyLedge", "pass")
+            try:
+                client.login()
+                rt = BTRuntime(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db), enable_auto_sleep=False)
+                rt.tick_once()
+                self.assertEqual(sim.block_name(0, 75, 0), "birch_leaves")
+                self.assertEqual(rt.bb.last_action_outcome, "unstuck_l3_canopy_lateral_to_trunk")
+                self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                self.assertEqual(rt.bb.status["health"], 14)
+                # Two unsuccessful moves to the same ledge switch to a short control pulse.
+                sim.pos = [.5, 76, .5]
+                rt.unstuck._canopy_stall_count = 1
+                rt.tick_once()
+                controls = [body for ep, body in sim.write_calls if ep == "control"]
+                self.assertAlmostEqual(controls[-1]["yaw"], -math.pi / 2)
+                self.assertTrue(controls[-1]["forward"])
+                self.assertEqual(controls[-1]["ms"], 180)
+            finally:
+                client.close()
+                db.close()
+
 
     def test_tall_canopy_leaf_roof_moves_to_trunk_not_corner_and_steps_down(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(0.5, 72.0, 0.5))

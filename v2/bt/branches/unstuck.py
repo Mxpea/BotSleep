@@ -62,6 +62,8 @@ class PhysicalUnstuckBranch(Node):
 
     SECTOR_TTL_SECONDS = 300.0
     RELOCATE_DISTANCE = 40.0  # 32-48m relocation band
+    L3_BAREHAND_DIGS_PER_LEVEL = 6
+    L3_BAREHAND_MAX_TOTAL_DIGS = 120
 
     def __init__(
         self,
@@ -82,6 +84,14 @@ class PhysicalUnstuckBranch(Node):
         self._l4_last_pos: Optional[Tuple[float, float, float]] = None
         self._l3_no_pick_digs: int = 0
         self._l3_no_pick_origin: Optional[Tuple[float, float, float]] = None
+        self._l3_no_pick_highest_y: Optional[int] = None
+        self._l3_no_pick_total_digs: int = 0
+        self._canopy_cooldown_until: float = 0.0
+        self._canopy_col: Optional[Coord3] = None
+        self._canopy_col_attempts: int = 0
+        self._canopy_leaf_cleared_col: Optional[Coord3] = None
+        self._canopy_stall_count: int = 0
+        self._last_canopy_req: Optional[Tuple[Coord3, Coord3]] = None
 
     def _write_action(
         self,
@@ -178,50 +188,86 @@ class PhysicalUnstuckBranch(Node):
             self.gateway.write_through_dig(bb.dimension, target)
         return status
 
-    def _safe_drop_depth(
-        self,
-        dimension: str,
-        cell: Coord3,
-        fetched: Dict[Coord3, Any],
-        *,
-        start_d: int = 1,
+    @staticmethod
+    def canopy_drop_depth(
+        bb: Blackboard, cell: Coord3, fetched: Dict[Coord3, Any], *, start_d: int = 1,
     ) -> Optional[int]:
-        """Return drop distance (0..4) to safe solid/water below `cell`, or None if lethal/hazard."""
+        """Measure a landing beneath the canopy, avoiding dry fall damage while wounded."""
         cx, cy, cz = cell
-        for d in range(start_d, 6):
+        max_dry_drop = 3 if bb.health < 20 else 4
+        for d in range(start_d, 7):
             ent = fetched.get((cx, cy - d, cz))
-            if ent is None:
-                return None
-            if ent.name in HAZARD_BLOCKS:
+            if ent is None or ent.name in HAZARD_BLOCKS:
                 return None
             if ent.name == "water":
                 return d - 1
             if ent.name not in NON_SOLID_BLOCKS:
-                return (d - 1) if (d - 1) <= 4 else None
+                return d - 1 if d - 1 <= max_dry_drop else None
+        return None
+
+    def _reset_canopy_tracking(self) -> None:
+        self._canopy_col = None
+        self._canopy_col_attempts = 0
+        self._canopy_leaf_cleared_col = None
+        self._canopy_stall_count = 0
+        self._last_canopy_req = None
+
+    def _clear_adjacent_canopy_blocker(self, bb: Blackboard, fx: int, fy: int, fz: int) -> Optional[Status]:
+        coords = [
+            (fx + dx, fy + oy, fz + dz)
+            for oy in (1, 0)
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        ]
+        fetched = self.gateway.prefetch_blocks(bb.dimension, coords, max_age=2.0)
+        for target_types in (LEAF_BLOCKS, LOG_BLOCKS):
+            for c in coords:
+                ent = fetched.get(c)
+                if (
+                    ent is not None
+                    and ent.name in target_types
+                    and not self.gateway.unreachable.is_blocked(bb.dimension, c, "dig")
+                ):
+                    self._canopy_leaf_cleared_col = (fx, fy, fz)
+                    status, ok = self._write_action(
+                        bb,
+                        "dig",
+                        {"pos": list(c), "collect": False},
+                        lambda _c=c: self.gateway.client.dig(list(_c), collect=False),
+                        unknown_center=c,
+                        outcome_label="unstuck_l3_canopy_clear_lateral",
+                    )
+                    if ok:
+                        self.gateway.write_through_dig(bb.dimension, c)
+                    return status
         return None
 
     def try_canopy_lateral_to_trunk(self, bb: Blackboard) -> Optional[Status]:
         """L3a: When perched on tall leaves (>4m drop), move laterally toward a trunk or safe-drop neighbor."""
+        now = time.monotonic()
+        if now < self._canopy_cooldown_until:
+            return None
+
         fx, fy, fz = block_coord(bb.pos)
         below = self.gateway.get_block(bb.dimension, (fx, fy - 1, fz), allow_fetch=True)
         if below is None or below.name not in (LEAF_BLOCKS | LOG_BLOCKS):
+            self._reset_canopy_tracking()
             return None
 
-        # Check drop directly below feet
+        cur_col = (fx, fy, fz)
+        if (
+            self._canopy_col is None
+            or fy < self._canopy_col[1]
+            or math.hypot(fx - self._canopy_col[0], fz - self._canopy_col[2]) >= 2.0
+        ):
+            self._reset_canopy_tracking()
+            self._canopy_col = cur_col
+
+        # Check drop directly below feet (including 1-block step-down onto another leaf/log)
         col_probe = [(fx, fy - d, fz) for d in range(2, 7)]
         col_fetched = self.gateway.prefetch_blocks(bb.dimension, col_probe, max_age=5.0)
-        direct_safe = False
-        for d in range(2, 7):
-            ent = col_fetched.get((fx, fy - d, fz))
-            if ent is None:
-                break
-            if ent.name in HAZARD_BLOCKS:
-                break
-            if ent.name == "water" or ent.name not in NON_SOLID_BLOCKS:
-                direct_safe = (d - 1) <= 4 or ent.name == "water"
-                break
-        if direct_safe and below.name in LEAF_BLOCKS:
-            # Safe 1-4m drop right under feet -> dig leaf directly
+        sub_block = col_fetched.get((fx, fy - 2, fz))
+        safe_tree_step = below.name in LEAF_BLOCKS and sub_block is not None and sub_block.name in (LEAF_BLOCKS | LOG_BLOCKS)
+        if below.name in LEAF_BLOCKS and (safe_tree_step or self.canopy_drop_depth(bb, (fx, fy, fz), col_fetched, start_d=2) is not None):
             status, ok = self._write_action(
                 bb,
                 "dig",
@@ -233,6 +279,17 @@ class PhysicalUnstuckBranch(Node):
             if ok:
                 self.gateway.write_through_dig(bb.dimension, (fx, fy - 1, fz))
             return status
+
+        self._canopy_col_attempts += 1
+        if self._canopy_col_attempts >= 12:
+            self._canopy_cooldown_until = now + 30.0
+            self._reset_canopy_tracking()
+            bb.log_event(self.name, "canopy_escape_cooldown", f"pos=({fx},{fy},{fz}) attempts_cap")
+            return None
+        if self._canopy_col_attempts >= 8 and self._canopy_leaf_cleared_col != cur_col:
+            cleared = self._clear_adjacent_canopy_blocker(bb, fx, fy, fz)
+            if cleared is not None:
+                return cleared
 
         # Unsafe drop directly below -> scan nearby trunks (`*_log`) and lateral leaf/solid bridges
         logs = self.gateway.scan_blocks(bb.dimension, list(LOG_BLOCKS), radius=8, limit=16)
@@ -298,7 +355,7 @@ class PhysicalUnstuckBranch(Node):
                     nd = math.hypot(nx - trunk_xz[0], nz - trunk_xz[1])
                     if nd < cur_trunk_dist - 0.1 or (floor_ent.name in LOG_BLOCKS and nd <= 1.5):
                         step_score = nd
-                drop_d = self._safe_drop_depth(bb.dimension, (nx, fy, nz), fetched, start_d=2)
+                drop_d = self.canopy_drop_depth(bb, (nx, fy, nz), fetched, start_d=2)
                 if drop_d is not None and drop_d <= 4:
                     step_score = min(step_score, float(drop_d) * 0.5)
                 if step_score < 50.0:
@@ -308,7 +365,7 @@ class PhysicalUnstuckBranch(Node):
             # Candidate 2: neighbor is air with a safe drop or water landing directly below!
             # When standing on a solid trunk (LOG_BLOCKS), only hop off for <=2m steps so we climb safely to the base.
             elif floor_ent.name in AIR_BLOCKS and feet_ent.name in AIR_BLOCKS and head_ent.name in AIR_BLOCKS:
-                drop_d = self._safe_drop_depth(bb.dimension, (nx, fy, nz), fetched)
+                drop_d = self.canopy_drop_depth(bb, (nx, fy, nz), fetched)
                 max_air_drop = 2 if below.name in LOG_BLOCKS else 4
                 if drop_d is not None and drop_d <= max_air_drop and abs(dx) <= 1 and abs(dz) <= 1:
                     landing_y = fy - drop_d
@@ -331,6 +388,14 @@ class PhysicalUnstuckBranch(Node):
                     if ok:
                         self.gateway.write_through_dig(bb.dimension, (fx, fy - 1, fz))
                     return status
+            if below.name in LEAF_BLOCKS:
+                if self._canopy_leaf_cleared_col != cur_col:
+                    cleared = self._clear_adjacent_canopy_blocker(bb, fx, fy, fz)
+                    if cleared is not None:
+                        return cleared
+                self._canopy_cooldown_until = now + 30.0
+                self._reset_canopy_tracking()
+                bb.log_event(self.name, "canopy_escape_cooldown", f"pos=({fx},{fy},{fz}) no_step")
             return None
 
         _, target_cell, blocker = best_step
@@ -347,8 +412,8 @@ class PhysicalUnstuckBranch(Node):
                 self.gateway.write_through_dig(bb.dimension, blocker)
             return status
 
-        last_req = getattr(self, "_last_canopy_req", None)
-        stall_count = int(getattr(self, "_canopy_stall_count", 0))
+        last_req = self._last_canopy_req
+        stall_count = int(self._canopy_stall_count)
         if last_req == ((fx, fy, fz), target_cell):
             stall_count += 1
         else:
@@ -358,16 +423,23 @@ class PhysicalUnstuckBranch(Node):
 
         if stall_count >= 2:
             self.gateway.unreachable.record_failure(bb.dimension, target_cell, "move_to", "canopy_stall")
+            self._canopy_stall_count = 0
+            self._last_canopy_req = None
             dx_t = (target_cell[0] + 0.5) - bb.pos[0]
             dz_t = (target_cell[2] + 0.5) - bb.pos[2]
-            yaw = math.degrees(math.atan2(-dx_t, -dz_t))
-            status, _ = self._write_action(
+            yaw = math.atan2(-dx_t, -dz_t)
+            ms = max(100, min(350, round(180 * math.hypot(dx_t, dz_t))))
+            status, ok = self._write_action(
                 bb,
                 "control",
-                {"forward": True, "yaw": yaw, "ms": 350, "wait": True},
-                lambda y=yaw: self.gateway.client.control(forward=True, yaw=y, ms=350, wait=True),
+                {"forward": True, "yaw": yaw, "ms": ms, "wait": True},
+                lambda y=yaw: self.gateway.client.control(forward=True, yaw=y, ms=ms, wait=True),
                 outcome_label="unstuck_l3_canopy_lateral_to_trunk",
             )
+            if not ok and below.name in LEAF_BLOCKS:
+                self._canopy_cooldown_until = now + 30.0
+                self._reset_canopy_tracking()
+                bb.log_event(self.name, "canopy_escape_cooldown", f"pos=({fx},{fy},{fz}) control_failed")
             return status
 
         status, _ = self._write_action(
@@ -382,6 +454,24 @@ class PhysicalUnstuckBranch(Node):
         )
         return status
 
+    def _is_enclosed_underground(self, bb: Blackboard, fx: int, fy: int, fz: int) -> bool:
+        if bb.dimension != "overworld":
+            return False
+        if fy < 58:
+            return True
+        anchor = bb.get("last_surface_anchor")
+        surface_y = 76
+        if isinstance(anchor, (list, tuple)) and len(anchor) == 3 and dist2_xz(bb.pos, anchor) <= 64.0:
+            surface_y = max(62, int(anchor[1]))
+        if fy >= surface_y:
+            return False
+        column = [(fx, fy + dy, fz) for dy in range(2, 8)]
+        fetched = self.gateway.prefetch_blocks(bb.dimension, column, max_age=4.0)
+        return any(
+            (ent := fetched.get(c)) is not None and ent.name not in (AIR_BLOCKS | LEAF_BLOCKS | NON_SOLID_BLOCKS)
+            for c in column
+        )
+
     def _try_l3_vertical_or_canopy(self, bb: Blackboard) -> Optional[Status]:
         """L3: tall-canopy lateral-to-trunk descent OR 3D staircase pit escape."""
         canopy_res = self.try_canopy_lateral_to_trunk(bb)
@@ -391,11 +481,17 @@ class PhysicalUnstuckBranch(Node):
         # Otherwise attempt a 3D staircase climb upward (+4 Y, +4 X/Z) to escape pits/holes
         fx, fy, fz = block_coord(bb.pos)
         has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
-        if fy >= 58 or has_pick or (
+        underground_here = self._is_enclosed_underground(bb, fx, fy, fz)
+        if not underground_here or has_pick or (
             self._l3_no_pick_origin is not None and dist3(bb.pos, self._l3_no_pick_origin) >= 12.0
         ):
             self._l3_no_pick_digs = 0
+            self._l3_no_pick_total_digs = 0
+            self._l3_no_pick_highest_y = None
             self._l3_no_pick_origin = None
+        elif self._l3_no_pick_highest_y is not None and fy > self._l3_no_pick_highest_y:
+            self._l3_no_pick_digs = 0
+            self._l3_no_pick_highest_y = fy
         dx, dz = _RELOCATE_BEARINGS[self._l1_cycle % len(_RELOCATE_BEARINGS)]
         climb_goal = (fx + int(round(dx * 4)), fy + 3, fz + int(round(dz * 4)))
         out = self.navigator.step_toward(
@@ -409,9 +505,11 @@ class PhysicalUnstuckBranch(Node):
         )
         if (
             out.status not in {"PROGRESSED", "REACHED", "UNKNOWN"}
-            and fy < 58
-            and str(bb.last_failure_reason or "") == "surface_escape:no_pickaxe"
-            and self._l3_no_pick_digs < 2
+            and out.action_taken in {"none", "pathfinder_3d"}
+            and underground_here
+            and not has_pick
+            and self._l3_no_pick_digs < self.L3_BAREHAND_DIGS_PER_LEVEL
+            and self._l3_no_pick_total_digs < self.L3_BAREHAND_MAX_TOTAL_DIGS
         ):
             anchor = bb.get("last_surface_anchor")
             escape_goal = climb_goal
@@ -426,10 +524,33 @@ class PhysicalUnstuckBranch(Node):
                 threat_positions=bb.get("active_threat_positions"),
                 avoid_hard_rock_without_pick=False,
             )
+            if (
+                escape_goal != climb_goal
+                and out.status not in {"PROGRESSED", "REACHED", "UNKNOWN"}
+                and out.action_taken == "none"
+            ):
+                out = self.navigator.step_toward(
+                    (climb_goal[0] + 0.5, float(climb_goal[1]), climb_goal[2] + 0.5),
+                    bb.status,
+                    tolerance=1.5,
+                    inventory_counts=bb.inventory_counts,
+                    prefer_3d=True,
+                    threat_positions=bb.get("active_threat_positions"),
+                    avoid_hard_rock_without_pick=False,
+                )
             if out.action_taken == "dig":
                 self._l3_no_pick_digs += 1
+                self._l3_no_pick_total_digs += 1
+                self._l3_no_pick_highest_y = (
+                    fy if self._l3_no_pick_highest_y is None else max(self._l3_no_pick_highest_y, fy)
+                )
                 if self._l3_no_pick_origin is None:
                     self._l3_no_pick_origin = bb.pos
+                bb.log_event(
+                    self.name,
+                    "unstuck_l3_sealed_barehand_dig",
+                    f"y={fy} level_digs={self._l3_no_pick_digs} total={self._l3_no_pick_total_digs}",
+                )
         if out.action_taken != "none":
             bb.writes_this_tick += 1
         if out.status == "UNKNOWN":
@@ -454,32 +575,40 @@ class PhysicalUnstuckBranch(Node):
         self.gateway.unreachable.record_failure(bb.dimension, block_coord(bb.pos), "unstuck_sector", "l4_relocate")
 
         threats = bb.get("active_threat_positions") or ()
+        underground = block_coord(bb.pos)[1] < 54
+        relocate_dist = 12.0 if underground else self.RELOCATE_DISTANCE
         chosen_target: Optional[Tuple[float, float, float]] = None
-        for offset in range(len(_RELOCATE_BEARINGS)):
-            idx = (self._l4_bearing_idx + offset) % len(_RELOCATE_BEARINGS)
-            bx, bz = _RELOCATE_BEARINGS[idx]
-            tx = px + bx * self.RELOCATE_DISTANCE
-            tz = pz + bz * self.RELOCATE_DISTANCE
-            sec = (math.floor(tx / 16.0), math.floor(tz / 16.0))
-            if sec in excluded:
-                continue
-            if any(math.hypot(tx - tp[0], tz - tp[2]) < 12.0 for tp in threats):
-                continue
-            self._l4_bearing_idx = (idx + 1) % len(_RELOCATE_BEARINGS)
-            chosen_target = (round(tx, 1), py, round(tz, 1))
-            break
+        if underground and self._l4_consecutive_fails == 0:
+            anchor = bb.get("last_surface_anchor")
+            if isinstance(anchor, (list, tuple)) and len(anchor) == 3 and dist3(bb.pos, anchor) > 3.0 and dist3(bb.pos, anchor) <= 160.0:
+                chosen_target = (int(anchor[0]) + 0.5, float(anchor[1]), int(anchor[2]) + 0.5)
+
+        if chosen_target is None:
+            for offset in range(len(_RELOCATE_BEARINGS)):
+                idx = (self._l4_bearing_idx + offset) % len(_RELOCATE_BEARINGS)
+                bx, bz = _RELOCATE_BEARINGS[idx]
+                tx = px + bx * relocate_dist
+                tz = pz + bz * relocate_dist
+                sec = (math.floor(tx / 16.0), math.floor(tz / 16.0))
+                if sec in excluded:
+                    continue
+                if any(math.hypot(tx - tp[0], tz - tp[2]) < 12.0 for tp in threats):
+                    continue
+                self._l4_bearing_idx = (idx + 1) % len(_RELOCATE_BEARINGS)
+                chosen_target = (round(tx, 1), py + (3.0 if underground else 0.0), round(tz, 1))
+                break
 
         if chosen_target is None:
             bx, bz = _RELOCATE_BEARINGS[self._l4_bearing_idx % len(_RELOCATE_BEARINGS)]
             self._l4_bearing_idx = (self._l4_bearing_idx + 1) % len(_RELOCATE_BEARINGS)
-            chosen_target = (round(px + bx * self.RELOCATE_DISTANCE, 1), py, round(pz + bz * self.RELOCATE_DISTANCE, 1))
+            chosen_target = (round(px + bx * relocate_dist, 1), py + (3.0 if underground else 0.0), round(pz + bz * relocate_dist, 1))
 
         out = self.navigator.step_toward(
             chosen_target,
             bb.status,
             tolerance=3.0,
             inventory_counts=bb.inventory_counts,
-            xz_only=True,
+            xz_only=not underground,
             threat_positions=threats,
             nearby_entities=bb.entities,
             avoid_hard_rock_without_pick=True,
@@ -508,10 +637,17 @@ class PhysicalUnstuckBranch(Node):
         if self._l4_consecutive_fails >= 2:
             self._l4_consecutive_fails = 0
             self._l4_last_pos = None
+            has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+            if bb.dimension == "overworld" and block_coord(bb.pos)[1] < 54:
+                self._l4_bearing_idx = (self._l4_bearing_idx + 1) % len(_RELOCATE_BEARINGS)
+                if not has_pick:
+                    bb.set("underground_unstuck_escape_needed", True, writer=self.name)
+            bb.set("force_replan_break_cooldown", True, writer=self.name)
             if bb.active_goal_name:
+                bb.set("last_failed_goal_name", bb.active_goal_name, writer=self.name)
                 bb.goal_status = "NEEDS_AI"
             bb.last_failure_reason = "unstuck_l4_exhausted"
-            return Status.FAILURE
+            return Status.RUNNING if bb.writes_this_tick else Status.FAILURE
         return Status.RUNNING
 
     def update(self, bb: Blackboard) -> Status:

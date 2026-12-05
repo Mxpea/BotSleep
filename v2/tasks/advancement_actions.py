@@ -3,18 +3,31 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from v2.bt.blackboard import Blackboard
-from v2.domain import AIR_BLOCKS, BED_BLOCKS, Coord3, NON_SOLID_BLOCKS, block_coord, dist3, pick_best_item
+from v2.domain import (
+    AIR_BLOCKS,
+    BED_BLOCKS,
+    Coord3,
+    NON_SOLID_BLOCKS,
+    block_coord,
+    craftable_bed_from_wool,
+    dist3,
+    pick_best_item,
+)
 from v2.primitives.base import ActionOutcome, PrimitiveContext
 from v2.primitives.combat import CombatPrimitive
 from v2.primitives.dig_collect import DigCollectPrimitive
 from v2.primitives.navigate import NavigatePrimitive
 from v2.primitives.place_build import PlaceBuildPrimitive
-from v2.tasks.acquire import AcquireItemTask
+from v2.tasks.acquire import AcquireItemTask, SmeltItemTask
 from v2.tasks.base import Task
 from v2.tasks.catalogue import TaskCatalogue
+from v2.tasks.competition.graph import can_prepare_sniper_duel
+from v2.tasks.mining import MineResourceTask
+from v2.tasks.surface import ReturnToSurfaceTask
 
 
 def _as_coord3(raw: Any) -> Optional[Coord3]:
@@ -37,11 +50,15 @@ class _AdvPluginBase(Task):
         self._dig = DigCollectPrimitive(ctx)
         self._combat = CombatPrimitive(ctx)
         self._steps: int = 0
+        self._ingredient_highs: Dict[str, int] = {}
+        self._remaining_vertical_travel: Dict[Tuple[str, str], int] = {}
         self._placed_pos: Optional[Coord3] = None
         self._completed: bool = False
 
     def stop(self, bb: Blackboard) -> None:
         self._steps = 0
+        self._ingredient_highs.clear()
+        self._remaining_vertical_travel.clear()
         self._placed_pos = None
         self._completed = False
         super().stop(bb)
@@ -50,6 +67,32 @@ class _AdvPluginBase(Task):
         return self._completed
 
     def on_tick(self, bb: Blackboard) -> str:
+        child = self._active_child
+        while child is not None:
+            if isinstance(child, AcquireItemTask):
+                count = min(child.count, bb.inventory_counts.get(child.item, 0))
+                if count > self._ingredient_highs.get(child.item, 0):
+                    self._ingredient_highs[child.item] = count
+                    self._steps = 0
+            elif isinstance(child, SmeltItemTask):
+                key = f"smelt:{child.output_item}"
+                count = child.observed_output_count
+                if count > self._ingredient_highs.get(key, 0):
+                    self._ingredient_highs[key] = count
+                    self._steps = 0
+            elif isinstance(child, (MineResourceTask, ReturnToSurfaceTask)):
+                height = math.floor(bb.pos[1])
+                if isinstance(child, MineResourceTask):
+                    key = (bb.dimension, child.item)
+                    remaining = max(0, height - child.target_y)
+                else:
+                    key = (bb.dimension, child.name)
+                    remaining = max(0, child.target_y - height)
+                previous = self._remaining_vertical_travel.setdefault(key, remaining)
+                if previous - remaining >= 4:
+                    self._remaining_vertical_travel[key] = remaining
+                    self._steps = 0
+            child = child._active_child
         res = self.step(bb)
         if res == "COMPLETED":
             self._completed = True
@@ -59,12 +102,19 @@ class _AdvPluginBase(Task):
         return "NEEDS_AI"
 
     def _ensure_items(self, bb: Blackboard, reqs: Sequence[Tuple[str, int]]) -> Optional[str]:
+        active = self._active_child
+        if (isinstance(active, AcquireItemTask) and any(item == active.item for item, _ in reqs)
+                and not active.is_finished(bb)):
+            return self.run_child(bb, active)
         for item, need in reqs:
             if bb.inventory_counts.get(item, 0) < need:
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, item, need))
         return None
 
     def _ensure_placed_block(self, bb: Blackboard, block_name: str, *, radius: int = 12) -> Tuple[Optional[Coord3], Optional[str]]:
+        if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == block_name
+                and not self._active_child.is_finished(bb)):
+            return None, self.run_child(bb, self._active_child)
         if self._placed_pos is not None:
             ent = self.ctx.gateway.get_block(bb.dimension, self._placed_pos, allow_fetch=False)
             if ent is not None and ent.name == block_name:
@@ -131,6 +181,10 @@ class InteractBlockAdvTask(_AdvPluginBase):
         super().stop(bb)
 
     def _step_plant_seed(self, bb: Blackboard) -> str:
+        if (isinstance(self._active_child, AcquireItemTask)
+                and self._active_child.item in {"wheat_seeds", "wooden_hoe"}
+                and not self._active_child.is_finished(bb)):
+            return self.run_child(bb, self._active_child)
         seed = next((s for s in ("wheat_seeds", "carrot", "potato", "beetroot_seeds") if bb.inventory_counts.get(s, 0) >= 1), None)
         if seed is None:
             return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "wheat_seeds", 1))
@@ -180,18 +234,29 @@ class InteractBlockAdvTask(_AdvPluginBase):
             return self._step_plant_seed(bb)
 
         if self.target == "sleep_in_bed":
+            if bb.get("bed_spawn_bound"):
+                return "COMPLETED"
+            alt_bed = craftable_bed_from_wool(bb.inventory_counts)
+            if (
+                isinstance(self._active_child, AcquireItemTask)
+                and self._active_child.item.endswith("_bed")
+                and not self._active_child.is_finished(bb)
+            ):
+                if alt_bed is not None and alt_bed != self._active_child.item and not pick_best_item(bb.inventory_counts, BED_BLOCKS):
+                    self._clear_child(bb)
+                    return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, alt_bed, 1))
+                return self.run_child(bb, self._active_child)
             bed_item = pick_best_item(bb.inventory_counts, BED_BLOCKS)
             placed_beds = self.ctx.gateway.scan_blocks(bb.dimension, list(BED_BLOCKS), radius=12, limit=2)
             if bed_item is None and not placed_beds:
-                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "white_bed", 1))
+                return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, alt_bed or "white_bed", 1))
             if bb.dimension != "overworld":
                 bb.last_failure_reason = "sleep_in_bed:not_overworld"
                 return "NEEDS_AI"
-            tod = int(bb.status.get("time_of_day", 1000)) % 24000
-            if not (12541 <= tod <= 23458 or bool(bb.status.get("is_raining"))):
-                # Bed crafted/secured; defer cleanly until dusk so bot never wastes daytime looping on bed!
-                bb.last_failure_reason = "sleep_in_bed:wait_night"
+            if bool(bb.status.get("in_water") or bb.status.get("submerged")):
+                bb.last_failure_reason = "sleep_in_bed:in_water"
                 return "NEEDS_AI"
+            # Server cannot advance night via sleeping; bed interaction sets respawn point day or night.
             pos = _as_coord3(placed_beds[0].get("pos")) if placed_beds else None
             if pos is None:
                 pos, st = self._ensure_placed_block(bb, bed_item or "white_bed")
@@ -200,7 +265,16 @@ class InteractBlockAdvTask(_AdvPluginBase):
             out = self._interact_block_step(bb, pos)
             if out.status == "UNKNOWN":
                 return "UNKNOWN"
-            return "COMPLETED" if out.status == "OK" else "RUNNING"
+            if out.status == "OK":
+                bb.set("bed_spawn_bound", (bb.dimension, pos), writer=self.name)
+                db = self.ctx.gateway.db
+                if db is not None and hasattr(db, "save_landmark"):
+                    db.save_landmark(bb.dimension, "spawn_bed", "latest", pos)
+                return "COMPLETED"
+            if out.status == "FAILED_LOCAL":
+                bb.last_failure_reason = f"sleep_in_bed:{out.reason}"
+                return "NEEDS_AI"
+            return "RUNNING"
 
         if self.target == "make_a_sign_glow":
             child = self._ensure_items(bb, (("glow_ink_sac", 1),))
@@ -234,6 +308,9 @@ class InteractBlockAdvTask(_AdvPluginBase):
             return "UNKNOWN" if out.status == "UNKNOWN" else ("COMPLETED" if out.status == "OK" else "RUNNING")
 
         if self.target == "wax_off":
+            if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "stone_axe"
+                    and not self._active_child.is_finished(bb)):
+                return self.run_child(bb, self._active_child)
             axe = next((a for a in ("diamond_axe", "iron_axe", "stone_axe", "wooden_axe") if bb.inventory_counts.get(a, 0) > 0), None)
             if axe is None:
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_axe", 1))
@@ -559,22 +636,28 @@ class CombatAndRangedAdvTask(_AdvPluginBase):
             return "NEEDS_AI"
 
         if self.target == "kill_a_mob":
+            if isinstance(self._active_child, AcquireItemTask) and not self._active_child.is_finished(bb):
+                return self.run_child(bb, self._active_child)
             if not any(k.endswith(("_sword", "_axe")) and v > 0 for k, v in bb.inventory_counts.items()):
                 return self.run_child(bb, AcquireItemTask(self.ctx, self.catalogue, "stone_sword", 1))
             if bb.health < 8.0:
                 bb.last_failure_reason = "kill_a_mob:low_hp"
                 return "NEEDS_AI"
+            cooldowns = bb.get("failed_combat_entities") or {}
+            now = time.time()
             hostiles = [
                 e for e in bb.entities
-                if str(e.get("type") or "") == "hostile" and isinstance(e.get("pos"), list)
-                and str(e.get("name") or "") not in {"creeper", "warden"}
+                if str(e.get("type") or "") == "hostile" and isinstance(e.get("pos"), list) and len(e["pos"]) == 3
+                and abs(e["pos"][1] - bb.pos[1]) <= 3.0 and dist3(bb.pos, e["pos"]) <= 16.0
+                and cooldowns.get(e.get("id"), 0.0) <= now
+                and str(e.get("name") or "") not in {"creeper", "warden", "enderman"}
             ]
             if not hostiles:
                 bb.last_failure_reason = "kill_a_mob:no_hostile"
                 return "NEEDS_AI"
             hostiles.sort(key=lambda e: dist3(bb.pos, e["pos"]))
             target_ent = hostiles[0]
-            out = self._combat.melee_step(bb, int(target_ent["id"]), target_ent["pos"], max_hits=4)
+            out = self._combat.melee_step(bb, int(target_ent["id"]), target_ent["pos"], max_hits=4, pursue=True)
             if out.status == "UNKNOWN":
                 return "UNKNOWN"
             if out.status == "OK" and bool((out.details or {}).get("killed")):
@@ -582,19 +665,26 @@ class CombatAndRangedAdvTask(_AdvPluginBase):
             return "RUNNING"
 
         if self.target == "deflect_arrow":
-            child = self._ensure_items(bb, (("shield", 1),))
-            if child:
-                return child
-            off = bb.inventory.get("offhand")
-            if not (isinstance(off, dict) and off.get("name") == "shield"):
+            if not bb.shield_equipped:
+                child = self._ensure_items(bb, (("shield", 1),))
+                if child:
+                    return child
                 out = self.ctx.execute_write(bb, "equip", {"item": "shield", "slot": "off-hand"}, lambda: self.ctx.client.equip("shield", slot="off-hand"))
                 return "UNKNOWN" if out.status == "UNKNOWN" else "RUNNING"
-            shooters = [e for e in bb.entities if str(e.get("name") or "") in {"skeleton", "stray", "pillager"} and isinstance(e.get("pos"), list)]
+            shooters = [
+                e for e in bb.entities if e.get("name") in {"skeleton", "stray", "pillager"}
+                and isinstance(e.get("pos"), list) and len(e["pos"]) == 3 and abs(e["pos"][1] - bb.pos[1]) <= 8
+            ]
             if not shooters:
                 bb.last_failure_reason = "deflect_arrow:no_skeleton"
                 return "NEEDS_AI"
             shooters.sort(key=lambda e: dist3(bb.pos, e["pos"]))
-            spos = shooters[0]["pos"]
+            shooter = next((e for e in shooters[:3] if not self.ctx.gateway.entity_sight_blocked(
+                bb.dimension, bb.pos, e["pos"], max_cells=64)), None)
+            if shooter is None:
+                bb.last_failure_reason = "deflect_arrow:no_line_of_fire"
+                return "NEEDS_AI"
+            spos = shooter["pos"]
             if dist3(bb.pos, spos) > 12.0:
                 nav = self._nav.step_to(bb, spos, tolerance=8.0)
                 return "UNKNOWN" if nav.status == "UNKNOWN" else "RUNNING"
@@ -608,6 +698,9 @@ class CombatAndRangedAdvTask(_AdvPluginBase):
             out = self.ctx.execute_write(bb, "look", {"pos": list(spos)}, lambda: self.ctx.client.look_at(spos[0], spos[1] + 1.0, spos[2]))
             return "UNKNOWN" if out.status == "UNKNOWN" else "RUNNING"
 
+        if self.target == "sniper_duel" and not can_prepare_sniper_duel(bb.dimension, bb.pos[1], bb.inventory_counts):
+            bb.last_failure_reason = "sniper_duel:missing_bow_underground"
+            return "NEEDS_AI"
         weapon = "crossbow" if self.target == "ol_betsy" else "bow"
         min_arrows = 4 if self.target == "bullseye" else (6 if self.target == "sniper_duel" else 1)
         child = self._ensure_items(bb, ((weapon, 1), ("arrow", min_arrows)))
@@ -732,6 +825,9 @@ class WindowActionAdvTask(_AdvPluginBase):
             child = self._ensure_items(bb, (("lapis_lazuli", 1),))
             if child:
                 return child
+            if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "stone_pickaxe"
+                    and not self._active_child.is_finished(bb)):
+                return self.run_child(bb, self._active_child)
             gear = next(
                 (it for it in ("diamond_pickaxe", "iron_pickaxe", "iron_sword", "iron_boots", "stone_pickaxe", "stone_sword") if bb.inventory_counts.get(it, 0) > 0),
                 None,
@@ -778,6 +874,9 @@ class StructureBuildAdvTask(_AdvPluginBase):
             child = self._ensure_items(bb, (("iron_block", 4),))
             if child:
                 return child
+        if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == "pumpkin"
+                and not self._active_child.is_finished(bb)):
+            return self.run_child(bb, self._active_child)
         if bb.inventory_counts.get("carved_pumpkin", 0) < 1 and self._part_idx < 4:
             if bb.inventory_counts.get("pumpkin", 0) > 0 and bb.inventory_counts.get("shears", 0) > 0:
                 pos, st = self._ensure_placed_block(bb, "pumpkin")
@@ -822,6 +921,9 @@ class StructureBuildAdvTask(_AdvPluginBase):
         ]
         while self._part_idx < len(blueprint):
             coord, item = blueprint[self._part_idx]
+            if (isinstance(self._active_child, AcquireItemTask) and self._active_child.item == item
+                    and not self._active_child.is_finished(bb)):
+                return self.run_child(bb, self._active_child)
             ent = self.ctx.gateway.get_block(bb.dimension, coord, allow_fetch=True)
             if ent is not None and ent.name == item:
                 self._part_idx += 1

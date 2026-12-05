@@ -85,6 +85,7 @@ SIM_RECIPES: Dict[str, Tuple[bool, int, Dict[str, int]]] = {
     "furnace": (True, 1, {"cobblestone": 8}),
     "chest": (True, 1, {"oak_planks": 8}),
     "iron_pickaxe": (True, 1, {"iron_ingot": 3, "stick": 2}),
+    "diamond_pickaxe": (True, 1, {"diamond": 3, "stick": 2}),
     "iron_axe": (True, 1, {"iron_ingot": 3, "stick": 2}),
     "iron_sword": (True, 1, {"iron_ingot": 2, "stick": 1}),
     "bucket": (True, 1, {"iron_ingot": 3}),
@@ -169,6 +170,7 @@ class VirtualMcApiServer:
         self.blocking: bool = False
         self.in_vehicle: Optional[Dict[str, Any]] = None
         self.time_of_day: int = 1000
+        self.smelt_items_per_cycle: Optional[int] = None
         self.smelt_ticks_required: int = 0  # configurable smelting latency for real-time furnace tests
         self.inventory_counts: Dict[str, int] = {}
         self.held_item: Optional[str] = None
@@ -198,7 +200,7 @@ class VirtualMcApiServer:
         properties: Optional[Dict[str, Any]] = None,
     ) -> None:
         key = (int(x), int(y), int(z))
-        if name in AIR_BLOCKS:
+        if name == "air":
             self.blocks.pop(key, None)
             return
         props = dict(properties or {})
@@ -455,7 +457,7 @@ class VirtualMcApiServer:
 
             readonly_eps = {
                 "status", "inventory", "find_blocks", "get_entities",
-                "events", "advancements", "get_block", "stop", "connect", "disconnect",
+                "events", "advancements", "get_block", "get_section", "stop", "connect", "disconnect",
             }
             if ep in readonly_eps:
                 self.read_calls.append((ep, dict(payload or params)))
@@ -542,6 +544,58 @@ class VirtualMcApiServer:
                 "diggable": name not in AIR_BLOCKS | LIQUID_BLOCKS | {"bedrock"},
                 "hardness": 0.0 if name in AIR_BLOCKS else 1.5,
                 "harvest_tool_ok": True,
+            }
+
+        if ep == "get_section":
+            if all(k in payload for k in ("cx", "cy", "cz")):
+                scx, scy, scz = int(payload["cx"]), int(payload["cy"]), int(payload["cz"])
+            else:
+                raw_pos = payload.get("pos") or self.pos
+                scx = int(math.floor(float(raw_pos[0]))) >> 4
+                scy = int(math.floor(float(raw_pos[1]))) >> 4
+                scz = int(math.floor(float(raw_pos[2]))) >> 4
+            ox, oy, oz = scx * 16, scy * 16, scz * 16
+            if math.hypot((ox + 8) - self.pos[0], (oz + 8) - self.pos[2]) > self.loaded_radius + 16:
+                raise SimAPIError("not_loaded", "section not loaded")
+            palette: List[str] = ["occluded"]
+            pal_idx: Dict[str, int] = {"occluded": 0}
+            flat: List[int] = []
+            for dy in range(16):
+                for dz in range(16):
+                    for dx in range(16):
+                        bx, by, bz = ox + dx, oy + dy, oz + dz
+                        bname = self.block_name(bx, by, bz)
+                        vis = bname if (bname in TRANSPARENT_FOR_EXPOSURE or self._is_exposed(bx, by, bz)) else "occluded"
+                        idx = pal_idx.get(vis)
+                        if idx is None:
+                            idx = len(palette)
+                            palette.append(vis)
+                            pal_idx[vis] = idx
+                        flat.append(idx)
+            encoding = str(payload.get("encoding") or "rle")
+            if encoding == "flat":
+                data: Any = flat
+            else:
+                runs: List[List[int]] = []
+                cur = flat[0]
+                run_len = 1
+                for idx in flat[1:]:
+                    if idx == cur:
+                        run_len += 1
+                    else:
+                        runs.append([cur, run_len])
+                        cur = idx
+                        run_len = 1
+                runs.append([cur, run_len])
+                data = runs
+            return {
+                "section": [scx, scy, scz],
+                "origin": [ox, oy, oz],
+                "size": [16, 16, 16],
+                "order": "yzx",
+                "encoding": encoding,
+                "palette": palette,
+                "data": data,
             }
 
         if ep == "find_blocks":
@@ -651,6 +705,15 @@ class VirtualMcApiServer:
             return {"arrived": True, "pos": [round(c, 1) for c in self.pos]}
 
         if ep == "dig":
+            tool_opt = payload.get("tool")
+            if tool_opt is not None and tool_opt not in {"auto", "hand"}:
+                if self.inventory_counts.get(str(tool_opt), 0) < 1:
+                    raise SimAPIError("missing_item", f"missing {tool_opt}")
+                used_tool = str(tool_opt)
+            elif tool_opt == "hand":
+                used_tool = "hand"
+            else:
+                used_tool = self.held_item or "stone_pickaxe"
             bx, by, bz = int(math.floor(payload["x"])), int(math.floor(payload["y"])), int(math.floor(payload["z"]))
             name = self.block_name(bx, by, bz)
             if name in AIR_BLOCKS:
@@ -686,6 +749,12 @@ class VirtualMcApiServer:
             if payload.get("collect", True) and drop:
                 self.give(drop, 1)
                 self.push_event("pickup", item=drop, count=1)
+            return {
+                "dug": name,
+                "dig_ms": 200,
+                "tool": used_tool,
+                "gained": {drop: 1} if (payload.get("collect", True) and drop) else {},
+            }
             return {"dug": name, "pos": [bx, by, bz], "dropped": drop or None}
 
         if ep == "place":
@@ -774,6 +843,8 @@ class VirtualMcApiServer:
                     if cell == (tx, ty, tz):
                         break
                     cname = self.block_name(*cell)
+                    if cname == "water" and str(self.block_props(*cell).get("level", "0")) != "0":
+                        continue
                     if cname not in AIR_BLOCKS:
                         raise SimAPIError("target_occluded", f"ray to {aim} blocked by {cname} at {cell}", {"blocker": list(cell), "blocker_name": cname})
                 self.consume("bucket", 1)
@@ -926,10 +997,13 @@ class VirtualMcApiServer:
                             "potato": "baked_potato",
                         }.get(in_name, in_name)
                         out = c.get("output") or {"name": smelt_out, "count": 0}
-                        out["count"] += in_cnt
+                        produced = min(in_cnt, self.smelt_items_per_cycle or in_cnt)
+                        out["count"] += produced
                         c["output"] = out
-                        c["input"] = None
-                        c["remaining_ticks"] = 0
+                        c["input"]["count"] -= produced
+                        if c["input"]["count"] == 0:
+                            c["input"] = None
+                        c["remaining_ticks"] = self.smelt_ticks_required if c["input"] else 0
                     else:
                         c["remaining_ticks"] = rem - 1
                 burning = bool(c.get("input") and c.get("fuel"))

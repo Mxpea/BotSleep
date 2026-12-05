@@ -23,17 +23,19 @@ class CombatPrimitive:
         cd[int(entity_id)] = now + ttl
         bb.set("failed_combat_entities", cd, writer="CombatPrimitive")
 
-    def melee_step(self, bb: Blackboard, entity_id: int, entity_pos: list[float], *, max_hits: int = 3) -> ActionOutcome:
-        if dist3(bb.pos, entity_pos) > 3.8:
+    def melee_step(self, bb: Blackboard, entity_id: int, entity_pos: list[float], *, max_hits: int = 3, pursue: bool = False) -> ActionOutcome:
+        if not pursue and dist3(bb.pos, entity_pos) > 3.8:
             nav = self._nav.step_to(bb, entity_pos, tolerance=2.8)
             if nav.status == "FAILED_LOCAL":
                 self._record_entity_cooldown(bb, entity_id)
             return nav
+        # GoalFollow tracks a moving hostile and auto-equips a weapon on the server.
+        timeout_ms = 2000 if pursue else 4000
         out = self.ctx.execute_write(
             bb,
             "attack",
             {"entity_id": int(entity_id), "max_hits": int(max_hits)},
-            lambda: self.ctx.client.attack(int(entity_id), timeout_ms=4000, max_hits=int(max_hits)),
+            lambda: self.ctx.client.attack(int(entity_id), timeout_ms=timeout_ms, max_hits=int(max_hits)),
         )
         if out.status == "FAILED_LOCAL":
             self._record_entity_cooldown(bb, entity_id)

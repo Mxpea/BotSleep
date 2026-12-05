@@ -53,6 +53,8 @@ class Pathfinder3D:
         allow_dig: bool = True,
         allow_pillar: bool = True,
         allow_bridge: bool = True,
+        allow_floor_opening: bool = False,
+        should_interrupt: Optional[Callable[[], bool]] = None,
         avoid_block_breaking: Optional[Callable[[Coord3], bool]] = None,
         threat_positions: Optional[Sequence[Tuple[float, float, float]]] = None,
         threat_avoid_radius: float = 10.0,
@@ -60,6 +62,8 @@ class Pathfinder3D:
         max_expansions: int = 800,
     ) -> Optional[List[NavStep]]:
         """Find a short 3D step sequence from start to within `tolerance` of goal."""
+        if dist3(start, goal) <= tolerance:
+            return []
         gw = self.gateway
         avoid_fn = avoid_block_breaking or (lambda _c: False)
         threats = [tuple(float(v) for v in tp) for tp in (threat_positions or ()) if len(tp) == 3]
@@ -109,7 +113,20 @@ class Pathfinder3D:
             for oz in range(-local_xz, local_xz + 1):
                 for oy in (-2, -1, 0, 1, 2, 3):
                     probe_coords.append((start[0] + ox, start[1] + oy, start[2] + oz))
-        gw.prefetch_blocks(dimension, probe_coords)
+        if should_interrupt is None:
+            gw.prefetch_blocks(dimension, probe_coords)
+        else:
+            unique = list(dict.fromkeys(probe_coords))
+            offset = 0
+            while offset < len(unique):
+                if should_interrupt():
+                    return None
+                # Observe after a short first wave, then amortize steady-state round trips.
+                batch = unique[offset:offset + (24 if offset == 0 else 96)]
+                gw.prefetch_blocks(dimension, batch)
+                offset += len(batch)
+            if should_interrupt():
+                return None
 
         lazy_fetches = 0
 
@@ -117,6 +134,8 @@ class Pathfinder3D:
             nonlocal lazy_fetches
             e = gw.peek_block(dimension, c)
             if e is None and lazy_fetches < 48:
+                if should_interrupt is not None and should_interrupt():
+                    return None
                 lazy_fetches += 1
                 e = gw.get_block(dimension, c, max_age=30.0)
             return e.name if e is not None else None
@@ -137,23 +156,30 @@ class Pathfinder3D:
             nm = block_name(c)
             return nm is not None and (nm in WATER_BLOCKS or (nm in PASS_THROUGH_BLOCKS and nm not in HAZARD_BLOCKS))
 
+        diggable = MICRO_DIG_ALLOWED
+        if allow_floor_opening:
+            diggable = diggable | {"andesite", "diorite", "granite", "tuff"}
+
         def can_dig_cell(c: Coord3) -> bool:
             if not allow_dig or avoid_fn(c) or gw.unreachable.is_blocked(dimension, c, "dig"):
                 return False
             nm = block_name(c)
-            if nm is None or nm not in MICRO_DIG_ALLOWED:
+            if nm is None or nm not in diggable:
                 return False
-            # Never dig directly under lava or liquid
-            above = block_name((c[0], c[1] + 1, c[2]))
-            if above in LIQUID_BLOCKS:
+            x, y, z = c
+            above = block_name((x, y + 1, z))
+            if above is None or above in LIQUID_BLOCKS:
                 return False
+            # Keep water out of a dry passage. A swimmer can still clear a bank
+            # beside the water it already occupies. Lava is unsafe on either route.
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                side = block_name((x + dx, y, z + dz))
+                if side is None or side in HAZARD_BLOCKS or (side in WATER_BLOCKS and not start_in_water):
+                    return False
             return True
 
         def heuristic(c: Coord3) -> float:
             return dist3(c, goal)
-
-        if heuristic(start) <= tolerance:
-            return []
 
         open_heap: List[Tuple[float, float, Coord3]] = [(heuristic(start), 0.0, start)]
         g_score: Dict[Coord3, float] = {start: 0.0}
@@ -161,6 +187,8 @@ class Pathfinder3D:
         expansions = 0
 
         while open_heap and expansions < max_expansions:
+            if should_interrupt is not None and should_interrupt():
+                return None
             _, cur_g, cur = heapq.heappop(open_heap)
             if cur_g > g_score.get(cur, math.inf) + 1e-6:
                 continue
@@ -270,6 +298,31 @@ class Pathfinder3D:
                                     nxt = (nx, cy, nz)
                                     if not gw.unreachable.is_edge_blocked(dimension, cur, nxt):
                                         neighbors.append((nxt, NavStep("bridge", (nx, cy - 1, nz), nxt), 3.5))
+
+                # A nearby item can land below a solid shelf or beneath a low cave ceiling.
+                if (
+                    allow_floor_opening and allow_dig and not cur_in_water and 1 <= cy - goal[1] <= 3
+                    and abs(nx - goal[0]) + abs(nz - goal[2]) <= 6
+                ):
+                    for drop in (1, 2, 3):
+                        floor = (nx, cy - drop - 1, nz)
+                        if not is_safe_solid(floor):
+                            if is_safe_air(floor):
+                                continue
+                            break
+                        landing = (nx, cy - drop, nz)
+                        if gw.unreachable.is_edge_blocked(dimension, cur, landing):
+                            break
+                        column = [(nx, y, nz) for y in range(cy + 1, landing[1] - 1, -1)]
+                        blocked = [cell for cell in column if not is_safe_air(cell)]
+                        if not blocked or (start[0], start[1] - 1, start[2]) in blocked or not all(can_dig_cell(c) for c in blocked):
+                            break
+                        sides = {(nx + dx, y, nz + dz) for _, y, _ in blocked for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))}
+                        if all((name := block_name(c)) is not None and name not in LIQUID_BLOCKS | HAZARD_BLOCKS for c in sides):
+                            extra = blocked[1] if len(blocked) > 1 else None
+                            step = NavStep("dig", blocked[0], landing, extra=extra)
+                            neighbors.append((landing, step, 2.5 + 0.9 * len(blocked) + 0.4 * drop))
+                        break
 
                 # Micro-dig through 1x2 barrier (leaves/dirt/wall)
                 if allow_dig and is_safe_solid((nx, cy - 1, nz)):

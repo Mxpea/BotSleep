@@ -149,7 +149,7 @@ class AsyncReadPool:
         try:
             data = resp.json()
         except ValueError:
-            raise APIError("invalid_json", f"{endpoint} returned invalid JSON", resp.status_code) from None
+            raise APIError("invalid_json", f"{endpoint} returned invalid JSON", resp.status_code, {"read_only": True}) from None
         if not isinstance(data, dict):
             raise APIError("invalid_response", f"{endpoint} returned non-object", resp.status_code)
         if not 200 <= resp.status_code < 300 or data.get("ok") is False:
@@ -241,7 +241,7 @@ class MinecraftAgentClient:
         "attack", "dig", "craft", "place", "interact", "use_item", "control", "shoot",
         "drop", "dismount",
     })
-    READ_RETRY_ENDPOINTS = frozenset({"get_block", "status", "find_blocks", "inventory", "get_entities", "events"})
+    READ_RETRY_ENDPOINTS = frozenset({"get_block", "get_section", "status", "find_blocks", "inventory", "get_entities", "events"})
 
     def __init__(
         self,
@@ -402,9 +402,11 @@ class MinecraftAgentClient:
         try:
             data = response.json()
         except ValueError:
-            raise APIError("invalid_json", f"{endpoint} returned invalid JSON", status_code) from None
-        if not isinstance(data, dict):
-            raise APIError("invalid_response", f"{endpoint} returned non-object response", status_code)
+            details = {"action_state": "unknown"} if is_write else {"read_only": retry_read}
+            raise APIError("invalid_json", f"{endpoint} returned invalid JSON", status_code, details) from None
+        if not isinstance(data, dict) or (is_write and not isinstance(data.get("ok"), bool)):
+            details = {"action_state": "unknown"} if is_write else {"read_only": retry_read}
+            raise APIError("invalid_response", f"{endpoint} returned an invalid response envelope", status_code, details)
         if not 200 <= status_code < 300 or data.get("ok") is False:
             error = data.get("error") if isinstance(data.get("error"), dict) else {}
             code = str(error.get("code") or ("http_error" if not 200 <= status_code < 300 else "api_error"))
@@ -611,6 +613,27 @@ class MinecraftAgentClient:
             raise APIError("bad_args", "get_block requires three coordinates or a pos list")
         return self._request("POST", "get_block", payload={"pos": pos}, timeout_seconds=timeout_seconds)
 
+    def get_section(
+        self,
+        pos: Optional[Sequence[float]] = None,
+        *,
+        cx: Optional[int] = None,
+        cy: Optional[int] = None,
+        cz: Optional[int] = None,
+        encoding: str = "rle",
+        timeout_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"encoding": encoding}
+        if cx is not None or cy is not None or cz is not None:
+            if cx is None or cy is None or cz is None:
+                raise APIError("bad_args", "get_section requires all of cx, cy, cz")
+            payload["cx"] = int(cx)
+            payload["cy"] = int(cy)
+            payload["cz"] = int(cz)
+        elif pos is not None:
+            payload["pos"] = [pos[0], pos[1], pos[2]]
+        return self._request("POST", "get_section", payload=payload, timeout_seconds=timeout_seconds)
+
     def get_blocks(self, radius: int = 16, types: Optional[List[str]] = None, limit: int = 64) -> List[Dict[str, Any]]:
         payload: Dict[str, Any] = {"radius": radius, "limit": limit}
         if types is not None:
@@ -695,6 +718,7 @@ class MinecraftAgentClient:
         collect: bool = True,
         stop_on: Optional[List[str]] = None,
         timeout_ms: Optional[int] = None,
+        tool: Optional[str] = None,
     ) -> Dict[str, Any]:
         if isinstance(pos_or_x, (list, tuple)) and len(pos_or_x) == 3:
             if y is not None and type(y) is bool:
@@ -707,6 +731,8 @@ class MinecraftAgentClient:
         payload: Dict[str, Any] = {"x": px, "y": py, "z": pz, "collect": collect}
         if stop_on is not None:
             payload["stop_on"] = stop_on
+        if tool is not None:
+            payload["tool"] = tool
         timeout = self._action_timeout(timeout_ms / 1000.0) if timeout_ms is not None else self._action_timeout(130.0)
         return self._request("POST", "dig", payload=payload, timeout_seconds=timeout)
 

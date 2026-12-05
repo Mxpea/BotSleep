@@ -189,23 +189,24 @@ class TestR8DeadlockAndSupportFixes(unittest.TestCase):
                 self.assertFalse(task._surface_route_exhausted)
                 self.assertTrue(any(w[0] == "move_to" for w in sim.write_calls))
 
-                # +1 Y climb alone must NOT reset surface_no_pick_hard_digs; escaping >= 12m or gaining a pickaxe resets it
-                sim.fill(-2, 40, -2, 2, 45, 2, "stone")
-                sim.set_block(0, 41, 0, "air")
-                sim.set_block(0, 42, 0, "air")
+                # +1 Y climb alone must NOT reset surface_no_pick_hard_digs outside sealed underground; escaping >= 12m resets it
+                sim.fill(-2, 57, -2, 2, 63, 2, "stone")
+                sim.set_block(0, 59, 0, "air")
+                sim.set_block(0, 60, 0, "air")
                 bb.set("surface_no_pick_hard_digs", 2, writer="test")
-                bb.set("surface_no_pick_origin", (0.5, 40.0, 0.5), writer="test")
-                bb.status = {"pos": [0.5, 41.0, 0.5], "dimension": "overworld"}
+                bb.set("surface_no_pick_origin", (0.5, 58.0, 0.5), writer="test")
+                bb.status = {"pos": [0.5, 59.0, 0.5], "dimension": "overworld"}
                 bb.inventory_counts = {}
-                task._surface_route_exhausted = True
-                res_climb = task.tick(bb)
+                task_surf = ReturnToSurfaceTask(ctx, target_y=64)
+                task_surf._surface_route_exhausted = True
+                res_climb = task_surf.tick(bb)
                 self.assertEqual(res_climb, "NEEDS_AI")
                 self.assertEqual(int(bb.get("surface_no_pick_hard_digs", 0) or 0), 2)
 
-                bb.status = {"pos": [15.5, 41.0, 0.5], "dimension": "overworld"}
-                sim.fill(13, 39, -2, 18, 39, 2, "stone")
-                sim.fill(13, 44, -2, 18, 45, 2, "stone")
-                task.tick(bb)
+                bb.status = {"pos": [15.5, 59.0, 0.5], "dimension": "overworld"}
+                sim.fill(13, 57, -2, 18, 57, 2, "stone")
+                sim.fill(13, 62, -2, 18, 63, 2, "stone")
+                task_surf.tick(bb)
                 self.assertEqual(int(bb.get("surface_no_pick_hard_digs", 0) or 0), 0)
                 self.assertIsNone(bb.get("surface_no_pick_origin"))
             finally:
@@ -361,14 +362,16 @@ class TestR8DeadlockAndSupportFixes(unittest.TestCase):
                 bb.inventory_counts = {}
                 bb.last_failure_reason = "surface_escape:no_pickaxe"
 
-                # Two emergency bare-hand L3 digs succeed, 3rd at same location refuses hard rock dig
-                for _ in range(3):
+                # Bounded per-level bare-hand L3 digs succeed up to L3_BAREHAND_DIGS_PER_LEVEL, then cap refuses further digs at same Y
+                cap = PhysicalUnstuckBranch.L3_BAREHAND_DIGS_PER_LEVEL
+                for _ in range(cap + 2):
                     bb.set("unstuck_needed", True, writer="test")
                     bb.set("unstuck_level", 3, writer="test")
                     unstuck.update(bb)
                 dig_calls = [w for w in sim.write_calls if w[0] == "dig"]
-                self.assertLessEqual(len(dig_calls), 2)
-                self.assertEqual(unstuck._l3_no_pick_digs, 2)
+                self.assertGreater(len(dig_calls), 2)
+                self.assertLessEqual(len(dig_calls), cap)
+                self.assertEqual(unstuck._l3_no_pick_digs, len(dig_calls))
             finally:
                 client.close()
                 db.close()

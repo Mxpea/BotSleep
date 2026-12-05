@@ -34,6 +34,161 @@ def _sync_bb(bb: Blackboard, sim: VirtualMcApiServer) -> None:
 
 
 class TestMiningMemoryPlugAndDrops(unittest.TestCase):
+    def test_nearer_iron_drop_keeps_its_pickup_attempts_while_distance_improves(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DropProgress", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DropProgress", "pass")
+            try:
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                primitive = DigCollectPrimitive(ctx)
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                near, far = [4.5, 12, 0.5], [5.5, -3, 0.5]
+                bb.entities = [{"id": n, "name": "item", "item": "raw_ironx1", "pos": p}
+                               for n, p in enumerate((near, far), 1)]
+                with patch.object(primitive._nav, "step_to",
+                                  return_value=ActionOutcome("PROGRESSED", "navigate")) as nav:
+                    for _ in range(5):
+                        primitive.approach_requested_drop(bb, "raw_iron")
+                    bb.status["pos"] = [2.5, 13, 0.5]
+                    for _ in range(6):
+                        primitive.approach_requested_drop(bb, "raw_iron")
+                        self.assertEqual(tuple(nav.call_args.args[1]), tuple(near))
+                    primitive.approach_requested_drop(bb, "raw_iron")
+                    self.assertEqual(tuple(nav.call_args.args[1]), tuple(far))
+                    for _ in range(2):
+                        ctx.gateway.unreachable.record_failure("overworld", (5, -3, 0), "navigate", "no_3d_path")
+                    self.assertIsNone(primitive.approach_requested_drop(bb, "raw_iron"))
+                    bb.status["pos"] = [5.5, -2, 0.5]
+                    primitive.approach_requested_drop(bb, "raw_iron")
+                    self.assertEqual(tuple(nav.call_args.args[1]), tuple(far))
+            finally:
+                client.close()
+                db.close()
+
+    def test_birch_drop_under_a_low_trunk_has_a_supported_approach_through_soil(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(.5, 72, .5))
+        sim.fill(-1, 71, -1, 1, 71, 4, "stone")
+        sim.fill(0, 72, 1, 0, 73, 1, "dirt")
+        sim.set_block(0, 74, 1, "grass_block")
+        sim.fill(0, 72, 2, 0, 73, 2, "dirt")
+        sim.set_block(0, 72, 3, "dirt")
+        sim.set_block(0, 74, 3, "birch_log")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "SoilDrop", "w1")
+            client = MinecraftAgentClient(srv.base_url, "SoilDrop", "pass")
+            try:
+                client.login()
+                primitive = DigCollectPrimitive(PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db)))
+                bb = Blackboard()
+                pos = (.8, 73.0, 3.7)
+                for _ in range(3):
+                    _sync_bb(bb, sim)
+                    primitive._approach_drop_through_soil(bb, pos)
+                    self.assertLessEqual(bb.writes_this_tick, 1)
+                self.assertEqual(sim.block_name(0, 73, 2), "air")
+                self.assertEqual(sim.block_name(0, 72, 1), "dirt")
+                self.assertEqual(sim.block_name(0, 72, 2), "dirt")
+                self.assertEqual(sim.block_name(0, 74, 3), "birch_log")
+                sim.set_block(0, 72, 1, "lava")
+                primitive.ctx.gateway.invalidate_unknown_radius("overworld", (0, 72, 1))
+                _sync_bb(bb, sim)
+                self.assertIsNone(primitive._approach_drop_through_soil(bb, pos))
+                self.assertEqual(bb.writes_this_tick, 0)
+            finally:
+                client.close()
+                db.close()
+
+    def test_requested_iron_behind_a_dry_diagonal_wall(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(2.5, 28, 0.5))
+        sim.fill(0, 26, -1, 3, 26, 3, "stone")
+        sim.fill(2, 27, 0, 2, 27, 1, "andesite")
+        sim.set_block(2, 28, 1, "andesite")
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "OreAlcove", "w1")
+            client = MinecraftAgentClient(srv.base_url, "OreAlcove", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                primitive, bb = DigCollectPrimitive(ctx), Blackboard()
+                sim.entities = [{"id": 5, "name": "item", "item": "raw_ironx1", "pos": [1.5, 27, 1.9]}]
+                with patch.object(primitive._nav, "step_to", return_value=ActionOutcome("FAILED_LOCAL", "navigate")):
+                    _sync_bb(bb, sim)
+                    primitive.approach_requested_drop(bb, "raw_iron")
+                    _sync_bb(bb, sim)
+                    out = primitive.approach_requested_drop(bb, "raw_iron")
+                self.assertEqual(out.reason, "drop_wall_cleared")
+                self.assertEqual(sim.block_name(2, 28, 1), "air")
+                self.assertEqual(sim.block_name(2, 27, 0), "andesite")
+                self.assertEqual(bb.writes_this_tick, 1)
+            finally:
+                client.close()
+                db.close()
+
+    def test_deep_unsupported_ore_survives_failed_scaffold_placement(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+        sim.fill(-2, 12, -2, 0, 12, 2, "stone")
+        sim.set_block(2, 12, 0, "iron_ore")
+        sim.give("cobblestone", 5)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DeepOreShelf", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DeepOreShelf", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                bb = Blackboard()
+                primitive = DigCollectPrimitive(ctx)
+                ctx.gateway.get_block("overworld", (2, 12, 0))
+                with patch("v2.primitives.dig_collect.PlaceBuildPrimitive.place_at",
+                           return_value=ActionOutcome("FAILED_LOCAL", "place", reason="path_not_found")):
+                    for _ in range(4):
+                        _sync_bb(bb, sim)
+                        primitive.dig_block(bb, (2, 12, 0))
+                self.assertEqual(sim.block_name(2, 12, 0), "iron_ore")
+                self.assertTrue(ctx.gateway.unreachable.is_blocked("overworld", (2, 12, 0), "dig"))
+            finally:
+                client.close()
+                db.close()
+
+    def test_supports_exposed_iron_above_an_open_drop_before_mining(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 13, 0.5))
+        sim.fill(-2, 12, -2, 0, 12, 2, "stone")
+        sim.set_block(1, 12, 0, "iron_ore")
+        # North opens into a lower gallery. The other exposed face contains water.
+        sim.set_block(1, 12, 1, "water")
+        sim.set_block(2, 12, 0, "stone")
+        sim.give("cobblestone", 5)
+        sim.give("stone_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "OreShelf", "w1")
+            client = MinecraftAgentClient(srv.base_url, "OreShelf", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                primitive = DigCollectPrimitive(ctx)
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                ctx.gateway.get_block("overworld", (1, 12, 0))
+                primitive.dig_block(bb, (1, 12, 0), collect=True)
+                self.assertEqual(sim.block_name(1, 11, 0), "cobblestone")
+                self.assertEqual(sim.block_name(1, 12, 0), "iron_ore")
+                self.assertEqual(bb.writes_this_tick, 1)
+                _sync_bb(bb, sim)
+                primitive.dig_block(bb, (1, 12, 0), collect=True)
+                self.assertEqual(sim.block_name(1, 11, -1), "cobblestone")
+                self.assertEqual(sim.block_name(1, 12, 0), "iron_ore")
+                self.assertEqual(sim.block_name(1, 11, 1), "air")
+                self.assertEqual(bb.writes_this_tick, 1)
+                _sync_bb(bb, sim)
+                primitive.dig_block(bb, (1, 12, 0), collect=True)
+                self.assertEqual(sim.inventory_counts.get("raw_iron"), 1)
+            finally:
+                client.close()
+                db.close()
+
     def test_two_tier_close_approach_and_through_wall_fallback(self) -> None:
         # 1) Open path within 2.6 < eye_dist <= 4.2 -> close-approaches first, then digs!
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
@@ -286,6 +441,100 @@ class TestMiningMemoryPlugAndDrops(unittest.TestCase):
                 prev_dir = task._dir_idx
                 task.on_tick(bb)
                 self.assertNotEqual(task._dir_idx, prev_dir)
+            finally:
+                client.close()
+                db.close()
+
+    def test_wood_gather_uses_actual_shaft_height_under_a_hill(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 59, 0.5))
+        sim.fill(-3, 58, -3, 8, 76, 3, "stone")
+        sim.set_block(0, 59, 0, "air")
+        sim.set_block(0, 60, 0, "air")
+        sim.set_block(5, 77, 0, "birch_log")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HillBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HillBot", "pass")
+            try:
+                client.login()
+                db.save_landmark("overworld", "surface_entry", "latest", (4, 77, 0))
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                wood = AcquireItemTask(ctx, TaskCatalogue(), "birch_log", 4)
+                with patch.object(wood, "run_child", return_value="RUNNING") as child:
+                    wood.tick(bb)
+                    child.assert_called_once()
+                    route = child.call_args.args[1]
+                    self.assertIsInstance(route, ReturnToSurfaceTask)
+                    self.assertEqual(route.target_y, 77)
+            finally:
+                client.close()
+                db.close()
+
+    def test_ascent_follows_uphill_stairs_when_a_distant_exit_relays_downhill(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 42, 0.5))
+        sim.fill(-8, 30, -3, 5, 50, 3, "stone")
+        for x in range(-6, 4):
+            sim.fill(x, 42 + x, 0, x, 44 + x, 0, "air")
+        sim.give("wooden_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "ReverseSlope", "w1")
+            client = MinecraftAgentClient(srv.base_url, "ReverseSlope", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                task = ReturnToSurfaceTask(ctx)
+                db.save_landmark("overworld", "surface_entry", "latest", (-56, 79, 0))
+                bb = Blackboard()
+                _sync_bb(bb, sim)
+                with patch.object(task._nav, "step_to", wraps=task._nav.step_to) as nav:
+                    task.on_tick(bb)
+                self.assertEqual(nav.call_args.args[1], (1.5, 43.0, 0.5))
+                self.assertEqual(bb.writes_this_tick, 1)
+            finally:
+                client.close()
+                db.close()
+
+    def test_failed_surface_relay_uses_existing_uphill_treads(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-2, 14, -2, 12, 28, 2, "stone")
+        for x in range(5):
+            for height in (0, 1, 2):
+                sim.set_block(x, 16 + x + height, 0, "air")
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "StairBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "StairBot", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                ret = ReturnToSurfaceTask(ctx)
+                db.save_landmark("overworld", "surface_entry", "latest", (40, 65, 0))
+                bb = Blackboard()
+                native = ret._nav.step_to
+                far_calls = []
+                def walk(board, target, **kwargs):
+                    if target[1] == 65:
+                        far_calls.append(tuple(target))
+                        board.last_action_outcome = "nav:progressed:move_to_fallback_3d"
+                        board.writes_this_tick += 1
+                        return ActionOutcome("PROGRESSED", "navigate", reason="path_not_found")
+                    return native(board, target, **kwargs)
+                with patch.object(ret._nav, "step_to", side_effect=walk):
+                    for _ in range(5):
+                        _sync_bb(bb, sim)
+                        ret.on_tick(bb)
+                        self.assertLessEqual(bb.writes_this_tick, 1)
+                self.assertEqual(len(far_calls), 1)
+                self.assertEqual(int(sim.pos[1]), 20)
+                self.assertFalse(any(ep == "dig" for ep, _ in sim.write_calls))
+                # The open stairs end in rock. Use local safe excavation from the last tread.
+                sim.give("stone_pickaxe", 1)
+                with patch.object(ret._nav, "step_to", side_effect=walk):
+                    _sync_bb(bb, sim)
+                    ret.on_tick(bb)
+                self.assertEqual(len(far_calls), 1)
+                self.assertEqual(sim.write_calls[-1][0], "dig")
+                self.assertEqual(int(sim.pos[1]), 20)
             finally:
                 client.close()
                 db.close()

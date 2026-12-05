@@ -36,6 +36,42 @@ def _make_ctx(sim: VirtualMcApiServer, td: str, url: str, name: str = "SchedBot"
 
 
 class TestSchedulerAndEarlyEnd(unittest.TestCase):
+    def test_golem_waits_for_a_pumpkin_or_iron_stock_underground(self) -> None:
+        cat = TaskCatalogue()
+        mgr = CompetitionManager(cat)
+        scheduler = CompetitionScheduler(cat, mgr)
+        bb = Blackboard()
+        bb.status = {"dimension": "overworld", "pos": [0, 13, 0], "health": 13, "food": 13}
+        bb.inventory_counts = {"stone_pickaxe": 2, "iron_ingot": 1}
+        golem = "minecraft:adventure/summon_iron_golem"
+        def offered() -> bool:
+            return any(c.item == golem for c in scheduler.select_top(bb, limit=200))
+        self.assertFalse(offered())
+        bb.inventory_counts["carved_pumpkin"] = 1
+        self.assertTrue(offered())
+        del bb.inventory_counts["carved_pumpkin"]
+        bb.inventory_counts["iron_block"] = 4
+        self.assertTrue(offered())
+
+    def test_rebuilding_after_death_keeps_iron_pick_visible_and_ignores_buried_skeletons(self) -> None:
+        cat = TaskCatalogue()
+        mgr = CompetitionManager(cat)
+        mgr.completed_ids.update({"minecraft:story/mine_stone", "minecraft:story/upgrade_tools", "minecraft:story/smelt_iron",
+                                  "minecraft:story/obtain_armor", "minecraft:husbandry/plant_seed"})
+        iron = "minecraft:story/iron_tools"
+        mgr.failure_counts[iron] = 3
+        bb = Blackboard()
+        bb.status = {"dimension": "overworld", "pos": [0.5, 68, 0.5]}
+        bb.inventory_counts = {"wooden_pickaxe": 1, "stick": 1, "stone_sword": 1}
+        bb.entities = [{"id": 1, "name": "skeleton", "type": "hostile", "pos": [2, 47, 3]}]
+        bb.set("island_recon", {"skeleton": [{"dim": "overworld", "pos": [2, 47, 3]}]}, writer="test")
+        sched = CompetitionScheduler(cat, mgr)
+        ids = [c.item for c in sched.select_top(bb, limit=5)]
+        self.assertIn(iron, ids)
+        self.assertNotIn("minecraft:adventure/sniper_duel", [c.item for c in sched.select_top(bb, limit=50)])
+        mgr.deferred_until[iron] = time.time() + 90
+        self.assertNotIn(iron, [c.item for c in sched.select_top(bb, limit=5)])
+
     def test_early_end_guard_and_release_earliest_deferred(self) -> None:
         cat = TaskCatalogue()
         sim = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
@@ -51,6 +87,11 @@ class TestSchedulerAndEarlyEnd(unittest.TestCase):
                 self.assertEqual(refused["error"], "competition_time_remaining")
                 self.assertEqual(refused["remaining_seconds"], 300.0)
                 self.assertFalse(mgr.ended)
+
+                unlimited = CompetitionManager(cat, unlimited=True)
+                self.assertEqual(unlimited.end_competition("give_up")["error"], "competition_time_remaining")
+                self.assertFalse(unlimited.ended)
+                self.assertTrue(unlimited.end_competition("operator_stop", force=True)["ok"])
 
                 # Allows when <= 60s remain or force=True or allow_early_end=True
                 forced = mgr.end_competition("manual_stop", remaining_seconds=300.0, force=True)
@@ -117,6 +158,21 @@ class TestSchedulerAndEarlyEnd(unittest.TestCase):
                 self.assertEqual(res.get("auto_selected_from"), "early_end_blocked")
                 self.assertEqual(bb.get("early_end_blocked_count"), 1)
                 self.assertEqual(mgr2.active_task_id, "minecraft:story/mine_stone")
+
+                # A delayed model response must not remount the goal that just timed out.
+                mgr2.force_exit_task("task_timeout_stoploss")
+                stale = "minecraft:story/mine_stone"
+                saved = db.load_checkpoint("competition")
+                saved["active_task_id"] = stale
+                db.save_checkpoint("competition", saved)
+                restored = CompetitionManager(cat, db=db)
+                self.assertIsNone(restored.active_task_id)
+                self.assertEqual(mgr2.select_task(stale)["error"], "task_deferred")
+                resp.tool_calls = [LLMToolCall("stale", "select_task", {"task_id": stale})]
+                task, res, _ = planner.apply_llm_response(resp, bb)
+                self.assertIsNotNone(task)
+                self.assertEqual(res.get("auto_selected_from"), "task_deferred")
+                self.assertNotEqual(mgr2.active_task_id, stale)
 
                 # plan_once with brain=None also releases earliest deferred when all tasks are deferred
                 mgr3 = CompetitionManager(cat)

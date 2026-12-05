@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import signal
 import sys
+import threading
 
 from v2.app import run_v2_session
 from v2.kernel.config import ConfigError, load_config
@@ -20,6 +22,7 @@ def parse_args(argv=None):
     parser.add_argument("--mode", choices=("sleep", "survival"), help="Override agent.mode")
     parser.add_argument("--objective", choices=("starter", "daily", "competition"), help="Select starter, daily survival or competition scoring")
     parser.add_argument("--max-steps", type=int, help="Bound survival observation/action cycles")
+    parser.add_argument("--unlimited", action="store_true", help="Run a survival competition without a time or tick limit")
     parser.add_argument("--once", action="store_true", help="Run one sleep attempt or survival macro-tick and exit")
     parser.add_argument("--keep-connected", action="store_true", help="Keep the Minecraft player logged in on exit and reuse cached session token")
     parser.add_argument("--new-competition", action="store_true", help="Start a fresh competition round")
@@ -46,6 +49,10 @@ def main(argv=None) -> int:
                 raise ConfigError("competition disables in-game debug commands")
         if args.acknowledge_model_idle and (config["agent"]["mode"] != "survival" or not config["llm"]["enabled"]):
             raise ConfigError("--acknowledge-model-idle requires model survival mode")
+        if args.unlimited and (config["agent"]["mode"] != "survival" or config["survival"]["objective"] != "competition"):
+            raise ConfigError("--unlimited requires survival competition mode")
+        if args.unlimited and (args.max_steps is not None or args.once):
+            raise ConfigError("--unlimited cannot be combined with --max-steps or --once")
         if args.new_competition and (args.resume or config["survival"]["objective"] != "competition"):
             raise ConfigError("--new-competition requires competition mode and cannot be combined with --resume")
         if args.resume and config["agent"]["mode"] != "survival":
@@ -69,16 +76,26 @@ def main(argv=None) -> int:
         print("Configuration valid.")
         return 0
 
-    return run_v2_session(
-        config,
-        once=args.once,
-        keep_connected=args.keep_connected,
-        resume=args.resume,
-        new_competition=args.new_competition,
-        acknowledge_model_idle=args.acknowledge_model_idle,
-        debug_commands=args.debug,
-        max_ticks_override=args.max_steps,
-    )
+    stop = threading.Event()
+    main_thread = threading.current_thread() is threading.main_thread()
+    if main_thread:
+        previous_handler = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        return run_v2_session(
+            config,
+            once=args.once,
+            keep_connected=args.keep_connected,
+            resume=args.resume,
+            new_competition=args.new_competition,
+            unlimited_competition=args.unlimited,
+            acknowledge_model_idle=args.acknowledge_model_idle,
+            debug_commands=args.debug,
+            max_ticks_override=args.max_steps,
+            should_stop=stop.is_set,
+        )
+    finally:
+        if main_thread:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 if __name__ == "__main__":

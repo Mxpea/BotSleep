@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from v2.domain import (
@@ -25,6 +26,7 @@ from v2.domain import (
     dist2_xz,
     dist3,
     pick_best_item,
+    select_dig_tool_for_block,
 )
 
 _HARD_ROCK_NO_PICK_BLOCKS = frozenset({
@@ -63,6 +65,7 @@ class MultiHopNavigator:
     RELAY_THRESHOLD = 22.0
     RELAY_STEP = 20.0
     MIN_PROGRESS_METERS = 0.35
+    ROUTE_HEALTH_RECHECK_SECONDS = 1.0
 
     def __init__(
         self,
@@ -362,6 +365,8 @@ class MultiHopNavigator:
         threat_positions: Optional[Sequence[Tuple[float, float, float]]] = None,
         nearby_entities: Optional[Sequence[Dict[str, Any]]] = None,
         avoid_hard_rock_without_pick: Optional[bool] = None,
+        allow_floor_opening: bool = False,
+        allow_scaffold: bool = True,
     ) -> NavOutcome:
         """Perform AT MOST ONE bounded navigation/clearing/bridging/pillaring write step toward target_pos."""
         pos = status.get("pos") or [0.0, 64.0, 0.0]
@@ -438,6 +443,7 @@ class MultiHopNavigator:
 
         # 1) Water tracking & open long-distance crossing (boat / direct swim only when >10m and unstalled)
         key = (dim, tgt_cell)
+        prior_stalls = self._stall_counts.get(key, 0)
         in_water = bool(status.get("in_water") or status.get("submerged"))
         water_stalls = 0
         if in_water:
@@ -510,13 +516,20 @@ class MultiHopNavigator:
             self.swimmer.reset()
             prev_pos = self._last_pos_for_target.get(key)
             cur_metric_dist = dist2_xz(cur_p, tgt) if xz_only else dist3(cur_p, tgt)
+            prev_metric_dist = (
+                (dist2_xz(prev_pos, tgt) if xz_only else dist3(prev_pos, tgt))
+                if prev_pos is not None
+                else cur_metric_dist
+            )
+            if prev_pos is not None and cur_metric_dist > prev_metric_dist + 3.0:
+                # Returned from another task/excursion far away -> start a fresh approach window
+                self._best_dist_for_target[key] = cur_metric_dist
+                self._stall_counts[key] = 0
+                prior_stalls = 0
+                prev_pos = None
             best_d = self._best_dist_for_target.get(key)
             if best_d is None:
-                best_d = (
-                    (dist2_xz(prev_pos, tgt) if xz_only else dist3(prev_pos, tgt))
-                    if prev_pos is not None
-                    else cur_metric_dist
-                )
+                best_d = prev_metric_dist
                 self._best_dist_for_target[key] = best_d
             no_step_move = prev_pos is not None and dist3(prev_pos, cur_p) < self.MIN_PROGRESS_METERS
             if no_step_move or (prev_pos is not None and (best_d - cur_metric_dist) < 0.45):
@@ -547,8 +560,9 @@ class MultiHopNavigator:
 
         # 2) Direct or relay move_to (no 32m hard cap!), with threat-repulsion lateral deflection
         if not use_3d:
-            if distance > self.RELAY_THRESHOLD:
-                ratio = relay_step / max(1e-6, dist2_xz(cur_p, tgt))
+            horizontal = dist2_xz(cur_p, tgt)
+            if horizontal > self.RELAY_THRESHOLD:
+                ratio = relay_step / horizontal
                 rx = cur_p[0] + (tgt[0] - cur_p[0]) * min(1.0, ratio)
                 rz = cur_p[2] + (tgt[2] - cur_p[2]) * min(1.0, ratio)
                 rx, rz, deflected = self._deflect_waypoint_from_threats(cur_p, rx, rz, threats)
@@ -580,11 +594,16 @@ class MultiHopNavigator:
                 return err_out
             if err_out.reason == "not_ready_wait":
                 return err_out
+            if err_out.reason == "interrupted":
+                self.reset_target_state(dim, tgt_cell)
+                return NavOutcome("PROGRESSED", action_taken="move_to", reason="interrupted")
             # move_to failed (e.g. path_not_found across leaves/wall/pit) -> escalate to 3D ONCE, then report BLOCKED
             stalls = self._stall_counts.get(key, 0) + 1
             self._stall_counts[key] = stalls
-            if stalls == 1:
+            if stalls == 1 or (prior_stalls == 0 and stalls == 2):
                 return NavOutcome("PROGRESSED", action_taken="move_to_fallback_3d", reason=err_out.reason)
+            if err_out.reason == "path_not_found" and stalls >= 2:
+                self.gateway.unreachable.record_failure(dim, tgt_cell, "move_to", "path_not_found")
             return NavOutcome("BLOCKED", action_taken="move_to_fallback_3d", reason=err_out.reason)
 
         # 3) Local 3D A* step (micro-dig / pillar-up / bridge / swim / climb_shore / detour walk)
@@ -595,14 +614,19 @@ class MultiHopNavigator:
             if rec_out is not None:
                 return rec_out
 
-        scaffold = pick_best_item(inv, SCAFFOLD_BLOCKS)
+        scaffold = pick_best_item(inv, SCAFFOLD_BLOCKS) if allow_scaffold else None
         start_cell = block_coord(cur_p)
         sub_goal = tgt_cell
         if dist3(start_cell, tgt_cell) > 9.0:
             ratio = 8.0 / max(1e-6, dist3(start_cell, tgt_cell))
+            sub_y = (
+                tgt_cell[1]
+                if abs(tgt_cell[1] - start_cell[1]) <= 6
+                else int(round(start_cell[1] + (tgt_cell[1] - start_cell[1]) * ratio))
+            )
             sub_goal = (
                 int(round(start_cell[0] + (tgt_cell[0] - start_cell[0]) * ratio)),
-                int(round(start_cell[1] + (tgt_cell[1] - start_cell[1]) * ratio)),
+                sub_y,
                 int(round(start_cell[2] + (tgt_cell[2] - start_cell[2]) * ratio)),
             )
 
@@ -623,15 +647,53 @@ class MultiHopNavigator:
                 return ent is not None and ent.name in _HARD_ROCK_NO_PICK_BLOCKS
             plan_avoid = _avoid_rock_bare_hand
 
+        # A remote terrain survey can take longer than a fight. Let the next BT tick
+        # observe damage before taking a step planned for the previous health/position.
+        initial_health = status.get("health")
+        initial_oxygen = status.get("oxygen")
+        last_health = initial_health
+        next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
+        interruption = ""
+
+        def route_interrupted() -> bool:
+            nonlocal next_health_check, interruption, last_health
+            if not interruption and time.monotonic() >= next_health_check:
+                try:
+                    current = self.client.get_status(timeout_seconds=1.5).get("result")
+                except APIError:
+                    interruption = "status_unavailable_during_route_probe"
+                    return True
+                hp = current.get("health") if isinstance(current, dict) else None
+                oxygen = current.get("oxygen") if isinstance(current, dict) else None
+                if not isinstance(hp, (int, float)):
+                    interruption = "status_unavailable_during_route_probe"
+                elif not current.get("alive", True) or hp < last_health:
+                    interruption = "hurt_during_route_probe"
+                elif current.get("submerged") and (
+                    not status.get("submerged")
+                    or (isinstance(initial_oxygen, (int, float)) and isinstance(oxygen, (int, float)) and oxygen < initial_oxygen)
+                ):
+                    interruption = "submerged_during_route_probe"
+                elif current.get("dimension", dim) != dim or dist3(cur_p, current.get("pos") or cur_p) >= 2.0:
+                    interruption = "displaced_during_route_probe"
+                last_health = hp
+                next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
+            return bool(interruption)
+
         steps = self.pathfinder.plan(
             dim,
             start_cell,
             sub_goal,
             tolerance=min(tolerance, 2.0),
+            allow_floor_opening=allow_floor_opening,
+            should_interrupt=route_interrupted if isinstance(initial_health, (int, float)) else None,
             has_scaffold=scaffold is not None,
             avoid_block_breaking=plan_avoid,
             threat_positions=threats,
         )
+        if interruption:
+            self._stall_counts[key] = prior_stalls
+            return NavOutcome("PROGRESSED", action_taken="none", reason=interruption)
         if not steps:
             if in_water:
                 swim_res = self.swimmer.swim_step(tgt, status)
@@ -664,14 +726,18 @@ class MultiHopNavigator:
             return NavOutcome("PROGRESSED", action_taken="control", reason=reason, details={"to": list(step.stand_after)})
 
         if step.action == "dig":
+            dig_ent = self.gateway.get_block(dim, step.target, max_age=2.0, allow_fetch=True)
             if no_pickaxe:
-                dig_ent = self.gateway.peek_block(dim, step.target)
                 if dig_ent is not None and dig_ent.name in _HARD_ROCK_NO_PICK_BLOCKS:
                     self.gateway.unreachable.record_failure(dim, step.target, "dig", "no_pickaxe_for_stone")
                     return NavOutcome("BLOCKED", action_taken="none", reason="no_pickaxe_for_stone", details={"pos": list(step.target)})
+            dig_tool = select_dig_tool_for_block(dig_ent.name if dig_ent is not None else None, inv)
+            dig_payload: Dict[str, Any] = {"pos": list(step.target)}
+            if dig_tool is not None:
+                dig_payload["tool"] = dig_tool
             res, err_out = self._run_write(
-                "dig", {"pos": list(step.target)}, dim, cur_p,
-                lambda: self.client.dig(list(step.target), collect=True),
+                "dig", dig_payload, dim, cur_p,
+                lambda _dt=dig_tool: self.client.dig(list(step.target), collect=True, tool=_dt),
                 unknown_center=step.target,
             )
             if err_out is not None:

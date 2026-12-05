@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from itertools import count
+import math
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from v2.bt import BTRuntime, Status
 from v2.gateway import VirtualWorldGateway
@@ -25,9 +27,17 @@ from v2.planner import (
     SerialModelWorker,
 )
 from v2.primitives import PrimitiveContext
+from v2.planner.competition_scheduler import CompetitionScheduler
 from v2.tasks import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
+from v2.tasks.competition.graph import get_advancement_spec
+from v2.tasks.corpse import NearbyDeathDropBranch
 
+
+_FLUID_TASK_SUPPLIES = {
+    "minecraft:story/lava_bucket": ("bucket",),
+    "minecraft:story/enter_the_nether": ("bucket", "water_bucket", "lava_bucket", "flint_and_steel", "obsidian"),
+}
 
 _RECON_ENTITIES = frozenset({
     "villager", "wandering_trader", "sheep", "cow", "chicken", "pig", "wolf", "cat",
@@ -60,10 +70,11 @@ def update_island_recon(bb: Any, gateway: VirtualWorldGateway, *, now: Optional[
                 if abs(rp[0] - p[0]) + abs(rp[1] - p[1]) + abs(rp[2] - p[2]) <= 8.0 and row.get("dim") == dim:
                     row["pos"] = p
                     row["ts"] = ts
+                    row["id"] = ent.get("id")
                     deduped = True
                     break
         if not deduped:
-            rows.append({"dim": dim, "pos": p, "ts": ts})
+            rows.append({"dim": dim, "pos": p, "ts": ts, "id": ent.get("id")})
             if len(rows) > 4:
                 rows = rows[-4:]
             if name in _STATIC_LANDMARK_ENTITIES and gateway.db is not None:
@@ -83,8 +94,15 @@ class CompetitionSupervisor:
         self.active_id: Optional[str] = comp_mgr.active_task_id
         self.started_mono: float = float(start_mono)
         self.last_progress_mono: float = float(start_mono)
+        self.last_shelter_mono: Optional[float] = None
+        self.shelter_credited_seconds = 0.0
         self.last_inv_sig: Tuple[Tuple[str, int], ...] = ()
         self.last_completed: set[str] = set(comp_mgr.completed_ids)
+        self.prepared_capabilities: Optional[set[str]] = None
+        self.mining_depths: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        self.descent_phase_used = False
+        self.highest_surface_level: Optional[int] = None
+        self.surface_levels_gained = 0
 
     def step(self, rt: BTRuntime, client: MinecraftAgentClient, *, now_mono: Optional[float] = None) -> Optional[str]:
         now = time.monotonic() if now_mono is None else float(now_mono)
@@ -94,12 +112,31 @@ class CompetitionSupervisor:
             self.active_id = cur_id
             self.started_mono = now
             self.last_progress_mono = now
+            self.last_shelter_mono = None
+            self.shelter_credited_seconds = 0.0
+            self.prepared_capabilities = None
+            self.mining_depths.clear()
+            self.descent_phase_used = False
+            self.highest_surface_level = None
+            self.surface_levels_gained = 0
             if cur_id is not None and self.recorder:
                 self.recorder.record("INFO", "v2.competition", "COMPETITION_SELECT", {
                     "task_id": cur_id,
                     "elapsed_s": round(now - self.start_mono, 1),
                     "score": self.comp_mgr.total_score,
                 })
+
+        # Charge the match clock normally while excluding verified shelter time from the task.
+        sheltered = cur_id is not None and bb.get("in_sealed_burrow") and bb.last_action_outcome == "waiting_in_shelter"
+        shelter_budget = min(180.0, self.comp_mgr.get_timeout_seconds(cur_id)) if cur_id else 0.0
+        if sheltered and self.last_shelter_mono is not None:
+            waited = min(max(0.0, now - self.last_shelter_mono), shelter_budget - self.shelter_credited_seconds)
+            self.shelter_credited_seconds += waited
+            self.started_mono += waited
+            self.last_progress_mono = min(now, self.last_progress_mono + waited)
+        bb.set("shelter_wait_credit_exhausted", bool(cur_id) and self.shelter_credited_seconds >= shelter_budget,
+               writer="competition")
+        self.last_shelter_mono = now if sheltered else None
 
         inv_sig = tuple(sorted((k, int(v)) for k, v in bb.inventory_counts.items() if v > 0))
         prev_map = dict(self.last_inv_sig)
@@ -108,6 +145,48 @@ class CompetitionSupervisor:
         self.last_inv_sig = inv_sig
 
         if self.active_id is not None and not bb.get("pending_frozen"):
+            ascent = bb.get("active_surface_level")
+            if self.comp_mgr.unlimited and ascent and ascent[0] == bb.tick_index:
+                height = ascent[1]
+                if self.highest_surface_level is None:
+                    self.highest_surface_level = height
+                elif height > self.highest_surface_level:
+                    self.highest_surface_level = height
+                    self.surface_levels_gained += 1
+                    self.last_progress_mono = now
+                    if self.surface_levels_gained == 16:
+                        self.started_mono = now
+                        self.surface_levels_gained = 0
+                        if self.recorder:
+                            self.recorder.record("INFO", "v2.competition", "SURFACE_ASCENT_PHASE", {
+                                "task_id": self.active_id, "y": height,
+                            })
+            level = bb.get("active_mining_level")
+            if level and level[0] == bb.tick_index:
+                _, dim, item, feet_y, target_y = level
+                depth = max(feet_y, target_y)
+                low, steps = self.mining_depths.setdefault((dim, item), (depth, 0))
+                if depth < low:
+                    steps += 1
+                    self.mining_depths[(dim, item)] = depth, steps
+                    self.last_progress_mono = now
+                    if steps % 16 == 0 and (self.comp_mgr.unlimited or not self.descent_phase_used):
+                        self.descent_phase_used = True
+                        self.started_mono = now
+                        if self.recorder:
+                            self.recorder.record("INFO", "v2.competition", "MINING_DESCENT_PHASE", {
+                                "task_id": self.active_id, "resource": item, "y": feet_y, "distinct_levels": steps,
+                            })
+            spec = get_advancement_spec(self.active_id)
+            if spec and spec.capabilities_req:
+                ready = CompetitionScheduler.owned_capabilities(bb, self.comp_mgr.completed_ids) & spec.capabilities_req
+                ready.update(item for item in _FLUID_TASK_SUPPLIES.get(self.active_id, ())
+                             if bb.inventory_counts.get(item, 0) > 0)
+                if self.prepared_capabilities is None:
+                    self.prepared_capabilities = set(ready)
+                elif ready - self.prepared_capabilities:
+                    self.started_mono = now
+                    self.prepared_capabilities.update(ready)
             timeout_s = self.comp_mgr.get_timeout_seconds(self.active_id)
             total_elapsed = now - self.started_mono
             idle_elapsed = now - self.last_progress_mono
@@ -134,6 +213,15 @@ class CompetitionSupervisor:
             return None
         self.last_completed = set(self.comp_mgr.completed_ids)
         self.last_progress_mono = now
+        if self.active_id is not None and self.active_id == self.comp_mgr.active_task_id:
+            active = get_advancement_spec(self.active_id)
+            granted = {cap for aid in newly if (spec := get_advancement_spec(aid)) for cap in spec.capabilities_grant}
+            gained = (granted & active.capabilities_req) - (self.prepared_capabilities or set()) if active else set()
+            if gained:
+                self.started_mono = now
+                if self.prepared_capabilities is None:
+                    self.prepared_capabilities = set()
+                self.prepared_capabilities.update(gained)
         if self.recorder:
             self.recorder.record("INFO", "v2.competition", "COMPETITION_SCORE", {
                 **self.comp_mgr.snapshot(),
@@ -200,9 +288,11 @@ def run_v2_session(
     keep_connected: bool = False,
     resume: bool = False,
     new_competition: bool = False,
+    unlimited_competition: bool = False,
     acknowledge_model_idle: bool = False,
     debug_commands: bool = False,
     max_ticks_override: Optional[int] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> int:
     """Execute a complete BotSleep v2 runtime session across all modes (sleep/starter/daily/competition)."""
     agent_cfg = config["agent"]
@@ -213,6 +303,8 @@ def run_v2_session(
 
     mode = agent_cfg["mode"]
     objective = surv_cfg["objective"]
+    if unlimited_competition and (mode != "survival" or objective != "competition"):
+        raise ValueError("Unlimited runs require a survival competition")
     keep_session = bool(keep_connected or api_cfg.get("keep_session_on_exit", False))
     session_file = str(api_cfg.get("session_file") or "").strip()
     if not session_file and keep_session:
@@ -282,6 +374,7 @@ def run_v2_session(
                     "username": client.username,
                     "mode": mode,
                     "objective": objective if mode == "survival" else None,
+                    "unlimited_competition": unlimited_competition,
                     "llm_enabled": brain is not None,
                     "model": config["llm"]["model"] if brain is not None else None,
                 })
@@ -307,6 +400,7 @@ def run_v2_session(
                     db=db,
                     defer_seconds=surv_cfg["competition"]["defer_seconds"],
                     reset=new_competition,
+                    unlimited=unlimited_competition,
                 )
                 comp_mgr.sync_server_advancements(client)
 
@@ -314,11 +408,15 @@ def run_v2_session(
                 gateway,
                 journal,
                 mode=mode,
+                death_drop_branch=NearbyDeathDropBranch(ctx, catalogue) if comp_mgr is not None else None,
                 threat_radius=surv_cfg["threat_radius"],
                 food_threshold=surv_cfg["food_threshold"],
                 enable_auto_sleep=not surv_cfg.get("disable_sleep", False),
                 sleep_radius=sleep_cfg["radius"],
             )
+
+            if resume and comp_mgr and comp_mgr.active_task_id and not comp_mgr.ended and not journal.has_pending_unknown():
+                rt.mount_goal(comp_mgr.build_task(ctx, comp_mgr.active_task_id))
 
             if mode == "survival":
                 compiler = IntentCompiler(ctx, catalogue, objective=objective, competition=comp_mgr)
@@ -340,7 +438,7 @@ def run_v2_session(
                 else (surv_cfg["competition"]["max_steps"] if objective == "competition" else surv_cfg["max_steps"])
             )
             poll_s = float(sleep_cfg["poll_interval_seconds"] if mode == "sleep" else surv_cfg["poll_interval_seconds"])
-            deadline = time.monotonic() + float(
+            deadline = math.inf if unlimited_competition else time.monotonic() + float(
                 sleep_cfg["timeout_seconds"] if mode == "sleep"
                 else (surv_cfg["competition"]["max_seconds"] if objective == "competition" else surv_cfg["max_runtime_seconds"])
             )
@@ -356,18 +454,21 @@ def run_v2_session(
             reconnect_attempts = 0
             transient_tick_errors = 0
 
-            for tick_idx in range(max_ticks):
+            ticks = count() if unlimited_competition and not once and max_ticks_override is None else range(max_ticks)
+            for tick_idx in ticks:
                 now_loop = time.monotonic()
-                if now_loop >= deadline or rt.bb.stop_requested:
+                if now_loop >= deadline or rt.bb.stop_requested or (should_stop and should_stop()):
                     break
-                rt.bb.set("competition_remaining_seconds", max(0.0, deadline - now_loop), writer="app")
+                remaining = None if unlimited_competition else max(0.0, deadline - now_loop)
+                rt.bb.set("competition_remaining_seconds", remaining, writer="app")
                 tick_t0 = time.perf_counter()
                 try:
                     tick_status = rt.tick_once()
                     transient_tick_errors = 0
                 except APIError as err:
                     if (
-                        err.code in {"not_ready", "wrong_server", "dead", "backend_unavailable", "request_timeout"}
+                        (err.code in {"not_ready", "wrong_server", "dead", "backend_unavailable", "request_timeout"}
+                         or (err.code == "invalid_json" and err.details.get("read_only") is True))
                         and err.details.get("action_state") != "unknown"
                         and not once
                         and transient_tick_errors < 20

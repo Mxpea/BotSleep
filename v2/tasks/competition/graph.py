@@ -25,6 +25,11 @@ class AdvancementNodeSpec:
 _F = frozenset
 
 
+def can_prepare_sniper_duel(dimension: str, y: float, inventory: Mapping[str, int]) -> bool:
+    """Avoid initiating an underground spider hunt for a distant archery target."""
+    return dimension != "overworld" or y >= 54 or inventory.get("bow", 0) > 0 or inventory.get("string", 0) >= 3
+
+
 def _spec(
     adv_id: str,
     handler: str,
@@ -60,8 +65,8 @@ ADVANCEMENT_GRAPH: Dict[str, AdvancementNodeSpec] = dict([
     _spec("minecraft:story/iron_tools", "acquire", "iron_pickaxe", req_items=(("iron_pickaxe", 1),), req_caps=_F({"stone_pick"}), grant_caps=_F({"iron_pick"}), base_min=2.6, timeout_s=380.0, tier=1),
     _spec("minecraft:story/obtain_armor", "acquire", "iron_boots", req_items=(("iron_boots", 1),), req_caps=_F({"stone_pick"}), base_min=2.4, timeout_s=340.0, tier=1),
     _spec("minecraft:story/lava_bucket", "acquire", "lava_bucket", req_items=(("lava_bucket", 1),), req_caps=_F({"stone_pick"}), grant_caps=_F({"lava_bucket"}), triggers=_F({"lava"}), base_min=2.8, timeout_s=300.0, tier=1),
-    _spec("minecraft:story/form_obsidian", "acquire", "obsidian", req_items=(("obsidian", 1),), req_caps=_F({"iron_pick"}), grant_caps=_F({"obsidian"}), triggers=_F({"obsidian", "lava"}), base_min=4.5, timeout_s=360.0, tier=2),
-    _spec("minecraft:story/enter_the_nether", "enter_nether", "the_nether", req_caps=_F({"iron_pick"}), grant_caps=_F({"nether"}), base_min=5.5, timeout_s=420.0, tier=2),
+    _spec("minecraft:story/form_obsidian", "acquire", "obsidian", req_items=(("obsidian", 1),), req_caps=_F({"diamond_pick"}), grant_caps=_F({"obsidian"}), triggers=_F({"obsidian", "lava"}), base_min=4.5, timeout_s=360.0, tier=2),
+    _spec("minecraft:story/enter_the_nether", "enter_nether", "the_nether", req_caps=_F({"iron_pick"}), grant_caps=_F({"nether"}), base_min=5.5, timeout_s=600.0, tier=2),
     _spec("minecraft:story/mine_diamond", "acquire", "diamond", req_items=(("diamond", 1),), req_caps=_F({"iron_pick"}), grant_caps=_F({"diamond"}), base_min=6.5, timeout_s=420.0, tier=2),
     _spec("minecraft:story/shiny_gear", "acquire", "diamond_boots", req_items=(("diamond_boots", 1),), req_caps=_F({"iron_pick"}), base_min=8.0, timeout_s=480.0, tier=2),
     _spec("minecraft:story/follow_ender_eye", "acquire", "ender_eye", req_items=(("ender_eye", 1),), req_caps=_F({"nether"}), base_min=10.0, timeout_s=300.0, tier=2),

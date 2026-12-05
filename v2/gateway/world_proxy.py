@@ -23,6 +23,8 @@ from v2.domain import (
     AIR_BLOCKS,
     Coord3,
     GRAVITY_BLOCKS,
+    HAZARD_BLOCKS,
+    HOSTILE_MOBS,
     LIQUID_BLOCKS,
     NON_SOLID_BLOCKS,
     SOFT_OCCLUDERS,
@@ -102,6 +104,8 @@ class VirtualWorldGateway:
         self.db = db
         self.unreachable = unreachable or BlockUnreachableTracker(db=db)
         self._voxels: Dict[Tuple[str, Coord3], VoxelEntry] = {}
+        self._sections: Dict[Tuple[str, Coord3], Tuple[float, List[str], List[int]]] = {}
+        self._section_supported: bool = True
         self.cache_hits = 0
         self.cache_misses = 0
 
@@ -163,14 +167,18 @@ class VirtualWorldGateway:
 
     def write_through_dig(self, dimension: str, coord: Coord3) -> None:
         """Confirmed dig sets the target voxel to air and flags blocks directly above for gravity re-check."""
-        self.put_voxel(dimension, coord, "air", source="EXACT")
-        above = (coord[0], coord[1] + 1, coord[2])
+        c = (int(coord[0]), int(coord[1]), int(coord[2]))
+        self.put_voxel(dimension, c, "air", source="EXACT")
+        self._sections.pop((dimension, (c[0] >> 4, c[1] >> 4, c[2] >> 4)), None)
+        above = (c[0], c[1] + 1, c[2])
         entry = self._voxels.get((dimension, above))
         if entry is not None and entry.name in GRAVITY_BLOCKS:
             entry.must_reverify = True
 
     def write_through_place(self, dimension: str, coord: Coord3, block_name: str) -> None:
-        self.put_voxel(dimension, coord, block_name, source="EXACT")
+        c = (int(coord[0]), int(coord[1]), int(coord[2]))
+        self.put_voxel(dimension, c, block_name, source="EXACT")
+        self._sections.pop((dimension, (c[0] >> 4, c[1] >> 4, c[2] >> 4)), None)
 
     def invalidate_unknown_radius(self, dimension: str, center: Coord3, radius: int = 1) -> None:
         """Invalidate 3x3x3 neighborhood when a write returns action_state=unknown."""
@@ -191,6 +199,102 @@ class VirtualWorldGateway:
             if e is not None and (e.name in GRAVITY_BLOCKS or e.name in LIQUID_BLOCKS):
                 return True
         return False
+
+    def mining_roof_hazard(
+        self, dimension: str, face: Coord3, *, standing: Optional[Coord3] = None,
+        entities: Sequence[Dict[str, Any]] = (),
+    ) -> Optional[str]:
+        """Check the roof that would remain after removing this face, including falling material."""
+        x, y, z = face
+        # A supported solid directly over the cut closes the path from above.
+        for dy in range(1, 10):
+            roof = self.get_block(dimension, (x, y + dy, z), max_age=1.0)
+            if roof is None or roof.name in {"occluded", "unknown", "void_air"}:
+                return "unknown_roof"
+            if roof.name in LIQUID_BLOCKS | HAZARD_BLOCKS or str(roof.properties.get("waterlogged")).lower() == "true":
+                return "wet_or_hazardous_roof"
+            if roof.name not in GRAVITY_BLOCKS and roof.name != "pointed_dripstone":
+                break
+        else:
+            return "unverified_falling_column"
+        if roof.name not in NON_SOLID_BLOCKS:
+            return None
+        if roof.name == "cave_air":
+            return "overhead_cave"
+        base = y + dy
+        cells = [(x, base + h, z) for h in range(1, 5)]
+        blocks = self.prefetch_blocks(dimension, cells, max_age=1.0)
+        if any(not blocks.get(c) or blocks[c].name in {"unknown", "occluded"} for c in cells):
+            return "unknown_roof"
+        # Count only the connected air below the first stable cap. Two cleared
+        # head cells in our own narrow stair do not imply a monster chamber.
+        height = 1
+        for c in cells:
+            name = blocks[c].name
+            if name in {"cave_air", "void_air"} | LIQUID_BLOCKS | HAZARD_BLOCKS:
+                return "overhead_cave"
+            if name not in NON_SOLID_BLOCKS:
+                break
+            height += 1
+        for entity in entities:
+            pos = entity.get("pos")
+            if (entity.get("name") in HOSTILE_MOBS or entity.get("type") == "hostile") and isinstance(pos, (list, tuple)) and len(pos) == 3:
+                if base <= pos[1] < base + height and math.hypot(pos[0] - x - .5, pos[2] - z - .5) <= 1:
+                    return "overhead_hostile"
+        if standing is not None and dy == 1 and height >= 2:
+            sx, sy, sz = standing
+            if y + 1 == sy and math.hypot(sx - x, sz - z) <= 4:
+                # Lowering the floor of an existing work bay cannot open a new
+                # overhead entrance if the bot can already walk under this roof.
+                path = ray_cells((sx + .5, sy, sz + .5), (x + .5, sy, z + .5))
+                passage = [(cx, cy + dh, cz) for cx, cy, cz in path for dh in (0, 1)]
+                entries = self.prefetch_blocks(dimension, passage, max_age=1.0)
+                if all(entries.get(c) and entries[c].name == "air" for c in passage):
+                    return None
+        if height == 1 and standing is not None and y <= standing[1]:
+            return None  # The cleared head cell still has an intact ceiling.
+        if height < 4:
+            cardinal = ((1, 0), (-1, 0), (0, 1), (0, -1))
+            for h in range(max(1, height - 1)):
+                levels = range(min(2, height))
+                sides = [[(x + dx, base + h + dh, z + dz) for dh in levels] for dx, dz in cardinal]
+                cells_to_read = [c for column in sides for c in column]
+                side_map = self.prefetch_blocks(dimension, cells_to_read, max_age=1.0)
+                if any(not side_map.get(c) or side_map[c].name in {"unknown", "occluded"} for c in cells_to_read):
+                    return "unknown_roof"
+                open_sides = [all(side_map[c].name in AIR_BLOCKS for c in column) for column in sides]
+                if any(open_sides[:2]) and any(open_sides[2:]):
+                    return "overhead_opening"
+                # A narrow mouth can open sideways into a chamber one block away.
+                for (dx, dz), opened in zip(cardinal, open_sides):
+                    if not opened:
+                        continue
+                    wings = [[(x + dx + sign*dz, base + h + dh, z + dz + sign*dx) for dh in levels]
+                             for sign in (-1, 1)]
+                    entries = self.prefetch_blocks(dimension, [c for wing in wings for c in wing], max_age=1.0)
+                    if any(not entries.get(c) or entries[c].name in {"unknown", "occluded"} for wing in wings for c in wing):
+                        return "unknown_roof"
+                    if all(entries[c].name in AIR_BLOCKS for wing in wings for c in wing):
+                        return "overhead_opening"
+            return None
+        if dimension.removeprefix("minecraft:") == "the_nether":
+            return "overhead_opening"
+        if standing is not None:
+            sx, sy, sz = standing
+            cap = self.get_block(dimension, (sx, sy + 2, sz), max_age=1.0)
+            if cap and cap.name not in NON_SOLID_BLOCKS:
+                return "overhead_opening"
+        # In a mountain cavern the ceiling can be well above the opening.
+        for h in range(5, 25):
+            name = self.section_block_name(dimension, (x, base + h, z))
+            if name is None:
+                ent = self.get_block(dimension, (x, base + h, z), max_age=1.0)
+                if ent is None:
+                    return "unknown_roof"
+                name = ent.name
+            if name in {"cave_air", "void_air"} or name not in AIR_BLOCKS:
+                return "overhead_opening"
+        return None
 
     def peek_block(self, dimension: str, coord: Coord3) -> Optional[VoxelEntry]:
         return self._voxels.get((dimension, (int(coord[0]), int(coord[1]), int(coord[2]))))
@@ -242,6 +346,92 @@ class VirtualWorldGateway:
             now=time.monotonic(),
         )
         return self._voxels.get((dimension, c))
+
+    def get_section_blocks(
+        self,
+        dimension: str,
+        section_coord: Coord3,
+        *,
+        max_age: float = 3.0,
+    ) -> Optional[Tuple[List[str], List[int]]]:
+        """Fetch & decode one 16x16x16 anti-X-ray section via /get_section without polluting _voxels."""
+        if not self._section_supported or not hasattr(self.client, "get_section"):
+            return None
+        sc = (int(section_coord[0]), int(section_coord[1]), int(section_coord[2]))
+        key = (dimension, sc)
+        now = time.monotonic()
+        cached = self._sections.get(key)
+        if cached is not None and (now - cached[0]) <= float(max_age):
+            return cached[1], cached[2]
+        try:
+            env = self.client.get_section(cx=sc[0], cy=sc[1], cz=sc[2], encoding="rle")
+        except APIError as err:
+            if err.code in {"not_found", "unknown_endpoint", "unsupported", "method_not_allowed"} or getattr(err, "status_code", None) == 404:
+                self._section_supported = False
+                return None
+            if err.code in {"not_loaded", "out_of_range", "rate_limited", "bad_args"}:
+                return None
+            raise
+        res = env.get("result") if isinstance(env, dict) else None
+        if not isinstance(res, dict):
+            return None
+        palette = res.get("palette")
+        data = res.get("data")
+        if not isinstance(palette, list) or not isinstance(data, list):
+            return None
+        enc = str(res.get("encoding") or "rle")
+        if enc == "flat" and len(data) == 4096:
+            flat = [int(v) for v in data]
+        else:
+            flat = []
+            for run in data:
+                if not isinstance(run, (list, tuple)) or len(run) != 2:
+                    return None
+                pidx, rlen = int(run[0]), int(run[1])
+                if rlen > 0:
+                    flat.extend([pidx] * rlen)
+            if len(flat) != 4096:
+                return None
+        pal = [str(p) for p in palette]
+        if len(self._sections) >= 48:
+            self._sections.clear()
+        self._sections[key] = (time.monotonic(), pal, flat)
+        return pal, flat
+
+    def section_block_name(self, dimension: str, coord: Coord3, *, max_age: float = 3.0) -> Optional[str]:
+        """Return block name (or 'occluded') from /get_section for coord, or None if unavailable."""
+        bx, by, bz = int(coord[0]), int(coord[1]), int(coord[2])
+        sec = self.get_section_blocks(dimension, (bx >> 4, by >> 4, bz >> 4), max_age=max_age)
+        if sec is None:
+            return None
+        palette, flat = sec
+        idx = ((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15)
+        pidx = flat[idx]
+        if 0 <= pidx < len(palette):
+            return palette[pidx]
+        return None
+
+    def has_cave_below_column(self, dimension: str, sx: int, sy: int, sz: int, *, depth: int = 16) -> Optional[bool]:
+        """Use /get_section to detect cave_air, liquids, or shallow enclosed voids below (sx, sy, sz)."""
+        if not self._section_supported or not hasattr(self.client, "get_section"):
+            return None
+        air_below_count = 0
+        any_fetched = False
+        shallow_min_y = int(sy) - min(int(depth), 10)
+        for y in range(int(sy) - int(depth), int(sy) - 1):
+            for ox in (-1, 0, 1):
+                for oz in (-1, 0, 1):
+                    name = self.section_block_name(dimension, (sx + ox, y, sz + oz), max_age=5.0)
+                    if name is None:
+                        continue
+                    any_fetched = True
+                    if name == "cave_air" or name in (LIQUID_BLOCKS | HAZARD_BLOCKS):
+                        return True
+                    if shallow_min_y <= y <= sy - 3 and name in AIR_BLOCKS:
+                        air_below_count += 1
+        if not any_fetched:
+            return None
+        return air_below_count >= 6
 
     def prefetch_blocks(
         self,
@@ -299,6 +489,25 @@ class VirtualWorldGateway:
         self.ingest_find_blocks(dimension, rows)
         return rows
 
+    def entity_sight_blocked(
+        self, dimension: str, position: Sequence[float], entity_position: Sequence[float],
+        *, prefetch: bool = True, max_cells: int = 24,
+    ) -> bool:
+        """Check the line between player and mob eyes for observed solid blocks."""
+        px, py, pz = position
+        ex, ey, ez = entity_position
+        eye, target = (px, py + 1.62, pz), (ex, ey + 1.5, ez)
+        fx, fy, fz = block_coord(position)
+        skip = {(fx, fy, fz), (fx, fy + 1, fz), block_coord(target)}
+        cells = [c for c in ray_cells(eye, target)[:max_cells] if c not in skip]
+        if not cells:
+            return False
+        if prefetch:
+            entries = self.prefetch_blocks(dimension, cells).values()
+        else:
+            entries = (self.get_block(dimension, c, allow_fetch=False) for c in cells)
+        return any(entry is not None and entry.name not in NON_SOLID_BLOCKS for entry in entries)
+
     def is_solid(self, dimension: str, coord: Coord3, *, allow_fetch: bool = False) -> bool:
         e = self.get_block(dimension, coord, allow_fetch=allow_fetch)
         return e is not None and e.name not in NON_SOLID_BLOCKS
@@ -348,6 +557,12 @@ class VirtualWorldGateway:
 
         py_floor = math.floor(float(player_pos[1]))
         cur_cell = block_coord(player_pos)
+        current_eye = (player_pos[0], player_pos[1] + 1.62, player_pos[2])
+        current_reaches = dist3(current_eye, aim) <= 4.45 and cur_cell != (tx, ty, tz)
+        if mode == "pickup":
+            current_reaches = current_reaches and dist3(player_pos, (tx + 0.5, ty + 0.5, tz + 0.5)) <= 3.6
+        if current_reaches and cur_cell not in candidates:
+            candidates.append(cur_cell)
         if mode == "pour":
             # Prefer current cell if valid, then stances near player elevation and target +/- 1,
             # never burying reachable stances behind deep underground coordinates!
@@ -377,6 +592,8 @@ class VirtualWorldGateway:
             sx, sy, sz = c
             needed.extend([(sx, sy - 1, sz), (sx, sy, sz), (sx, sy + 1, sz)])
             eye = (sx + 0.5, sy + 1.62, sz + 0.5)
+            if c == cur_cell:
+                eye = current_eye
             cells = ray_cells(eye, aim)
             ray_map[c] = cells
             needed.extend(cells)
@@ -396,6 +613,11 @@ class VirtualWorldGateway:
         best_wet_plan: Optional[BucketSightPlan] = None
         for c in top_candidates:
             sx, sy, sz = c
+            if c == cur_cell and not current_reaches:
+                continue
+            # A bucket aimed through the side of the support empties into its neighbour.
+            if mode == "pour" and c == cur_cell and ray_map[c][-2:-1] != [(tx, ty, tz)]:
+                continue
             if c != cur_cell and self.unreachable.is_blocked(dimension, c, "move_to"):
                 continue
             floor_b = fetched.get((sx, sy - 1, sz))
@@ -423,13 +645,13 @@ class VirtualWorldGateway:
                     blockers.append((rcell, "unknown"))
                     break
                 if rb.name not in AIR_BLOCKS:
-                    if mode == "pour" and rb.name == "water":
+                    if rb.name == "water" and (mode == "pour" or str(rb.properties.get("level", "0")) != "0"):
                         continue
                     if (rcell, rb.name) not in blockers:
                         blockers.append((rcell, rb.name))
 
             if not blockers:
-                if not is_wet_feet:
+                if not is_wet_feet or c == cur_cell:
                     return BucketSightPlan("READY", (tx, ty, tz), stand_pos=c, aim_point=aim)
                 if best_wet_plan is None:
                     best_wet_plan = BucketSightPlan("READY", (tx, ty, tz), stand_pos=c, aim_point=aim)

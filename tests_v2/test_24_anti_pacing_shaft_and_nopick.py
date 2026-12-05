@@ -16,6 +16,33 @@ from v2.tasks import AcquireItemTask, MineResourceTask, ReturnToSurfaceTask, Tas
 
 
 class TestAntiPacingShaftAndNoPick(unittest.TestCase):
+    def test_deep_surface_ascent_outlives_96_ticks_only_while_gaining_height(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 16, 0.5))
+        sim.fill(-3, 14, -3, 55, 75, 3, "stone")
+        sim.set_block(0, 16, 0, "air")
+        sim.set_block(0, 17, 0, "air")
+        sim.give("iron_pickaxe", 1)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "AscentBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "AscentBot", "pass")
+            try:
+                client.login()
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), journal)
+                rt = BTRuntime(ctx.gateway, journal, enable_auto_sleep=False)
+                rt.mount_goal(ReturnToSurfaceTask(ctx))
+                for tick in range(240):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if rt.bb.goal_status in {"COMPLETED", "NEEDS_AI", "FAILED_LOCAL"}:
+                        break
+                self.assertEqual(rt.bb.goal_status, "COMPLETED", rt.bb.last_failure_reason)
+                self.assertGreaterEqual(rt.bb.pos[1], 62)
+                self.assertGreater(tick, 96)
+            finally:
+                client.close()
+                db.close()
+
     def test_mine_resource_walks_to_surface_entry_mouth_before_reusing_deep_shaft(self) -> None:
         sim = VirtualMcApiServer(spawn_pos=(15.5, 64.0, 0.5))
         sim.fill(-4, 28, -4, 20, 63, 4, "stone")
@@ -45,6 +72,60 @@ class TestAntiPacingShaftAndNoPick(unittest.TestCase):
                 self.assertTrue(move_calls)
                 self.assertLess(float(move_calls[0]["x"]), 5.0)
                 self.assertFalse(task._entry_reached)
+            finally:
+                client.close()
+                db.close()
+
+    def test_unshielded_miner_starts_a_local_shaft_after_a_death_at_the_old_mouth(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 72, 0.5))
+        sim.fill(-8, 64, -8, 40, 71, 8, "stone")
+        sim.give("stone_pickaxe", 1)
+        sim.give("birch_log", 7)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "HazardousMouth", "w1")
+            client = MinecraftAgentClient(srv.base_url, "HazardousMouth", "pass")
+            try:
+                client.login()
+                db.save_landmark("overworld", "surface_entry", "latest", (30, 72, 0))
+                db.save_landmark("overworld", "mine_shaft", "latest", (35, 55, 0))
+                db.save_landmark("overworld", "death_drop", "recent", (28, 72, 3))
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                rt.mount_goal(MineResourceTask(ctx, TaskCatalogue(), "raw_iron", 1))
+                for _ in range(5):
+                    rt.tick_once()
+                    self.assertLessEqual(rt.bb.writes_this_tick, 1)
+                    if sim.pos[1] < 72:
+                        break
+                self.assertLess(sim.pos[1], 72)
+                self.assertLess(abs(sim.pos[0]), 4)
+            finally:
+                client.close()
+                db.close()
+
+    def test_miner_already_under_a_hill_uses_the_lower_shaft_without_revisiting_its_mouth(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(6.5, 69, 0.5))
+        sim.fill(-4, 45, -4, 31, 79, 4, "stone")
+        for x in range(6, 28):
+            y = 69 - (x - 6)
+            sim.fill(x, y, 0, x, y + 2, 0, "air")
+        sim.give("stone_pickaxe", 2)
+        sim.give("birch_log", 7)
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "CoveredHillShaft", "w1")
+            client = MinecraftAgentClient(srv.base_url, "CoveredHillShaft", "pass")
+            try:
+                client.login()
+                ctx = PrimitiveContext(VirtualWorldGateway(client, db=db), PendingTransactionJournal(db))
+                db.save_landmark("overworld", "surface_entry", "latest", (0, 79, 0))
+                db.save_landmark("overworld", "mine_shaft", "latest", (27, 48, 0))
+                rt = BTRuntime(ctx.gateway, ctx.journal, enable_auto_sleep=False)
+                task = MineResourceTask(ctx, TaskCatalogue(), "raw_iron", 1, target_y=16)
+                rt.mount_goal(task)
+                with patch.object(task._nav, "step_to", wraps=task._nav.step_to) as nav:
+                    rt.tick_once()
+                self.assertEqual(nav.call_args.args[1], (27.5, 48.0, 0.5))
+                self.assertLessEqual(rt.bb.writes_this_tick, 1)
             finally:
                 client.close()
                 db.close()
@@ -79,10 +160,11 @@ class TestAntiPacingShaftAndNoPick(unittest.TestCase):
                 db.close()
 
     def test_return_to_surface_persists_no_pickaxe_counter_across_remounts(self) -> None:
-        sim = VirtualMcApiServer(spawn_pos=(0.5, 40.0, 0.5))
-        sim.fill(-3, 38, -3, 3, 45, 3, "stone")
-        sim.set_block(0, 40, 0, "air")
-        sim.set_block(0, 41, 0, "air")
+        # Above sealed-underground threshold (fy >= 58), 2-dig refusal persists across remounts (0 extra digs)
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 58.0, 0.5))
+        sim.fill(-3, 56, -3, 3, 63, 3, "stone")
+        sim.set_block(0, 58, 0, "air")
+        sim.set_block(0, 59, 0, "air")
 
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
             db = UnifiedWorldDB.for_scope(td, srv.base_url, "PersistNoPickBot", "w1")
@@ -101,7 +183,7 @@ class TestAntiPacingShaftAndNoPick(unittest.TestCase):
                     return res
 
                 with patch.object(client, "dig", side_effect=_warn_dig):
-                    rt.mount_goal(ReturnToSurfaceTask(ctx))
+                    rt.mount_goal(ReturnToSurfaceTask(ctx, target_y=64))
                     for _ in range(3):
                         rt.tick_once()
                     self.assertEqual(rt.bb.goal_status, "NEEDS_AI")
@@ -110,7 +192,7 @@ class TestAntiPacingShaftAndNoPick(unittest.TestCase):
                     self.assertEqual(digs_after_first, 2)
 
                     # Re-mounting a brand-new ReturnToSurfaceTask must immediately refuse bare-hand digging (0 extra digs)!
-                    rt.mount_goal(ReturnToSurfaceTask(ctx))
+                    rt.mount_goal(ReturnToSurfaceTask(ctx, target_y=64))
                     rt.tick_once()
                     self.assertEqual(rt.bb.goal_status, "NEEDS_AI")
                     self.assertEqual(rt.bb.last_failure_reason, "surface_escape:no_pickaxe")

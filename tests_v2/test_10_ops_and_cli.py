@@ -14,7 +14,7 @@ import yaml
 
 from integrations.ninjabrain import __main__ as ninjabrain_cli
 from integrations.ninjabrain import recovery as eye_recovery
-from scripts import botctl, multi_bot_runner
+from scripts import botctl, local_mc_ctl, multi_bot_runner, workbench_console
 from v2.kernel.journal import PendingTransactionJournal
 from v2.kernel.storage import UnifiedWorldDB
 
@@ -356,9 +356,11 @@ class TestOpsAndCliCutover(unittest.TestCase):
                 bb.set("unstuck_level", 4, writer="test")
                 bb.set("unstuck_needed", True, writer="test")
                 self.assertEqual(unstuck.update(bb), Status.RUNNING)
+                bb.begin_tick()
                 bb.set("unstuck_level", 4, writer="test")
                 bb.set("unstuck_needed", True, writer="test")
-                self.assertEqual(unstuck.update(bb), Status.FAILURE)
+                self.assertEqual(unstuck.update(bb), Status.RUNNING)
+                self.assertEqual(bb.writes_this_tick, 1)
                 self.assertEqual(bb.goal_status, "NEEDS_AI")
                 self.assertEqual(bb.last_failure_reason, "unstuck_l4_exhausted")
             finally:
@@ -442,3 +444,257 @@ class TestOpsAndCliCutover(unittest.TestCase):
             finally:
                 client.close()
                 db.close()
+
+    def test_prepare_and_spread_rejects_under_min_dist_landing(self) -> None:
+        from unittest.mock import patch
+
+        class _FakeRcon:
+            def __init__(self, *_a, **_kw) -> None:
+                self.calls = []
+
+            def command(self, cmd: str) -> str:
+                self.calls.append(cmd)
+                if "locate biome" in cmd:
+                    if "positioned 0 80 0" in cmd:
+                        return "The nearest minecraft:forest is at [678, 70, 133]"
+                    return "The nearest minecraft:forest is at [2160, 70, -116]"
+                if cmd.startswith("spreadplayers "):
+                    return "Spread 1 player"
+                return "ok"
+
+            def disconnect(self) -> None:
+                return None
+
+        class _FakeClient:
+            seq_by_user = {}
+
+            def __init__(self, *_a, username: str = "", **_kw) -> None:
+                self.username = username
+
+            def login(self, **_kw):
+                return {"pos": [0.5, 70.0, 0.5]}
+
+            def get_status(self, **_kw):
+                cnt = self.seq_by_user.get(self.username, 0) + 1
+                self.seq_by_user[self.username] = cnt
+                if self.username == "SleepBot1":
+                    return {"result": {"pos": [0.5, 70.0, 0.5]}}
+                # First spreadplayers drifts inside 1500m, second lands outside 1500m
+                if cnt == 1:
+                    return {"result": {"pos": [1400.0, 72.0, 0.0]}}
+                return {"result": {"pos": [2100.0, 72.0, 0.0]}}
+
+            def save_session(self, *_a) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        base_cfg = yaml.safe_load((REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            lg = Path(td) / "logs"
+            entries = []
+            for idx in (1, 2):
+                cfg, sd, ld = multi_bot_runner.build_bot_config(
+                    base_cfg,
+                    index=idx,
+                    run_id="sp",
+                    api_base_url="http://127.0.0.1:18900/api/v1",
+                    runtime_root=rt,
+                    log_root=lg,
+                )
+                sd.mkdir(parents=True, exist_ok=True)
+                ld.mkdir(parents=True, exist_ok=True)
+                entries.append((idx, cfg, sd, ld))
+
+            with patch.object(multi_bot_runner, "RconManager", _FakeRcon), \
+                 patch.object(multi_bot_runner, "MinecraftAgentClient", _FakeClient), \
+                 patch.object(multi_bot_runner, "_verify_safe_spawn_spot", return_value=True), \
+                 patch.object(multi_bot_runner.time, "sleep", return_value=None):
+                multi_bot_runner._prepare_and_spread(
+                    entries,
+                    [(0, 0), (2000, 0)],
+                    spread=True,
+                    min_dist=1500.0,
+                    login_delay=0.0,
+                    run_id="sp",
+                )
+
+    def test_local_mc_ctl_classify_local_processes_isolation(self) -> None:
+        procs = [
+            {"pid": 100, "ppid": 1, "name": "python.exe", "cmd": r'E:\Program Save\VisualCode\BotSleep\.venv\Scripts\python.exe scripts\multi_bot_runner.py --count 9'},
+            {"pid": 101, "ppid": 100, "name": "python.exe", "cmd": r'E:\Program Save\VisualCode\BotSleep\.venv\Scripts\python.exe main.py --config E:\Program Save\VisualCode\BotSleep\runtime\r1\configs\bot_1.yaml'},
+            {"pid": 102, "ppid": 100, "name": "node.exe", "cmd": r'node src/index.js'},
+            {"pid": 103, "ppid": 102, "name": "node.exe", "cmd": r'node E:\Program Save\VisualCode\mc-agent-api\src\worker.js'},
+            {"pid": 104, "ppid": 1, "name": "java.exe", "cmd": r'"java.exe" -Xmx4G -jar server.jar --nogui'},
+            {"pid": 44580, "ppid": 1, "name": "java.exe", "cmd": r'java -jar target\quarkus-app\quarkus-run.jar'},
+            {"pid": 6588, "ppid": 1, "name": "java.exe", "cmd": r'"java.exe" -Dminecraft.client.jar=1.21.11-Fabric.jar net.fabricmc.loader.impl.launch.knot.KnotClient'},
+            {"pid": 9999, "ppid": 1, "name": "node.exe", "cmd": r'C:\Users\me\AppData\Local\Programs\Antigravity\server.js'},
+            {"pid": 8888, "ppid": 1, "name": "python.exe", "cmd": r'python other_tool.py'},
+        ]
+        got = local_mc_ctl.classify_local_processes(
+            procs,
+            {25565: [104], 25575: [104], 18900: [102]},
+            botsleep_dir=Path(r"E:\Program Save\VisualCode\BotSleep"),
+            server_dir=Path(r"E:\Program Save\VisualCode\minecraft-server"),
+            api_dir=Path(r"E:\Program Save\VisualCode\mc-agent-api"),
+            pid_file_pids=[104],
+        )
+        self.assertEqual(got["runners"], [100])
+        self.assertEqual(got["bots"], [101])
+        self.assertEqual(got["apis"], [102, 103])
+        self.assertEqual(got["servers"], [104])
+
+    def test_workbench_console_mixed_logs_savelog_restart_and_stop(self) -> None:
+        import sqlite3
+        from unittest.mock import patch
+
+        self.assertEqual(workbench_console.resolve_bot_index("bot_8", [1, 8]), 8)
+        self.assertEqual(workbench_console.resolve_bot_index("8", [1, 8]), 8)
+        self.assertEqual(workbench_console.resolve_bot_index("SleepBot8", [1, 8]), 8)
+        self.assertIsNone(workbench_console.resolve_bot_index("bot_9", [1, 8]))
+
+        base_cfg = yaml.safe_load((REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rt_root = root / "runtime"
+            lg_root = root / "logs"
+            run_id = "wb_test"
+            run_lg = lg_root / run_id
+            run_lg.mkdir(parents=True, exist_ok=True)
+            cfg_dir = rt_root / run_id / "configs"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+
+            entries = []
+            for idx in (1, 2):
+                cfg, sd, ld = multi_bot_runner.build_bot_config(
+                    base_cfg,
+                    index=idx,
+                    run_id=run_id,
+                    api_base_url="http://127.0.0.1:18900/api/v1",
+                    runtime_root=rt_root,
+                    log_root=lg_root,
+                )
+                sd.mkdir(parents=True, exist_ok=True)
+                ld.mkdir(parents=True, exist_ok=True)
+                cf = cfg_dir / f"bot_{idx}.yaml"
+                cf.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+                entries.append((idx, cfg, sd, ld, cf))
+
+            # Create live-locked SQLite DB + WAL and live flight/api/mc logs
+            live_db_path = entries[1][2] / "world_test.sqlite3"
+            live_conn = sqlite3.connect(str(live_db_path))
+            live_conn.execute("PRAGMA journal_mode=WAL")
+            live_conn.execute("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)")
+            live_conn.execute("INSERT INTO t VALUES ('x', 'y')")
+            live_conn.commit()
+            (entries[1][2] / "world_test.instance.lock").write_text("1", encoding="utf-8")
+
+            srv_events = root / "server_events.jsonl"
+            srv_events.write_text(
+                json.dumps({"ts_ms": 1000, "event": "ADVANCEMENT", "player": "SleepBot2", "data": {"key": "minecraft:story/mine_stone"}}) + "\n"
+                + json.dumps({"ts_ms": 2000, "event": "ADVANCEMENT", "player": "SleepBot2", "data": {"key": "minecraft:recipes/misc/stick"}}) + "\n"
+                + json.dumps({"ts_ms": 3000, "event": "PLAYER_DEATH", "player": "SleepBot2", "data": {"message": "SleepBot2 fell", "pos": [1, 64, 1]}}) + "\n",
+                encoding="utf-8",
+            )
+            mc_log = run_lg / "mc_server.log"
+            mc_log.write_text("[20:00:00 INFO]: Done (1.2s)! For help, type \"help\"\n", encoding="utf-8")
+            (run_lg / "api.log").write_text("API worker ready\n12:00:00 [SleepBot2] API status OK 0ms\nGET /api/v1/status 200\n", encoding="utf-8")
+            (entries[1][3] / "v2_flight_1.jsonl").write_text(
+                json.dumps({"ts_ms": 1500, "event": "LLM_RESPONSE", "data": {"route": "primary", "confirmed_model": "m1", "latency_ms": 1200, "prompt_tokens": 100, "completion_tokens": 20, "tool_calls": ["select_task"], "plan_result": {"ok": True}}}) + "\n"
+                + json.dumps({"ts_ms": 1600, "event": "API_ERROR", "data": {"method": "POST", "endpoint": "move_to", "code": "path_not_found", "message": "blocked"}}) + "\n",
+                encoding="utf-8",
+            )
+            (entries[1][2] / "session_SleepBot2.json").write_text("{}", encoding="utf-8")
+
+            class _FakeProc:
+                def __init__(self, pid: int) -> None:
+                    self.pid = pid
+                    self._rc = None
+
+                def poll(self):
+                    return self._rc
+
+                def terminate(self) -> None:
+                    self._rc = 0
+
+                def wait(self, timeout=None) -> int:
+                    self._rc = 0
+                    return 0
+
+            procs = {1: _FakeProc(1001), 2: _FakeProc(1002)}
+            fh1 = (entries[0][3] / "stdout.log").open("w", encoding="utf-8")
+            fh2 = (entries[1][3] / "stdout.log").open("w", encoding="utf-8")
+            logs = {1: fh1, 2: fh2}
+            results = {}
+
+            wb = workbench_console.InteractiveWorkbench(
+                run_id=run_id,
+                root_dir=root,
+                log_root=lg_root,
+                runtime_root=rt_root,
+                bot_prefix="SleepBot",
+                bot_entries=entries,
+                bot_procs=procs,
+                bot_logs=logs,
+                results=results,
+                anchors=[(0, 0), (2000, 0)],
+                spread=False,
+                min_dist=1500.0,
+                keep_connected=False,
+                server_log_path=srv_events,
+                mc_log_path=mc_log,
+                summarizer=multi_bot_runner.summarize_run_bottom_line,
+            )
+
+            try:
+                mc_log.write_text(mc_log.read_text(encoding="utf-8") + "[20:00:01 INFO]: SleepBot2 joined the game\n", encoding="utf-8")
+                mixed = wb.hub.poll()
+                joined = "\n".join(mixed)
+                self.assertIn("[LLM", joined)
+                self.assertIn("[API!", joined)
+                self.assertIn("[MC!", joined)
+                self.assertNotIn("recipes/misc/stick", joined)
+                self.assertNotIn("GET /api/v1/status 200", joined)
+                self.assertNotIn("API status OK 0ms", joined)
+
+                # savelog produces unlocked SQLite backup + logs + summary while DB is still open
+                snap_dir = root / "exported_snap"
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    wb.handle_command(f"savelog {snap_dir}")
+                self.assertTrue((snap_dir / "snapshot_manifest.json").is_file())
+                manifest = json.loads((snap_dir / "snapshot_manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["warnings"], [])
+                self.assertTrue((snap_dir / "mixed_live.log").is_file())
+                self.assertTrue((snap_dir / "summary.json").is_file())
+                snap_conn = sqlite3.connect(str(snap_dir / "runtime_state" / "bot_2" / "world_test.sqlite3"))
+                self.assertEqual(snap_conn.execute("SELECT v FROM t WHERE k='x'").fetchone(), ("y",))
+                snap_conn.close()
+
+                # Close live sqlite handle before testing restart wipe on Windows
+                live_conn.close()
+                with patch.object(workbench_console.subprocess, "Popen", return_value=_FakeProc(2002)) as popen_mock:
+                    with contextlib.redirect_stdout(buf):
+                        wb.handle_command("restart bot_2")
+                    self.assertEqual(popen_mock.call_count, 1)
+                self.assertFalse(live_db_path.exists())
+                self.assertFalse((entries[1][2] / "session_SleepBot2.json").exists())
+                self.assertTrue(list((run_lg / "restarts").glob("bot_2_*")))
+
+                with contextlib.redirect_stdout(buf):
+                    wb.handle_command("stop")
+                self.assertTrue(wb.stop_requested)
+                self.assertEqual(procs[1].poll(), 0)
+                self.assertEqual(procs[2].poll(), 0)
+            finally:
+                try:
+                    live_conn.close()
+                except Exception:
+                    pass
+                for fh in list(logs.values()):
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
