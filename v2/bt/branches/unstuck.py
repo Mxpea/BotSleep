@@ -13,6 +13,7 @@ Strict invariants:
 
 from __future__ import annotations
 
+from collections import deque
 import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -476,30 +477,49 @@ class PhysicalUnstuckBranch(Node):
         )
 
     def _is_in_enclosed_pit(self, bb: Blackboard, fx: int, fy: int, fz: int) -> bool:
-        """Return True when all 4 cardinal exits at (fy, fy+1) are blocked (e.g. inside an open 挖3填1 pit)."""
-        wall_cells = [
-            (fx + dx, fy + oy, fz + dz)
-            for oy in (0, 1, 2)
-            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        """True when a bounded walk-only BFS cannot escape >= 4m XZ or +3Y without digging (open-sky crater/pit)."""
+        probe = [
+            (fx + ox, fy + oy, fz + oz)
+            for ox in range(-4, 5)
+            for oz in range(-4, 5)
+            for oy in range(-2, 4)
         ]
-        fetched = self.gateway.prefetch_blocks(bb.dimension, wall_cells, max_age=2.0)
-        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            nx, nz = fx + dx, fz + dz
-            e_feet = fetched.get((nx, fy, nz))
-            e_head = fetched.get((nx, fy + 1, nz))
-            walkable_pass = (
-                e_feet is not None and e_feet.name in PASS_THROUGH_BLOCKS and e_feet.name not in HAZARD_BLOCKS
-                and e_head is not None and e_head.name in PASS_THROUGH_BLOCKS and e_head.name not in HAZARD_BLOCKS
-            )
-            e_high = fetched.get((nx, fy + 2, nz))
-            stepup_open = (
-                e_feet is not None and e_feet.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS)
-                and e_head is not None and e_head.name in PASS_THROUGH_BLOCKS and e_head.name not in HAZARD_BLOCKS
-                and e_high is not None and e_high.name in PASS_THROUGH_BLOCKS and e_high.name not in HAZARD_BLOCKS
-            )
-            if walkable_pass or stepup_open:
-                return False
-        return True
+        fetched = self.gateway.prefetch_blocks(bb.dimension, probe, max_age=2.0)
+
+        def _pass(c: Coord3) -> bool:
+            ent = fetched.get(c)
+            return ent is not None and ent.name in PASS_THROUGH_BLOCKS and ent.name not in HAZARD_BLOCKS
+
+        def _solid(c: Coord3) -> bool:
+            ent = fetched.get(c)
+            return ent is not None and ent.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS)
+
+        origin = (fx, fy, fz)
+        seen: set[Coord3] = {origin}
+        queue: deque[Coord3] = deque([origin])
+        cardinals = ((1, 0), (-1, 0), (0, 1), (0, -1))
+        for _ in range(48):
+            if not queue:
+                return True
+            cx, cy, cz = queue.popleft()
+            can_step_up = _pass((cx, cy + 2, cz))
+            for dx, dz in cardinals:
+                nx, nz = cx + dx, cz + dz
+                next_pos: Optional[Coord3] = None
+                if _pass((nx, cy, nz)) and _pass((nx, cy + 1, nz)) and _solid((nx, cy - 1, nz)):
+                    next_pos = (nx, cy, nz)
+                elif can_step_up and _solid((nx, cy, nz)) and _pass((nx, cy + 1, nz)) and _pass((nx, cy + 2, nz)):
+                    next_pos = (nx, cy + 1, nz)
+                elif _pass((nx, cy + 1, nz)) and _pass((nx, cy, nz)) and _pass((nx, cy - 1, nz)) and _solid((nx, cy - 2, nz)):
+                    next_pos = (nx, cy - 1, nz)
+                if next_pos is None or next_pos in seen:
+                    continue
+                if abs(next_pos[0] - fx) >= 4 or abs(next_pos[2] - fz) >= 4 or next_pos[1] >= fy + 3:
+                    return False
+                if abs(next_pos[1] - fy) <= 1:
+                    seen.add(next_pos)
+                    queue.append(next_pos)
+        return False
 
     def _try_direct_pit_escape_dig(
         self, bb: Blackboard, fx: int, fy: int, fz: int, has_pick: bool,

@@ -208,6 +208,33 @@ class TestShallowMiningAndBurrowTrap(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_unstuck_l3_detects_and_escapes_multi_cell_open_sky_crater_barehand(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 81.0, 0.5))
+        sim.fill(-5, 78, -5, 5, 88, 5, "stone")
+        sim.fill(-5, 89, -5, 5, 93, 5, "air")
+        # Carve a 2-cell open-sky crater: (0, 81..88, 0) AND (-1, 80..88, 0)
+        sim.fill(0, 81, 0, 0, 88, 0, "air")
+        sim.fill(-1, 80, 0, -1, 88, 0, "air")
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, client, gw, journal = self._make_env(sim, td, srv.base_url, "CraterEscapeBot")
+            try:
+                unstuck = PhysicalUnstuckBranch(gw, journal)
+                bb = Blackboard()
+                bb.begin_tick()
+                bb.status = {**client.get_status()["result"], "on_ground": True}
+                bb.inventory_counts = {}
+                bb.set("unstuck_needed", True, writer="test")
+                bb.set("unstuck_level", 3, writer="test")
+
+                self.assertTrue(unstuck._is_in_enclosed_pit(bb, 0, 81, 0))
+                res = unstuck.update(bb)
+                self.assertEqual(res, Status.RUNNING)
+                self.assertIn(bb.last_action_outcome, ("unstuck_l3_vertical:dig", "unstuck_l3_pit_staircase_dig"))
+            finally:
+                client.close()
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
