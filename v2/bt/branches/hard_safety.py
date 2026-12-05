@@ -105,6 +105,9 @@ class HardSafetyBranch(Node):
         threat_exit_radius: Optional[float] = None,
         threat_dwell_seconds: float = 2.5,
         low_oxygen_threshold: int = 10,
+        enable_mob_relog: bool = False,
+        mob_relog_cooldown_seconds: float = 45.0,
+        mob_relog_pause_seconds: float = 1.5,
     ) -> None:
         super().__init__("HardSafetyBranch")
         self.gateway = gateway
@@ -117,6 +120,10 @@ class HardSafetyBranch(Node):
         )
         self.threat_dwell_seconds = max(0.0, float(threat_dwell_seconds))
         self.low_oxygen_threshold = int(low_oxygen_threshold)
+        self.enable_mob_relog = bool(enable_mob_relog)
+        self.mob_relog_cooldown_seconds = max(0.0, float(mob_relog_cooldown_seconds))
+        self.mob_relog_pause_seconds = max(0.0, float(mob_relog_pause_seconds))
+        self._mob_relog_cooldown_until: float = 0.0
         self._swimmer = SurfaceSwimExecutor(gateway.client, journal)
         self._last_dry_footing: Optional[Tuple[str, Coord3, float]] = None
         self._douse_cooldown_until: float = 0.0
@@ -533,13 +540,11 @@ class HardSafetyBranch(Node):
         normal_avail.sort(reverse=True)
         best_normal = normal_avail[0][2] if normal_avail else None
 
-        if bb.food < 18 and best_normal is not None:
-            if has_gapple and (bb.health <= 6.0 or recent_burst_damage):
-                return gapple_name
-            return best_normal
-        if has_gapple:
+        if not (bb.food < 18 and best_normal is not None):
+            return gapple_name if has_gapple else None
+        if has_gapple and (bb.health <= 6.0 or recent_burst_damage):
             return gapple_name
-        return None
+        return best_normal
 
     def _is_safe_eating_window(self, bb: Blackboard, closest_dist: float) -> bool:
         if bool(bb.get("in_sealed_burrow", False)) or closest_dist >= 5.5:
@@ -549,6 +554,72 @@ class HardSafetyBranch(Node):
             for d_ent, ent in self._last_all_near
             if d_ent < 5.5
         )
+
+    def _try_mob_relog_escape(
+        self,
+        bb: Blackboard,
+        threat: Dict[str, Any],
+        tname: str,
+        d: float,
+        now_mono: float,
+        occluded: bool,
+        recently_hurt: bool,
+    ) -> Optional[Status]:
+        """Disconnect briefly and reconnect to despawn/reset dangerous hostile mobs."""
+        if (
+            not self.enable_mob_relog
+            or now_mono < self._mob_relog_cooldown_until
+            or bool(bb.get("in_sealed_burrow", False))
+            or (occluded and not recently_hurt)
+            or d > 8.0
+        ):
+            return None
+        pack_near = sum(1 for td, _ in self._last_all_near if td <= 8.0) >= 2
+        weaponless = not self._has_melee_weapon(bb.inventory_counts)
+        in_danger = (
+            bb.health <= 8.0
+            or (tname == "creeper" and d <= 5.5 and bb.health <= 14.0)
+            or (bb.health <= 12.0 and pack_near)
+            or (weaponless and d <= 6.0 and bb.health <= 14.0)
+        )
+        if not in_danger:
+            return None
+
+        self._mob_relog_cooldown_until = now_mono + self.mob_relog_cooldown_seconds
+        self._shield_raised = False
+        self._evasion_active = False
+        self._retreat_path_fails.clear()
+        self._retreat_blocked_eid = None
+        bb.set("threat_hysteresis_active", False, writer=self.name)
+
+        try:
+            self.gateway.client.disconnect()
+        except APIError:
+            pass
+        if self.mob_relog_pause_seconds > 0:
+            time.sleep(self.mob_relog_pause_seconds)
+        try:
+            self.gateway.client.connect()
+        except APIError as err:
+            if err.code in {"not_connected", "invalid_token", "no_session"}:
+                self.gateway.client.login(max_wait_seconds=15.0)
+            else:
+                raise
+        if self.mob_relog_pause_seconds > 0:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                try:
+                    self.gateway.client.get_status()
+                    break
+                except APIError as err:
+                    if err.code in {"not_ready", "not_connected"}:
+                        time.sleep(0.5)
+                        continue
+                    break
+
+        bb.last_action_outcome = f"safety_mob_relog:{tname}"
+        bb.log_event(self.name, "mob_relog_escape", f"mob={tname} d={d:.1f} hp={bb.health:.1f}")
+        return Status.RUNNING
 
     def _try_exempt_walled_threat(
         self,
@@ -2075,6 +2146,10 @@ class HardSafetyBranch(Node):
                 if not ok:
                     self._eat_cooldown_until = now_mono + 3.0
                 return status_ret
+
+        relog_res = self._try_mob_relog_escape(bb, threat, tname, d, now_mono, occluded, recently_hurt)
+        if relog_res is not None:
+            return relog_res
 
         # Dead-end / clear-LOS fallback when previous retreat was blocked with path_not_found
         has_weapon = self._has_melee_weapon(bb.inventory_counts)

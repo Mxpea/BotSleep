@@ -508,14 +508,21 @@ class CompetitionScheduler:
         out = [row[3] for row in scored]
 
         # Survival-in-competition injections: active corpse drop #1, low-food daytime hunt
-        if bb.food <= 12 and bb.dimension == "overworld" and 0 <= tod < 12000:
-            total_food = sum(inv.get(k, 0) for k in FOOD_ITEMS)
-            if total_food < 2 and any((signals & PASSIVE_ANIMALS)):
-                # Only suggest when no higher urgent task
-                pass
-
         if corpse_cand is not None:
             out = [corpse_cand] + out
+        if (
+            bb.dimension == "overworld"
+            and 0 <= tod < 12000
+            and bb.pos[1] >= 54.0
+            and (bb.food <= 12 or (bb.health <= 10.0 and bb.food < 18))
+        ):
+            total_food = sum(inv.get(k, 0) for k in FOOD_ITEMS if k != "rotten_flesh")
+            if total_food < 2 and any((signals & PASSIVE_ANIMALS)):
+                food_cand = HorizonCandidate("hunt_food", "food", 4, 4, "FOOD_HUNT")
+                if corpse_cand is not None:
+                    out = [out[0], food_cand] + out[1:]
+                else:
+                    out = [food_cand] + out
         choices = apply_steering_candidates(
             out,
             bb,

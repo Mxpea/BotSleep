@@ -624,9 +624,38 @@ class ReturnToSurfaceTask(Task):
         if bb.dimension != "overworld":
             return True
         fx, fy, fz = block_coord(bb.pos)
-        if fy >= self.target_y:
+        if self.target_y < 62 and fy >= self.target_y:
             return True
         sky_col = [(fx, fy + dy, fz) for dy in range(2, 12)]
+        if fy >= self.target_y:
+            lat_checks = [
+                (fx + dx, fy + dy, fz + dz)
+                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                for dy in (1, 2)
+            ]
+            fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, sky_col + lat_checks, max_age=3.0)
+            all_clear = all(
+                (ent := fetched.get(c)) is not None and is_non_underground_overhead(ent.name)
+                for c in sky_col
+            )
+            if not all_clear:
+                if any(
+                    (ent := fetched.get(c)) is not None and is_non_underground_overhead(ent.name)
+                    for c in sky_col
+                ):
+                    return False
+                return True
+            # Avoid stopping inside a 1x1 skylight hole or 1-wide staircase trench beneath crust walls.
+            open_sides = sum(
+                1
+                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                if all(
+                    (ne := fetched.get((fx + dx, fy + dy, fz + dz))) is not None
+                    and is_non_underground_overhead(ne.name)
+                    for dy in (1, 2)
+                )
+            )
+            return open_sides >= 3
         fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, sky_col, max_age=3.0)
         return all(
             (ent := fetched.get(c)) is not None and ent.name in (AIR_BLOCKS | LEAF_BLOCKS)
@@ -1212,7 +1241,8 @@ class ReturnToSurfaceTask(Task):
         return "RUNNING" if bb.writes_this_tick else None
 
     def on_tick(self, bb: Blackboard) -> str:
-        height = min(block_coord(bb.pos)[1], self.target_y)
+        fy_now = block_coord(bb.pos)[1]
+        height = fy_now if self.target_y >= 62 else min(fy_now, self.target_y)
         if bb.dimension == "overworld" and block_coord(bb.pos)[1] >= 58 and bb.get("underground_unstuck_escape_needed"):
             bb.set("underground_unstuck_escape_needed", False, writer=self.name)
         if bb.dimension == "overworld" and bb.status.get("on_ground") and bb.health > 0:

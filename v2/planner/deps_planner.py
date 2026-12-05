@@ -290,6 +290,14 @@ class DepsPlanner:
                 fb_task, fb_res = self.compiler.compile_tool_call("run_goal", run_args, bb)
                 if fb_task is not None:
                     return fb_task, {**fb_res, "auto_selected_from": reason}
+            if cand.goal == "hunt_food":
+                fb_task, fb_res = self.compiler.compile_tool_call(
+                    "run_goal",
+                    {"goal": "hunt_food", "item": "food", "count": cand.count},
+                    bb,
+                )
+                if fb_task is not None:
+                    return fb_task, {**fb_res, "auto_selected_from": reason}
             if cand.goal != "select_task" or (exclude_task_id and cand.item == exclude_task_id):
                 continue
             fb_task, fb_res = self.compiler.compile_tool_call("select_task", {"task_id": cand.item}, bb)
@@ -299,6 +307,14 @@ class DepsPlanner:
         exclude = {exclude_task_id} if exclude_task_id else None
         if self.compiler.release_eligible_deferred(bb, exclude=exclude) is not None:
             for cand in self.horizon.select_top(bb, limit=5):
+                if cand.goal == "hunt_food":
+                    fb_task, fb_res = self.compiler.compile_tool_call(
+                        "run_goal",
+                        {"goal": "hunt_food", "item": "food", "count": cand.count},
+                        bb,
+                    )
+                    if fb_task is not None:
+                        return fb_task, {**fb_res, "auto_selected_from": reason}
                 if cand.goal != "select_task" or (exclude_task_id and cand.item == exclude_task_id):
                     continue
                 fb_task, fb_res = self.compiler.compile_tool_call("select_task", {"task_id": cand.item}, bb)

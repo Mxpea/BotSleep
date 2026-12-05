@@ -32,6 +32,7 @@ from v2.tasks import TaskCatalogue
 from v2.tasks.competition import CompetitionManager
 from v2.tasks.competition.graph import get_advancement_spec
 from v2.tasks.corpse import NearbyDeathDropBranch
+from v2.tasks.food import EmergencyFoodBranch
 
 
 _FLUID_TASK_SUPPLIES = {
@@ -409,7 +410,9 @@ def run_v2_session(
                 journal,
                 mode=mode,
                 death_drop_branch=NearbyDeathDropBranch(ctx, catalogue) if comp_mgr is not None else None,
+                food_branch=EmergencyFoodBranch(ctx) if mode != "sleep" else None,
                 threat_radius=surv_cfg["threat_radius"],
+                enable_mob_relog=(mode != "sleep"),
                 food_threshold=surv_cfg["food_threshold"],
                 enable_auto_sleep=not surv_cfg.get("disable_sleep", False),
                 sleep_radius=sleep_cfg["radius"],
@@ -494,7 +497,7 @@ def run_v2_session(
                     transient_tick_errors = 0
                 except APIError as err:
                     if (
-                        (err.code in {"not_ready", "wrong_server", "dead", "backend_unavailable", "request_timeout"}
+                        (err.code in {"not_ready", "wrong_server", "dead", "backend_unavailable", "request_timeout", "network_error"}
                          or (err.code == "invalid_json" and err.details.get("read_only") is True))
                         and err.details.get("action_state") != "unknown"
                         and not once

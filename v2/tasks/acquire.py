@@ -999,7 +999,9 @@ class AcquireItemTask(Task):
         surface_y = nearby_surface_height(bb, self.ctx.gateway) if liquid_name == "water" else 62
         if liquid_name == "water" and self._water_exit_surface_y is not None:
             surface_y = max(surface_y, self._water_exit_surface_y)
-        underground_water = liquid_name == "water" and is_underground(bb, self.ctx.gateway, min_surface_y=surface_y)
+        underground_water = liquid_name == "water" and is_underground(
+            bb, self.ctx.gateway, min_surface_y=max(surface_y + 1, 64)
+        )
         rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
             [liquid_name],
