@@ -55,8 +55,9 @@ class LoopWatchdogNode(Node):
         px, py, pz = bb.pos
         cur_pos = (px, py, pz)
         inv_sig = tuple(sorted((k, int(v)) for k, v in bb.inventory_counts.items() if v > 0))
+        quant = 4.0 if bb.last_action_outcome.startswith("nav:progressed:") else 1.0
         sig = (
-            math.floor(px), math.floor(py), math.floor(pz),
+            math.floor(px * quant), math.floor(py * quant), math.floor(pz * quant),
             bb.active_goal_name, bb.last_action_outcome, inv_sig, bb.writes_this_tick > 0,
         )
         level = bb.get("active_mining_level")
@@ -179,10 +180,16 @@ class LoopWatchdogNode(Node):
             bb.active_goal_name
             and not waiting_in_shelter
             and bb.last_action_outcome not in {"smelt_waiting_furnace", "nether_portal_waiting"}
+            and not bb.last_action_outcome.startswith("window/view:ok@")
             and not (in_water and bb.last_action_outcome == "nav:progressed:control")
         ):
             repeats = sum(1 for s in self._signatures if s == sig)
-            if repeats >= self.max_repeats:
+            req_repeats = (
+                min(self.window, max(self.max_repeats + 3, 9))
+                if bb.last_action_outcome.startswith("window/act:ok@")
+                else self.max_repeats
+            )
+            if repeats >= req_repeats:
                 self.stalled = True
                 self.stall_signature = f"{bb.active_goal_name}@{sig[:3]}:{bb.last_action_outcome}"
                 bb.set("watchdog_stalled", True, writer=self.name)

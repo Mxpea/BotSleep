@@ -110,6 +110,7 @@ class EnterNetherTask(Task):
         self._lava_cave_stalls: int = 0
         self._lava_cave_last_pos: Optional[Tuple[float, float, float]] = None
         self._lava_cave_entry_reached: bool = False
+        self._place_occupied_retries: int = 0
 
     def is_finished(self, bb: Blackboard) -> bool:
         return bb.dimension == "the_nether"
@@ -254,12 +255,12 @@ class EnterNetherTask(Task):
     def _find_solid_floor_air_spot(self, bb: Blackboard, anchor: Coord3) -> Optional[Coord3]:
         ax, ay, az = anchor
         reserved = set(self._frame_cells(anchor)) | set(self._interior_cells(anchor)) | set(self._work_stair_cells(anchor))
-        ground_y = ay - 1
         candidates = [
-            (ax + dx, ground_y, az + dz)
-            for dx in (-3, -2, -1, 0, 1, 2, 3)
-            for dz in (3, 2, -2, -3)
-            if (ax + dx, ground_y, az + dz) not in reserved
+            (ax + dx, gy, az + dz)
+            for gy in (ay - 1, ay - 2, ay)
+            for dx in (-4, -3, -2, -1, 0, 1, 2, 3, 4)
+            for dz in (3, 2, -2, -3, 4, -4)
+            if (ax + dx, gy, az + dz) not in reserved
         ]
         probe: List[Coord3] = []
         for c in candidates:
@@ -307,14 +308,16 @@ class EnterNetherTask(Task):
             bottom = fetched.get((px, py - 1, pz))
             if ent is None or top is None or bottom is None:
                 continue
-            if top.name not in AIR_BLOCKS:
-                continue
             if bottom.name in NON_SOLID_BLOCKS or bottom.name in HAZARD_BLOCKS:
                 continue
             sides = [fetched.get((px + 1, py, pz)), fetched.get((px - 1, py, pz)), fetched.get((px, py, pz + 1)), fetched.get((px, py, pz - 1))]
             if any(s is None or s.name in NON_SOLID_BLOCKS or s.name in HAZARD_BLOCKS for s in sides):
                 continue
-            if ent.name in AIR_BLOCKS:
+            if top.name not in AIR_BLOCKS:
+                if top.name not in HAZARD_BLOCKS | {"obsidian", "bedrock"} and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, (px, py + 1, pz), "dig"):
+                    return ("DIG", (px, py + 1, pz))
+                continue
+            if ent.name in AIR_BLOCKS or (ent.name == "water" and str(ent.properties.get("level", "0")) == "0"):
                 return ("READY", c)
             if ent.name not in HAZARD_BLOCKS | {"obsidian", "bedrock"} and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, c, "dig"):
                 return ("DIG", c)
@@ -1025,7 +1028,21 @@ class EnterNetherTask(Task):
             bb.last_failure_reason = "place:no_support_precheck"
             return "FAILED_LOCAL"
         out = self._place.place_at(bb, item, cell)
-        return "RUNNING" if out.status in {"OK", "PROGRESSED"} else out.status
+        if out.status in {"OK", "PROGRESSED"}:
+            self._place_occupied_retries = 0
+            return "RUNNING"
+        if out.status == "FAILED_LOCAL" and out.reason in {"occupied", "timeout"}:
+            cur = self.ctx.gateway.get_block(bb.dimension, cell, max_age=0.5)
+            if cur is not None and cur.name not in NON_SOLID_BLOCKS:
+                self._place_occupied_retries = 0
+                return "RUNNING"
+            retries = int(getattr(self, "_place_occupied_retries", 0)) + 1
+            self._place_occupied_retries = retries
+            if retries <= 3:
+                step_out = self._nav.step_to(bb, (anchor[0] + 0.5, float(anchor[1] - 1), anchor[2] + 2.5), tolerance=0.5)
+                if step_out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                    return "RUNNING"
+        return out.status
 
     def _place_cobble_safe(self, bb: Blackboard, anchor: Coord3, cell: Coord3) -> str:
         return self._place_block_safe(bb, anchor, cell, allow_dirt=False)
@@ -1564,5 +1581,6 @@ class EnterNetherTask(Task):
         self._lava_cave_stalls = 0
         self._lava_cave_last_pos = None
         self._lava_cave_entry_reached = False
+        self._place_occupied_retries = 0
         bb.set("protected_cells", None, writer=self.name)
         super().stop(bb)

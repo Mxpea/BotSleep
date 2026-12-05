@@ -277,6 +277,12 @@ class CompetitionScheduler:
             spec = ADVANCEMENT_GRAPH.get(aid)
             if spec is not None and "nether" in spec.capabilities_req and bb.dimension != "the_nether":
                 continue
+            if (
+                aid == "minecraft:story/form_obsidian"
+                and not _has_pickaxe_tier(inv, "diamond_pickaxe")
+                and inv.get("obsidian", 0) < 1
+            ):
+                continue
 
             # Compute 24m opportunistic trigger early so ultra-rare entity tasks can be skipped when unseen
             is_opp = False
@@ -379,7 +385,10 @@ class CompetitionScheduler:
                 and not has_armor_or_shield
                 and aid in _SURFACE_COMBAT_ADVANCEMENTS
             ):
-                combat_hp_mult = 0.15
+                has_weapon = any(qty > 0 and it.endswith(("_sword", "_axe")) for it, qty in inv.items())
+                if target == "sniper_duel" and not has_weapon and inv.get("bow", 0) == 0 and inv.get("string", 0) < 3:
+                    continue
+                combat_hp_mult = 0.02 if not has_weapon else 0.15
                 opp_mult = 1.0
 
             # 3) UnlockSynergy fanout (prioritize T0/T1 unlockers naturally)

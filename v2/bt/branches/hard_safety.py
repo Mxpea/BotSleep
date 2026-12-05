@@ -1204,8 +1204,8 @@ class HardSafetyBranch(Node):
             return None
         fx, fy, fz = block_coord(bb.pos)
         origin = (fx, fy, fz)
-        valid_here, slope_sides_only = self._inspect_burrow_column(bb, origin, needs_soil=True)
-        if valid_here or not slope_sides_only:
+        valid_here, _ = self._inspect_burrow_column(bb, origin, needs_soil=True)
+        if valid_here:
             return None
 
         coords = [
@@ -1888,7 +1888,7 @@ class HardSafetyBranch(Node):
             recent_death = self._recent_nearby_deaths(bb, now_mono, window_s=300.0, max_dist=64.0) >= 1
             death_spiral = self._recent_nearby_deaths(bb, now_mono, window_s=120.0, max_dist=48.0) >= 2
             night_near = (
-                self._collect_actionable_threats(bb, 18.0, recently_hurt=recently_hurt)
+                self._collect_actionable_threats(bb, 22.0 if (unarmed_unshielded and unarmored_unshielded) else 18.0, recently_hurt=recently_hurt)
                 if (fy >= 58 and (unarmed_unshielded or death_spiral))
                 else self._last_all_near
             )
@@ -1908,7 +1908,7 @@ class HardSafetyBranch(Node):
                     or (
                         (unarmed_unshielded or death_spiral or (not bb.active_goal_name and unarmored_unshielded))
                         and bool(unoccluded_night_near)
-                        and (bb.health <= 16.0 or any(4.5 <= dist <= 14.0 for dist, _ in unoccluded_night_near))
+                        and (bb.health <= 16.0 or any(4.5 <= dist <= 18.0 for dist, _ in unoccluded_night_near))
                     )
                 )
             )
@@ -1988,11 +1988,14 @@ class HardSafetyBranch(Node):
         # Dead-end / clear-LOS fallback when previous retreat was blocked with path_not_found
         has_weapon = self._has_melee_weapon(bb.inventory_counts)
         if self._retreat_blocked_eid == eid and (not occluded or recently_hurt):
-            if tname != "creeper" and ((d <= 3.5 and has_weapon) or d <= 2.5):
-                return self._strike_with_best_weapon(bb, threat, tname, max_hits=2 if has_weapon else 1)
+            if has_weapon and tname != "creeper" and d <= 3.5:
+                return self._strike_with_best_weapon(bb, threat, tname, max_hits=2)
             burrow_res = self._step_emergency_burrow(bb)
             if burrow_res is not None:
                 return burrow_res
+            if tname != "creeper" and d <= 2.5 and (not is_night or block_coord(bb.pos)[1] < 58 or now_mono >= self._knockback_after):
+                self._knockback_after = now_mono + 3.0
+                return self._strike_with_best_weapon(bb, threat, tname, max_hits=1)
 
         # Raise shield via posture(shield=True) against ranged mobs, creepers, or low-HP melee threats BEFORE lunging in
         wants_shield = (tname in RANGED_MOBS or tname == "creeper" or bb.health < 12.0) and self._has_shield(bb)
@@ -2024,11 +2027,14 @@ class HardSafetyBranch(Node):
         else:
             rx, ry, rz, found_path = retreat_target
         if not found_path and (not occluded or recently_hurt):
-            if tname != "creeper" and ((d <= 3.5 and has_weapon) or d <= 2.5):
-                return self._strike_with_best_weapon(bb, threat, tname, max_hits=2 if has_weapon else 1)
+            if has_weapon and tname != "creeper" and d <= 3.5:
+                return self._strike_with_best_weapon(bb, threat, tname, max_hits=2)
             burrow_res = self._step_emergency_burrow(bb)
             if burrow_res is not None:
                 return burrow_res
+            if tname != "creeper" and d <= 2.5 and (not is_night or block_coord(bb.pos)[1] < 58 or now_mono >= self._knockback_after):
+                self._knockback_after = now_mono + 3.0
+                return self._strike_with_best_weapon(bb, threat, tname, max_hits=1)
 
         if bool(st.get("in_water") or st.get("submerged")):
             if eid >= 0 and self._swim_retreat_stalls.get(eid, 0) >= 2:

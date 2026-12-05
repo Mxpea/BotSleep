@@ -271,15 +271,26 @@ class DepsPlanner:
             or bb.get("pending_frozen")
         ):
             return None, None
-        top = self.horizon.select_top(bb, limit=1)
-        if not top:
+        cands = self.horizon.select_top(bb, limit=5)
+        if not cands:
             exclude = {exclude_task_id} if exclude_task_id else None
             if self.compiler.release_eligible_deferred(bb, exclude=exclude) is not None:
-                top = self.horizon.select_top(bb, limit=1)
-        if top and top[0].goal == "select_task":
-            fb_task, fb_res = self.compiler.compile_tool_call("select_task", {"task_id": top[0].item}, bb)
+                cands = self.horizon.select_top(bb, limit=5)
+        for cand in cands:
+            if cand.goal != "select_task" or (exclude_task_id and cand.item == exclude_task_id):
+                continue
+            fb_task, fb_res = self.compiler.compile_tool_call("select_task", {"task_id": cand.item}, bb)
             if fb_task is not None:
                 return fb_task, {**fb_res, "auto_selected_from": reason}
+        # If every visible candidate was excluded or compiler-gated, release an eligible deferred entry and retry.
+        exclude = {exclude_task_id} if exclude_task_id else None
+        if self.compiler.release_eligible_deferred(bb, exclude=exclude) is not None:
+            for cand in self.horizon.select_top(bb, limit=5):
+                if cand.goal != "select_task" or (exclude_task_id and cand.item == exclude_task_id):
+                    continue
+                fb_task, fb_res = self.compiler.compile_tool_call("select_task", {"task_id": cand.item}, bb)
+                if fb_task is not None:
+                    return fb_task, {**fb_res, "auto_selected_from": reason}
         return None, None
 
     def apply_llm_response(self, resp: LLMResponse, bb: Blackboard) -> Tuple[Optional[Any], Dict[str, Any], LLMResponse]:
@@ -299,9 +310,18 @@ class DepsPlanner:
 
         tc = resp.tool_calls[0]
         task, res = self.compiler.compile_tool_call(tc.name, tc.arguments, bb)
-        if task is None and (tc.name == "update_progress" or res.get("error") == "task_deferred"):
-            reason = "idle_update_progress" if tc.name == "update_progress" else "task_deferred"
-            excl = str(tc.arguments.get("task_id", "") or "") or None if res.get("error") == "task_deferred" else None
+        err_code = str(res.get("error") or "")
+        _IDLE_FALLBACK_ERRORS = {
+            "task_deferred",
+            "requires_diamond_pickaxe",
+            "requires_nether_dimension",
+            "already_completed",
+            "no_executable_route",
+            "ineligible_or_unknown_task",
+        }
+        if task is None and (tc.name == "update_progress" or err_code in _IDLE_FALLBACK_ERRORS):
+            reason = "idle_update_progress" if tc.name == "update_progress" else err_code
+            excl = str(tc.arguments.get("task_id", "") or "") or None if tc.name == "select_task" else None
             fb_task, fb_res = self._competition_idle_fallback(bb, reason, exclude_task_id=excl)
             if fb_task is not None and fb_res is not None:
                 task, res = fb_task, fb_res
@@ -509,7 +529,7 @@ class AsyncLLMReplanNode(Node):
                 cooldowns[failed_goal] = now + cd_sec
                 bb.set("failed_goal_cooldowns", cooldowns, writer=self.name)
 
-        break_cd = bool(bb.get("force_replan_break_cooldown")) or fail_reason == "unstuck_l4_exhausted"
+        break_cd = bool(bb.get("force_replan_break_cooldown"))
 
         # 2.5) Water cooldown lock & wet-flicker hysteresis: never spam LLM replans until dry footing stabilizes
         in_water = bool(bb.status.get("in_water") or bb.status.get("submerged"))
