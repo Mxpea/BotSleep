@@ -638,9 +638,10 @@ class PhysicalUnstuckBranch(Node):
             self._l4_consecutive_fails = 0
             self._l4_last_pos = None
             has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
-            if bb.dimension == "overworld" and block_coord(bb.pos)[1] < 54 and not has_pick:
+            if bb.dimension == "overworld" and block_coord(bb.pos)[1] < 54:
                 self._l4_bearing_idx = (self._l4_bearing_idx + 1) % len(_RELOCATE_BEARINGS)
-                bb.set("underground_unstuck_escape_needed", True, writer=self.name)
+                if not has_pick:
+                    bb.set("underground_unstuck_escape_needed", True, writer=self.name)
             bb.set("force_replan_break_cooldown", True, writer=self.name)
             if bb.active_goal_name:
                 bb.set("last_failed_goal_name", bb.active_goal_name, writer=self.name)
