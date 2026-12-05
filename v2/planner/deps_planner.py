@@ -402,6 +402,11 @@ class AsyncLLMReplanNode(Node):
         self._failed_goal_pos: Optional[Tuple[float, float, float]] = None
         self._failed_goal_inv: Optional[Tuple[Tuple[str, int], ...]] = None
         self._cooldown_unstuck_until: float = 0.0
+        self._same_pos_l4_streak: int = 0
+        self._same_pos_l4_pos: Optional[Tuple[float, float, float]] = None
+        self._mine_blocked_streak: int = 0
+        self._mine_blocked_pos: Optional[Tuple[float, float, float]] = None
+        self._awaiting_l4_or_mine_attempt: bool = False
 
     def bump_context_version(self) -> None:
         self._context_version += 1
@@ -460,6 +465,7 @@ class AsyncLLMReplanNode(Node):
                 self._record_completed_replan(bb)
                 bb.set("last_plan_result", res, writer=self.name)
                 if task is not None:
+                    self._awaiting_l4_or_mine_attempt = False
                     self.goal_mount.mount(task, bb)
                     bb.last_failure_reason = ""
                     return Status.SUCCESS
@@ -471,6 +477,7 @@ class AsyncLLMReplanNode(Node):
                 self._record_completed_replan(bb)
                 bb.set("last_plan_result", res, writer=self.name)
                 if task is not None:
+                    self._awaiting_l4_or_mine_attempt = False
                     self.goal_mount.mount(task, bb)
                     bb.last_failure_reason = ""
                     return Status.SUCCESS
@@ -529,7 +536,49 @@ class AsyncLLMReplanNode(Node):
                 cooldowns[failed_goal] = now + cd_sec
                 bb.set("failed_goal_cooldowns", cooldowns, writer=self.name)
 
-        break_cd = bool(bb.get("force_replan_break_cooldown"))
+        if fail_reason not in {"unstuck_l4_exhausted", "mine:all_directions_blocked"}:
+            self._awaiting_l4_or_mine_attempt = False
+
+        if self._same_pos_l4_pos is not None and dist3(bb.pos, self._same_pos_l4_pos) > 3.0:
+            self._same_pos_l4_streak = 0
+            self._same_pos_l4_pos = None
+            self._awaiting_l4_or_mine_attempt = False
+        if self._mine_blocked_pos is not None and dist3(bb.pos, self._mine_blocked_pos) > 3.0:
+            self._mine_blocked_streak = 0
+            self._mine_blocked_pos = None
+            self._awaiting_l4_or_mine_attempt = False
+
+        entered_repeat_cooldown = False
+        if not self._awaiting_l4_or_mine_attempt:
+            if fail_reason == "unstuck_l4_exhausted":
+                if self._same_pos_l4_pos is not None and dist3(bb.pos, self._same_pos_l4_pos) <= 3.0:
+                    self._same_pos_l4_streak += 1
+                else:
+                    self._same_pos_l4_streak = 1
+                    self._same_pos_l4_pos = bb.pos
+                self._awaiting_l4_or_mine_attempt = True
+                if self._same_pos_l4_streak >= 2:
+                    self._same_pos_cooldown_until = max(self._same_pos_cooldown_until, now + 20.0)
+                    entered_repeat_cooldown = True
+            elif fail_reason == "mine:all_directions_blocked":
+                if self._mine_blocked_pos is not None and dist3(bb.pos, self._mine_blocked_pos) <= 3.0:
+                    self._mine_blocked_streak += 1
+                else:
+                    self._mine_blocked_streak = 1
+                    self._mine_blocked_pos = bb.pos
+                self._awaiting_l4_or_mine_attempt = True
+                if self._mine_blocked_streak >= 2:
+                    self._same_pos_cooldown_until = max(self._same_pos_cooldown_until, now + 20.0)
+                    entered_repeat_cooldown = True
+
+        # Preserve single-use force_replan_break_cooldown (never permanently break on stale unstuck_l4_exhausted),
+        # while suppressing repeat-storm breaks on consecutive same-spot L4 / mine-blocked stalls.
+        repeat_cd_active = (
+            entered_repeat_cooldown
+            or (fail_reason == "unstuck_l4_exhausted" and self._same_pos_l4_streak >= 2)
+            or (fail_reason == "mine:all_directions_blocked" and self._mine_blocked_streak >= 2)
+        )
+        break_cd = False if repeat_cd_active else bool(bb.get("force_replan_break_cooldown"))
 
         # 2.5) Water cooldown lock & wet-flicker hysteresis: never spam LLM replans until dry footing stabilizes
         in_water = bool(bb.status.get("in_water") or bb.status.get("submerged"))
@@ -584,19 +633,29 @@ class AsyncLLMReplanNode(Node):
             in_same_pos_cooldown = False
         else:
             in_same_pos_cooldown = was_same_pos_cooldown
+        has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
         if (
             bb.dimension == "overworld"
             and bb.pos[1] < 54.0
             and not bb.active_goal_name
-            and not any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
             and (
-                bb.get("underground_unstuck_escape_needed")
-                or (was_same_pos_cooldown and fail_reason in {"surface_escape:no_pickaxe", "unstuck_l4_exhausted"})
+                (
+                    not has_pick
+                    and (
+                        bb.get("underground_unstuck_escape_needed")
+                        or ((in_same_pos_cooldown or was_same_pos_cooldown) and fail_reason in {"surface_escape:no_pickaxe", "unstuck_l4_exhausted"})
+                    )
+                )
+                or (fail_reason == "mine:all_directions_blocked" and self._mine_blocked_streak >= 2)
+                or (fail_reason == "unstuck_l4_exhausted" and self._same_pos_l4_streak >= 3)
             )
         ):
             from v2.tasks.surface import ReturnToSurfaceTask
 
             bb.set("underground_unstuck_escape_needed", False, writer=self.name)
+            self._mine_blocked_streak = 0
+            self._same_pos_l4_streak = 0
+            self._awaiting_l4_or_mine_attempt = False
             escape_task = ReturnToSurfaceTask(self.planner.compiler.ctx, catalogue=self.planner.compiler.catalogue)
             self.goal_mount.mount(escape_task, bb)
             bb.set("last_plan_result", {"ok": True, "mounted": "return_to_surface", "auto_escape": True}, writer=self.name)
@@ -617,7 +676,12 @@ class AsyncLLMReplanNode(Node):
             return Status.RUNNING
 
         if in_same_pos_cooldown:
-            if not bb.get("mining_heading_review") and self._same_pos_replan_streak >= 2 and not bb.get("unstuck_needed") and now >= self._cooldown_unstuck_until:
+            should_unstuck = (
+                self._same_pos_replan_streak >= 2
+                or self._mine_blocked_streak >= 2
+                or self._same_pos_l4_streak >= 2
+            )
+            if not bb.get("mining_heading_review") and should_unstuck and not bb.get("unstuck_needed") and now >= self._cooldown_unstuck_until:
                 self._cooldown_unstuck_until = now + 8.0
                 bb.set("unstuck_needed", True, writer=self.name)
                 bb.set("unstuck_level", min(4, max(1, int(bb.get("unstuck_level", 0) or 0) + 1)), writer=self.name)
@@ -629,6 +693,7 @@ class AsyncLLMReplanNode(Node):
         job_id = uuid.uuid4().hex[:8]
         ctx_ver = self._context_version
         if self.worker.submit(job_id, ctx_ver, lambda m=messages, t=tools, b=brain: b.chat(m, tools=t)):
+            self._awaiting_l4_or_mine_attempt = False
             if (
                 self._last_submit_pos is not None
                 and dist3(cur_pos, self._last_submit_pos) <= 2.5
