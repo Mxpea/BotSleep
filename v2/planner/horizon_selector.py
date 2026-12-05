@@ -283,7 +283,17 @@ class HorizonSelector:
                 fresh.append(HorizonCandidate("explore", "surface", 1, 3, "COOLDOWN_EXPLORE"))
             rest = fresh + cooled
 
-        return (corpse_pinned + portal_pinned + rest)[:limit]
+        from v2.planner.steering import apply_steering_candidates
+
+        ordered = corpse_pinned + portal_pinned + rest
+        return apply_steering_candidates(
+            ordered,
+            bb,
+            horizon_cls=HorizonCandidate,
+            catalogue=self.catalogue,
+            competition=self.competition,
+            limit=limit,
+        )
 
     def format_top(self, bb: Blackboard, *, limit: int = 5) -> str:
         top = self.select_top(bb, limit=limit)

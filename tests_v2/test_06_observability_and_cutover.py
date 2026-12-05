@@ -93,6 +93,124 @@ class TestObservabilityAndCutover(unittest.TestCase):
             # Bot actually progressed in survival (mined oak_log / crafted planks!)
             self.assertGreater(len(sim.write_calls), 0)
 
+    def test_monitor_remote_control_queue_auth_and_telemetry_cli(self) -> None:
+        from scripts import telemetry_ctl
+
+        mon = MonitorServer(host="127.0.0.1", port=0, control_token="sec-tok").start()
+        try:
+            r_unauth = requests.post(f"{mon.address}/api/control", json={"op": "pause"}, timeout=5)
+            self.assertEqual(r_unauth.status_code, 403)
+
+            rc = telemetry_ctl.main([
+                "--url", mon.address,
+                "--token", "sec-tok",
+                "recommend", "minecraft:story/form_obsidian",
+                "--note", "stay underground",
+                "--forbid-surface",
+            ])
+            self.assertEqual(rc, 0)
+            cmds = mon.drain_commands()
+            self.assertEqual(len(cmds), 1)
+            self.assertEqual(cmds[0]["op"], "recommend")
+            self.assertEqual(cmds[0]["item"], "minecraft:story/form_obsidian")
+            self.assertTrue(cmds[0]["forbid_surface_return"])
+
+            mon.record_command_result(cmds[0]["cmd_id"], {"ok": True, "op": "recommend"})
+            r_cand = requests.get(f"{mon.address}/api/candidates", timeout=5)
+            self.assertEqual(r_cand.status_code, 200)
+            snap = mon.snapshot()
+            self.assertEqual(snap["control"]["last_results"][0]["cmd_id"], cmds[0]["cmd_id"])
+        finally:
+            mon.stop()
+
+    def test_operator_steering_pins_candidate_injects_prompt_and_forces_goal(self) -> None:
+        from contextlib import ExitStack
+        from v2.gateway import VirtualWorldGateway
+        from v2.kernel import PendingTransactionJournal, UnifiedWorldDB
+        from v2.planner.deps_planner import ActiveGoalMount, DepsPlanner
+        from v2.planner.horizon_selector import HorizonSelector
+        from v2.planner.intent_compiler import IntentCompiler
+        from v2.planner.steering import apply_control_command, get_steering
+        from v2.primitives.base import PrimitiveContext
+        from v2.tasks import TaskCatalogue
+        from v2.tasks.competition.manager import CompetitionManager
+        from v2.tasks.mining import MineResourceTask
+
+        sim = scenario_full_nether_speedrun()
+        sim.give("diamond_pickaxe", 1)
+        sim.give("bucket", 1)
+        with ExitStack() as stack:
+            srv = stack.enter_context(VirtualMcHttpServer(sim))
+            td = stack.enter_context(tempfile.TemporaryDirectory())
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "SteerBot", "w_steer")
+            client = MinecraftAgentClient(srv.base_url, "SteerBot", "pw")
+            stack.callback(db.close)
+            stack.callback(client.close)
+            client.login(max_wait_seconds=5.0)
+            gw = VirtualWorldGateway(client, db=db)
+            journal = PendingTransactionJournal(db)
+            ctx = PrimitiveContext(gw, journal)
+            cat = TaskCatalogue()
+            mgr = CompetitionManager(cat)
+            mgr.deferred_until["minecraft:story/form_obsidian"] = 9e12
+            comp = IntentCompiler(ctx, cat, objective="competition", competition=mgr)
+            horizon = HorizonSelector(cat, objective="competition", competition=mgr)
+            planner = DepsPlanner(None, comp, horizon)
+            mount = ActiveGoalMount()
+
+            bb = Blackboard()
+            bb.begin_tick()
+            bb.status = client.get_status()["result"]
+            bb.inventory_counts = dict(sim.inventory_counts)
+
+            # 1) Recommend form_obsidian + ban sniper_duel + forbid_surface_return + note
+            res_ban = apply_control_command(
+                {"op": "ban_goals", "goals": ["minecraft:adventure/sniper_duel"]},
+                bb=bb, db=db, compiler=comp, comp_mgr=mgr, goal_mount=mount,
+            )
+            self.assertTrue(res_ban["ok"])
+            res_rec = apply_control_command(
+                {
+                    "op": "recommend",
+                    "goal": "select_task",
+                    "item": "minecraft:story/form_obsidian",
+                    "note": "stay underground",
+                    "forbid_surface_return": True,
+                },
+                bb=bb, db=db, compiler=comp, comp_mgr=mgr, goal_mount=mount,
+            )
+            self.assertTrue(res_rec["ok"])
+            self.assertTrue(bb.get("forbid_surface_return"))
+            self.assertNotIn("minecraft:story/form_obsidian", mgr.deferred_until)
+
+            top = horizon.select_top(bb, limit=5)
+            self.assertEqual(top[0].item, "minecraft:story/form_obsidian")
+            self.assertEqual(top[0].priority_tag, "OPERATOR_PIN")
+            self.assertNotIn("minecraft:adventure/sniper_duel", [c.item for c in top])
+
+            msgs, _ = planner.build_request_payload(bb)
+            user_prompt = msgs[-1]["content"]
+            self.assertIn("OPERATOR_STEERING:", user_prompt)
+            self.assertIn("minecraft:story/form_obsidian", user_prompt)
+            self.assertIn("forbid_surface_return=true", user_prompt)
+
+            # Reloading from SQLite checkpoint preserves steering
+            self.assertIsNotNone(db.load_checkpoint("operator_steering"))
+
+            # 2) Force imperative mine(diamond, target_y=-53) even in competition mode
+            res_force = apply_control_command(
+                {"op": "recommend", "goal": "mine", "item": "diamond", "count": 15, "target_y": -53, "mode": "force"},
+                bb=bb, db=db, compiler=comp, comp_mgr=mgr, goal_mount=mount,
+            )
+            self.assertTrue(res_force["ok"])
+            self.assertIsInstance(mount.goal, MineResourceTask)
+            self.assertEqual(mount.goal.target_y, -53)
+
+            # 3) Clear steering removes pin & resets forbid_surface_return
+            apply_control_command({"op": "clear_steering"}, bb=bb, db=db)
+            self.assertFalse(bb.get("forbid_surface_return"))
+            self.assertIsNone(get_steering(bb)["pinned"])
+
 
 if __name__ == "__main__":
     unittest.main()

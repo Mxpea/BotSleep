@@ -210,7 +210,19 @@ class CompetitionScheduler:
         limit: int = 5,
         include_deferred: bool = False,
     ) -> List[Any]:
+        from v2.planner.steering import apply_steering_candidates, get_steering
+
         HorizonCandidate = _horizon_candidate_cls()
+        inv = bb.inventory_counts
+        steering = get_steering(bb)
+        pinned_st = steering.get("pinned")
+        if (
+            isinstance(pinned_st, dict)
+            and pinned_st.get("goal") == "select_task"
+            and pinned_st.get("item") in self.competition.deferred_until
+            and not include_deferred
+        ):
+            self.competition.deferred_until.pop(str(pinned_st["item"]), None)
         inv = bb.inventory_counts
         if bb.shield_equipped and not inv.get("shield"):
             inv = {**inv, "shield": 1}
@@ -504,11 +516,19 @@ class CompetitionScheduler:
 
         if corpse_cand is not None:
             out = [corpse_cand] + out
-        choices = out[:limit]
+        choices = apply_steering_candidates(
+            out,
+            bb,
+            horizon_cls=HorizonCandidate,
+            catalogue=self.catalogue,
+            competition=self.competition,
+            limit=limit,
+        )
         # On a long run the planner should still see a core progression option after a setback.
         if 3 <= limit < len(out) and (rem_sec is None or rem_sec >= 600):
             stage = (_SPINE_STAGE_0, _SPINE_STAGE_1, _SPINE_STAGE_2, _SPINE_STAGE_3)[active_spine_stage]
-            if not any(c.item in stage for c in choices):
+            has_pin = any(c.priority_tag == "OPERATOR_PIN" for c in choices)
+            if not has_pin and not any(c.item in stage for c in choices):
                 core = next((c for c in out[limit:] if c.item in stage), None)
                 if core is not None:
                     choices[-1] = core

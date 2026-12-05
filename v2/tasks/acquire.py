@@ -1056,6 +1056,24 @@ class AcquireItemTask(Task):
                     if out.status == "PROGRESSED" or bb.writes_this_tick:
                         return "RUNNING"
                 self._failed_water_bank = (current, time.monotonic() + 30)
+            if bb.get("forbid_surface_return"):
+                return self.run_child(
+                    bb,
+                    ExploreUntilTask(
+                        self.ctx,
+                        lambda _bb, gw: any(
+                            isinstance(r.get("pos"), list)
+                            and len(r["pos"]) == 3
+                            and not gw.unreachable.is_blocked(
+                                _bb.dimension,
+                                (int(r["pos"][0]), int(r["pos"][1]), int(r["pos"][2])),
+                                "fluid_pickup",
+                            )
+                            for r in gw.scan_blocks(_bb.dimension, ["water"], radius=32, limit=16, properties={"level": 0})
+                        ),
+                        name="find_water",
+                    ),
+                )
             return self.run_child(bb, ReturnToSurfaceTask(self.ctx, target_y=surface_y))
         if not sources and liquid_name == "lava" and bb.dimension == "overworld" and bb.pos[1] < 54:
             db = self.ctx.gateway.db
@@ -1898,7 +1916,7 @@ class AcquireItemTask(Task):
                             return "RUNNING"
                         if near_log.status == "UNKNOWN":
                             return "UNKNOWN"
-                    if "return_to_surface" in getattr(bb, "_active_task_stack", ()):
+                    if "return_to_surface" in getattr(bb, "_active_task_stack", ()) or bb.get("forbid_surface_return"):
                         bb.last_failure_reason = f"underground_surface_gather:{self.item}"
                         return "NEEDS_AI"
                     return self.run_child(

@@ -388,10 +388,12 @@ def check_underground_tool_and_wood_guard(
     tod = int(bb.status.get("time_of_day", 1000)) % 24000
     is_night = 12541 <= tod <= 23458
 
+    forbid_surface = bool(bb.get("forbid_surface_return"))
     deep_protected_work = (
         not no_proper_tool
         and (
-            inv.get("diamond_pickaxe", 0) > 0
+            (forbid_surface and qual_dur >= 12)
+            or inv.get("diamond_pickaxe", 0) > 0
             or inv.get("netherite_pickaxe", 0) > 0
             or (
                 task.name in {"enter_nether", "acquire:obsidianx1"}

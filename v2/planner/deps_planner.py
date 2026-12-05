@@ -229,7 +229,12 @@ class DepsPlanner:
         card_text = self.compactor.card.to_compact_text(max_bytes=420)
         diag_text = self.explainer.explain(bb) if (needs_ai or bb.last_failure_reason) else ""
 
+        from v2.planner.steering import format_steering_prompt
+
         user_parts = [snapshot, horizon_text, card_text]
+        steer_text = format_steering_prompt(bb)
+        if steer_text:
+            user_parts.append(steer_text)
         if diag_text:
             user_parts.append(diag_text)
         user_text = "\n".join(user_parts)
@@ -277,6 +282,14 @@ class DepsPlanner:
             if self.compiler.release_eligible_deferred(bb, exclude=exclude) is not None:
                 cands = self.horizon.select_top(bb, limit=5)
         for cand in cands:
+            if cand.priority_tag == "OPERATOR_PIN" and cand.goal != "select_task":
+                run_args: Dict[str, Any] = {"goal": cand.goal, "item": cand.item, "count": cand.count}
+                st_pin = (bb.get("operator_steering") or {}).get("pinned") if isinstance(bb.get("operator_steering"), dict) else None
+                if isinstance(st_pin, dict) and st_pin.get("target_y") is not None:
+                    run_args["target_y"] = st_pin["target_y"]
+                fb_task, fb_res = self.compiler.compile_tool_call("run_goal", run_args, bb)
+                if fb_task is not None:
+                    return fb_task, {**fb_res, "auto_selected_from": reason}
             if cand.goal != "select_task" or (exclude_task_id and cand.item == exclude_task_id):
                 continue
             fb_task, fb_res = self.compiler.compile_tool_call("select_task", {"task_id": cand.item}, bb)
@@ -634,9 +647,10 @@ class AsyncLLMReplanNode(Node):
         else:
             in_same_pos_cooldown = was_same_pos_cooldown
         has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
+        forbid_surface = bool(bb.get("forbid_surface_return"))
         if (
             bb.dimension == "overworld"
-            and bb.pos[1] <= 16.0
+            and (bb.pos[1] <= 16.0 or (forbid_surface and bb.pos[1] < 54.0))
             and not bb.active_goal_name
             and has_pick
             and fail_reason == "mine:all_directions_blocked"
@@ -669,12 +683,12 @@ class AsyncLLMReplanNode(Node):
                 or (
                     fail_reason == "mine:all_directions_blocked"
                     and self._mine_blocked_streak >= 2
-                    and (not has_pick or bb.pos[1] > 16.0)
+                    and (not has_pick or (bb.pos[1] > 16.0 and not forbid_surface))
                 )
                 or (
                     fail_reason == "unstuck_l4_exhausted"
                     and self._same_pos_l4_streak >= 3
-                    and (not has_pick or bb.pos[1] > 16.0)
+                    and (not has_pick or (bb.pos[1] > 16.0 and not forbid_surface))
                 )
             )
         ):

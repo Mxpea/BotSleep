@@ -418,12 +418,22 @@ def run_v2_session(
             if resume and comp_mgr and comp_mgr.active_task_id and not comp_mgr.ended and not journal.has_pending_unknown():
                 rt.mount_goal(comp_mgr.build_task(ctx, comp_mgr.active_task_id))
 
+            from v2.planner.steering import apply_control_command, get_steering, set_steering
+
+            saved_steering = db.load_checkpoint("operator_steering")
+            if isinstance(saved_steering, dict):
+                set_steering(rt.bb, saved_steering, writer="checkpoint")
+
             if mode == "survival":
                 compiler = IntentCompiler(ctx, catalogue, objective=objective, competition=comp_mgr)
                 horizon = HorizonSelector(catalogue, objective=objective, intent=surv_cfg["intent"], competition=comp_mgr)
                 planner = DepsPlanner(brain, compiler, horizon)
                 replan_node = AsyncLLMReplanNode(planner, rt.goal_mount, worker=SerialModelWorker())
                 rt.selector.children.append(replan_node)
+            else:
+                compiler = None
+                horizon = None
+                planner = None
 
             chat_dbg = None
             if (debug_commands or dbg_cfg["enable_in_game_commands"]) and objective != "competition":
@@ -459,6 +469,23 @@ def run_v2_session(
                 now_loop = time.monotonic()
                 if now_loop >= deadline or rt.bb.stop_requested or (should_stop and should_stop()):
                     break
+                if monitor is not None:
+                    for ctl_cmd in monitor.drain_commands():
+                        ctl_res = apply_control_command(
+                            ctl_cmd,
+                            bb=rt.bb,
+                            db=db,
+                            compiler=compiler,
+                            comp_mgr=comp_mgr,
+                            goal_mount=rt.goal_mount,
+                            replan_node=replan_node,
+                        )
+                        monitor.record_command_result(str(ctl_cmd.get("cmd_id") or ""), ctl_res)
+                        if recorder:
+                            recorder.record("INFO", "v2.telemetry", "CONTROL_CMD", {
+                                "cmd": ctl_cmd,
+                                "result": ctl_res,
+                            })
                 remaining = None if unlimited_competition else max(0.0, deadline - now_loop)
                 rt.bb.set("competition_remaining_seconds", remaining, writer="app")
                 tick_t0 = time.perf_counter()
@@ -597,8 +624,23 @@ def run_v2_session(
                     )
 
                 if monitor is not None:
+                    snap_cands: List[Dict[str, Any]] = []
+                    if horizon is not None:
+                        try:
+                            for c in horizon.select_top(rt.bb, limit=8):
+                                snap_cands.append({
+                                    "goal": c.goal,
+                                    "item": c.item,
+                                    "count": c.count,
+                                    "est_steps": c.est_steps,
+                                    "priority_tag": c.priority_tag,
+                                    "points": c.points,
+                                })
+                        except Exception:
+                            snap_cands = []
                     monitor.update_snapshot(
                         bt=rt.bb.snapshot(),
+                        inventory_counts={k: int(v) for k, v in sorted(rt.bb.inventory_counts.items()) if v > 0},
                         gateway={
                             "cache_hit_ratio": round(gateway.cache_hit_ratio, 3),
                             "cache_hits": gateway.cache_hits,
@@ -615,9 +657,13 @@ def run_v2_session(
                             "prompt_tokens": brain.total_prompt_tokens if brain else 0,
                             "completion_tokens": brain.total_completion_tokens if brain else 0,
                             "ratio": round(brain.prompt_completion_ratio, 2) if brain else 0.0,
+                            "last_plan_result": rt.bb.get("last_plan_result"),
+                            "last_error": str(rt.bb.get("last_llm_error") or ""),
                         },
                         pending_frozen=bool(rt.bb.get("pending_frozen")),
                         competition=comp_mgr.snapshot() if comp_mgr else None,
+                        candidates=snap_cands,
+                        steering=get_steering(rt.bb),
                     )
                 if once:
                     break

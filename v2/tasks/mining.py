@@ -2170,6 +2170,7 @@ class MineResourceTask(Task):
         tod = int(bb.status.get("time_of_day", 1000)) % 24000
         daylight = bb.dimension == "overworld" and tod < 12000
         needs_surface_food = (self.item in _DEEP_OPPORTUNISTIC_ITEMS and daylight and fy >= 32
+                              and not bb.get("forbid_surface_return")
                               and bb.health <= 6 and bb.food < 18 and food_stock == 0)
         if needs_surface_food:
             exit_y = max(nearby_surface_height(bb, self.ctx.gateway), fy + 2)

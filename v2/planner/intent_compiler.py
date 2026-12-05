@@ -253,6 +253,12 @@ class IntentCompiler:
             if goal == "mine":
                 if not item:
                     return None, {"ok": False, "error": "missing_item"}
+                target_y = args.get("target_y")
+                if target_y is not None:
+                    return MineResourceTask(self.ctx, self.catalogue, item, count, target_y=int(target_y)), {
+                        "ok": True,
+                        "mounted": f"mine:{item}x{count}@y{int(target_y)}",
+                    }
                 return MineResourceTask(self.ctx, self.catalogue, item, count), {"ok": True, "mounted": f"mine:{item}x{count}"}
             if goal == "enter_nether":
                 return EnterNetherTask(self.ctx, self.catalogue), {"ok": True, "mounted": "enter_nether"}
