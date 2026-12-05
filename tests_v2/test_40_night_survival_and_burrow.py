@@ -126,12 +126,12 @@ class TestNightSurvivalAndBurrow(unittest.TestCase):
                 client.close()
                 db.close()
 
-        # Case C: Full HP (20.0), zombie at 17.0m (outside 4.5..14m) -> does NOT burrow prematurely.
+        # Case C: Full HP (20.0), zombie at 20.0m (outside 18.0m early shelter range) -> does NOT burrow prematurely.
         sim_far = VirtualMcApiServer(spawn_pos=(0.5, 64.0, 0.5))
         sim_far.fill(-12, 60, -12, 12, 63, 12, "dirt")
         sim_far.time_of_day = 15000
         sim_far.health = 20.0
-        sim_far.add_entity(203, "zombie", (17.5, 64.0, 0.5), kind="hostile")
+        sim_far.add_entity(203, "zombie", (20.5, 64.0, 0.5), kind="hostile")
 
         with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim_far) as srv:
             db = UnifiedWorldDB.for_scope(td, srv.base_url, "FarMobBot", "w1")
