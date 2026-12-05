@@ -150,6 +150,64 @@ class TestShallowMiningAndBurrowTrap(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_underground_miner_never_walks_back_up_to_surface_entry(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 70.0, 0.5))
+        sim.fill(-4, 65, -4, 4, 86, 4, "stone")
+        sim.fill(0, 70, 0, 0, 71, 0, "air")
+        sim.fill(23, 84, -9, 23, 85, -9, "air")
+        sim.set_block(23, 83, -9, "stone")
+        sim.give("stone_pickaxe", 2)
+        sim.give("birch_log", 8)
+        sim.give("crafting_table", 1)
+        sim.give("furnace", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, client, gw, journal = self._make_env(sim, td, srv.base_url, "NoNightClimbBot")
+            try:
+                db.save_landmark("overworld", "surface_entry", "latest", (23, 84, -9))
+                db.save_landmark("overworld", "mine_shaft", "latest", (23, 84, -9))
+                task = MineResourceTask(PrimitiveContext(gw, journal), TaskCatalogue(), "raw_iron", 1, target_y=16)
+                bb = Blackboard()
+                bb.begin_tick()
+                bb.status = {**client.get_status()["result"], "time_of_day": 15000, "on_ground": True}
+                bb.inventory = client.get_inventory()["result"]
+                bb.inventory_counts = dict(sim.inventory_counts)
+
+                res = task.on_tick(bb)
+                self.assertEqual(res, "RUNNING")
+                self.assertTrue(task._tried_mine_shaft)
+                self.assertTrue(any(ep == "dig" for ep, _ in sim.write_calls))
+                move_calls = [p for ep, p in sim.write_calls if ep == "move_to"]
+                self.assertFalse(move_calls)
+            finally:
+                client.close()
+                db.close()
+
+    def test_night_underground_miner_does_not_abort_to_surface_proactively(self) -> None:
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 34.0, 0.5))
+        sim.fill(-3, 30, -3, 3, 62, 3, "stone")
+        sim.fill(0, 34, 0, 0, 35, 0, "air")
+        sim.give("stone_pickaxe", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db, client, gw, journal = self._make_env(sim, td, srv.base_url, "NightStayDeepBot")
+            try:
+                task = MineResourceTask(PrimitiveContext(gw, journal), TaskCatalogue(), "raw_iron", 1, target_y=16)
+                bb = Blackboard()
+                bb.begin_tick()
+                bb.status = {**client.get_status()["result"], "time_of_day": 15000}
+                bb.inventory = {"items": [{"name": "stone_pickaxe", "count": 1, "slot": 0, "durability": [60, 131]}]}
+                bb.inventory_counts = {"stone_pickaxe": 1}
+
+                guard_res = check_underground_tool_and_wood_guard(
+                    task, PrimitiveContext(gw, journal), TaskCatalogue(), bb, 34, "stone_pickaxe"
+                )
+                self.assertIsNone(guard_res)
+                self.assertFalse(isinstance(task._active_child, ReturnToSurfaceTask))
+            finally:
+                client.close()
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

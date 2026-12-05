@@ -222,6 +222,7 @@ class MineResourceTask(Task):
         self._greedy_vein_anchor: Optional[Coord3] = None
         self._greedy_vein_cells: Set[Coord3] = set()
         self._greedy_vein_dug: int = 0
+        self._descended_visited_treads: Set[Coord3] = set()
 
     def is_finished(self, bb: Blackboard) -> bool:
         return bb.inventory_counts.get(self.item, 0) >= self.count and not self._greedy_vein_active
@@ -260,6 +261,7 @@ class MineResourceTask(Task):
         self._greedy_vein_anchor = None
         self._greedy_vein_cells.clear()
         self._greedy_vein_dug = 0
+        self._descended_visited_treads.clear()
         super().stop(bb)
 
     PROTECTED_STATIONS = frozenset({
@@ -2444,19 +2446,24 @@ class MineResourceTask(Task):
 
                 rt_cand: Optional[Coord3] = None
                 ent_mouth = False
-                if c_entry is not None and c_shaft is not None and not self._entry_reached and entry_in_range and not entry_blocked:
-                    below_mouth = (c_shaft[1] < fy <= c_entry[1] - 4
+                already_underground = (
+                    c_entry is not None
+                    and fy <= c_entry[1] - 2
+                    and is_underground(bb, self.ctx.gateway, min_surface_y=c_entry[1])
+                )
+                if c_entry is not None and not self._entry_reached and entry_in_range and not entry_blocked:
+                    below_mouth = (c_shaft is not None and c_shaft[1] < fy <= c_entry[1] - 4
                                    and dist2_xz(bb.pos, c_entry) <= c_entry[1] - fy + 8
                                    and is_underground(bb, self.ctx.gateway, min_surface_y=c_entry[1]))
-                    if dist3(bb.pos, c_entry) <= 3.0 or below_mouth:
+                    if dist3(bb.pos, c_entry) <= 3.0 or below_mouth or already_underground:
                         self._entry_reached = True
                         self._mine_shaft_stalls = 0
                         self._mine_shaft_last_pos = None
                     else:
                         rt_cand = c_entry
                         ent_mouth = True
-                if rt_cand is None and c_shaft is not None and shaft_in_range and not shaft_blocked:
-                    if self._entry_reached and c_shaft[1] < fy - 1 and self._mine_shaft_stalls >= 1:
+                if rt_cand is None and c_shaft is not None and c_shaft[1] < fy - 1 and shaft_in_range and not shaft_blocked:
+                    if self._entry_reached and self._mine_shaft_stalls >= 1:
                         open_down = self._follow_open_descent_tread(bb, fx, fy, fz, c_shaft)
                         if open_down is not None:
                             return open_down
@@ -2706,6 +2713,36 @@ class MineResourceTask(Task):
             )
             if step_res is not None:
                 return step_res
+        if fy > depth and not climb_to_vein and len(self._descended_visited_treads) < 24 and self._visited_air:
+            down_treads = [
+                (fx + dx, fy - 1, fz + dz)
+                for dx, dz in self._dirs
+                if (fx + dx, fy - 1, fz + dz) in self._visited_air
+                and (fx + dx, fy - 1, fz + dz) not in self._descended_visited_treads
+                and (fx + dx, fy - 1, fz + dz) not in self._blocked_approaches
+            ]
+            if down_treads:
+                probe_t: List[Coord3] = []
+                for tx, ty, tz in down_treads:
+                    probe_t.extend([(tx, ty - 1, tz), (tx, ty, tz), (tx, ty + 1, tz), (tx, ty + 2, tz)])
+                fetched_t = self.ctx.gateway.prefetch_blocks(bb.dimension, probe_t, max_age=2.0)
+                for tx, ty, tz in down_treads:
+                    fl = fetched_t.get((tx, ty - 1, tz))
+                    if fl is None or fl.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS):
+                        continue
+                    if all((ent := fetched_t.get((tx, ty + dy, tz))) is not None and ent.name in AIR_BLOCKS for dy in (0, 1, 2)):
+                        self._descended_visited_treads.add((fx, fy, fz))
+                        self._descended_visited_treads.add((tx, ty, tz))
+                        out_t = self._nav.step_to(
+                            bb,
+                            (tx + 0.5, float(ty), tz + 0.5),
+                            tolerance=0.5,
+                            avoid_block_breaking=lambda _: True,
+                        )
+                        if out_t.status == "UNKNOWN":
+                            return "UNKNOWN"
+                        if out_t.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                            return "RUNNING"
         if shallow and tunnel_heading.request_review(bb, self.ctx.gateway, rises):
             return "RUNNING"
         bb.last_failure_reason = "mine:all_directions_blocked"

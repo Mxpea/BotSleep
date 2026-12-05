@@ -385,9 +385,13 @@ def check_underground_tool_and_wood_guard(
         else underground_return_durability_margin(bb, ctx.gateway, fy, min_tier, target_y=target_y)
     )
 
+    tod = int(bb.status.get("time_of_day", 1000)) % 24000
+    is_night = 12541 <= tod <= 23458
+
     if (
         not has_wood
         and not corpse_exempt
+        and not is_night
         and craft_pick is None
         and explicit_dur
         and wood_equivalents(inv) < 16
@@ -417,6 +421,9 @@ def check_underground_tool_and_wood_guard(
                 bb.last_failure_reason = ""
             return res
         if not corpse_exempt or qual_dur < 25 or no_proper_tool:
+            # At night, keep mining safely underground while a usable pickaxe still has >=12 durability.
+            if is_night and not no_proper_tool and qual_dur >= 12:
+                return None
             bb.log_event(
                 task.name,
                 "underground_return_margin_abort",
