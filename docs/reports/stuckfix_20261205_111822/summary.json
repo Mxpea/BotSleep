@@ -1,0 +1,661 @@
+{
+  "run_id": "stuckfix_20261205_111822",
+  "generated_at": "2026-12-05T12:21:08+08:00",
+  "duration_note": "Stopped by user after ~61 minutes (~1h)",
+  "baseline_8h_mean_stuck_pct": 75.88,
+  "baseline_8h_heatmap_stuck_pct": 76.4,
+  "fleet_mean_stuck_pct": 73.42,
+  "fleet_heatmap_stuck_pct": 74.33,
+  "post_hotfix_tail_stuck_pct": 18.98,
+  "mean_score": 27.22,
+  "median_score": 25,
+  "max_score": 50,
+  "mean_adv": 4.78,
+  "mean_deaths": 29.44,
+  "total_deaths": 265,
+  "fixes": [
+    {
+      "ts": 1796441855.3239338,
+      "ts_iso": "2026-12-05T11:37:35+08:00",
+      "commit": "ae4ce7d",
+      "reason": "B7/B8 stuck at 84-94% in infinite llm_same_pos_cooldown on surface mine:all_directions_blocked",
+      "summary": "Guard streak increments with _awaiting_l4_or_mine_attempt so 20s cooldown is never infinitely extended per tick, and trigger PhysicalUnstuckBranch during cooldown"
+    },
+    {
+      "ts": 1796443820.1588917,
+      "ts_iso": "2026-12-05T12:10:20+08:00",
+      "commit": "897ec81",
+      "reason": "B5 stalled 260+ ticks at same pos in safety_retreat:spider with full HP",
+      "summary": "Track _land_retreat_pos_stalls independently of mob jitter and yield/strike after 4 stalled retreat ticks even when found_path is True"
+    }
+  ],
+  "rows": [
+    {
+      "bot_id": "bot_1",
+      "group": "stuckfix9",
+      "player": "SleepBot1",
+      "score": 45,
+      "adv_count": 7,
+      "adv_ids": [
+        "minecraft:story/mine_stone",
+        "minecraft:story/upgrade_tools",
+        "minecraft:story/smelt_iron",
+        "minecraft:story/iron_tools",
+        "minecraft:adventure/kill_a_mob",
+        "minecraft:husbandry/plant_seed",
+        "minecraft:husbandry/tactical_fishing"
+      ],
+      "deaths": 32,
+      "death_causes": {
+        "was slain by Zombie": 22,
+        "was slain by Spider": 3,
+        "was slain by Drowned": 2,
+        "was shot by Skeleton": 2,
+        "was blown up by Creeper": 1
+      },
+      "selects": 40,
+      "timeouts": 0,
+      "timeout_tasks": {},
+      "top_fails": {
+        "mine:all_directions_blocked": 74,
+        "navigate:stalled_no_displacement": 15,
+        "navigate:timeout": 5,
+        "mob_not_found:string": 3,
+        "navigate:path_not_found": 3
+      },
+      "stuck_pct": 63.8,
+      "ticks": 2760,
+      "dur_min": 58.9,
+      "primary_calls": 26,
+      "overflow_calls": 2,
+      "llm_http": 51,
+      "llm_err": 0,
+      "api_err": 64,
+      "prompt_tokens": 45024,
+      "completion_tokens": 2698,
+      "models": {
+        "qwen3.6-35b-a3b": 47,
+        "nvidia/nemotron-3.5-lightning-30b-a3b": 2
+      },
+      "score_series": [
+        [
+          8.59,
+          5
+        ],
+        [
+          8.8,
+          10
+        ],
+        [
+          13.03,
+          15
+        ],
+        [
+          13.06,
+          20
+        ],
+        [
+          22.88,
+          25
+        ],
+        [
+          27.48,
+          30
+        ],
+        [
+          37.95,
+          45
+        ],
+        [
+          58.9,
+          45
+        ]
+      ]
+    },
+    {
+      "bot_id": "bot_2",
+      "group": "stuckfix9",
+      "player": "SleepBot2",
+      "score": 40,
+      "adv_count": 6,
+      "adv_ids": [
+        "minecraft:story/mine_stone",
+        "minecraft:story/upgrade_tools",
+        "minecraft:story/smelt_iron",
+        "minecraft:story/iron_tools",
+        "minecraft:adventure/kill_a_mob",
+        "minecraft:story/mine_diamond"
+      ],
+      "deaths": 27,
+      "death_causes": {
+        "was slain by Zombie": 14,
+        "was shot by Skeleton": 4,
+        "drowned": 2,
+        "was slain by Spider": 2,
+        "was blown up by Creeper": 2
+      },
+      "selects": 13,
+      "timeouts": 1,
+      "timeout_tasks": {
+        "minecraft:story/shiny_gear": 1
+      },
+      "top_fails": {
+        "navigate:timeout": 43,
+        "place:no_support": 42,
+        "navigate:no_3d_path": 21,
+        "navigate:path_not_found": 8,
+        "mine:all_directions_blocked": 6
+      },
+      "stuck_pct": 74.08,
+      "ticks": 3060,
+      "dur_min": 58.8,
+      "primary_calls": 18,
+      "overflow_calls": 2,
+      "llm_http": 20,
+      "llm_err": 0,
+      "api_err": 67,
+      "prompt_tokens": 31204,
+      "completion_tokens": 1454,
+      "models": {
+        "qwen3.6-35b-a3b": 17,
+        "nvidia/nemotron-3.5-lightning-30b-a3b": 2
+      },
+      "score_series": [
+        [
+          1.33,
+          10
+        ],
+        [
+          8.09,
+          15
+        ],
+        [
+          8.88,
+          20
+        ],
+        [
+          10.27,
+          25
+        ],
+        [
+          43.56,
+          40
+        ],
+        [
+          58.8,
+          40
+        ]
+      ]
+    },
+    {
+      "bot_id": "bot_3",
+      "group": "stuckfix9",
+      "player": "SleepBot3",
+      "score": 25,
+      "adv_count": 5,
+      "adv_ids": [
+        "minecraft:story/mine_stone",
+        "minecraft:story/upgrade_tools",
+        "minecraft:story/smelt_iron",
+        "minecraft:story/iron_tools",
+        "minecraft:story/obtain_armor"
+      ],
+      "deaths": 48,
+      "death_causes": {
+        "was slain by Zombie": 26,
+        "was slain by Drowned": 10,
+        "was shot by Skeleton": 5,
+        "was blown up by Creeper": 2,
+        "was slain by Spider": 1
+      },
+      "selects": 16,
+      "timeouts": 2,
+      "timeout_tasks": {
+        "minecraft:story/smelt_iron": 1,
+        "minecraft:husbandry/plant_seed": 1
+      },
+      "top_fails": {
+        "navigate:timeout": 33,
+        "place:no_support": 25,
+        "navigate:no_3d_path": 17,
+        "navigate:path_not_found": 10,
+        "navigate:stalled_no_displacement": 6
+      },
+      "stuck_pct": 71.93,
+      "ticks": 2640,
+      "dur_min": 58.8,
+      "primary_calls": 20,
+      "overflow_calls": 2,
+      "llm_http": 22,
+      "llm_err": 0,
+      "api_err": 91,
+      "prompt_tokens": 35238,
+      "completion_tokens": 2718,
+      "models": {
+        "qwen3.6-35b-a3b": 20,
+        "nvidia/nemotron-3.5-lightning-30b-a3b": 2
+      },
+      "score_series": [
+        [
+          1.76,
+          10
+        ],
+        [
+          11.49,
+          15
+        ],
+        [
+          12.87,
+          20
+        ],
+        [
+          39.83,
+          25
+        ],
+        [
+          58.8,
+          25
+        ]
+      ]
+    },
+    {
+      "bot_id": "bot_4",
+      "group": "stuckfix9",
+      "player": "SleepBot4",
+      "score": 25,
+      "adv_count": 5,
+      "adv_ids": [
+        "minecraft:story/mine_stone",
+        "minecraft:story/upgrade_tools",
+        "minecraft:adventure/kill_a_mob",
+        "minecraft:story/smelt_iron",
+        "minecraft:story/iron_tools"
+      ],
+      "deaths": 29,
+      "death_causes": {
+        "drowned": 10,
+        "was slain by Zombie": 5,
+        "was shot by Skeleton": 4,
+        "was slain by Spider": 4,
+        "discovered the floor was lava": 4
+      },
+      "selects": 25,
+      "timeouts": 2,
+      "timeout_tasks": {
+        "minecraft:husbandry/plant_seed": 1,
+        "minecraft:husbandry/fishy_business": 1
+      },
+      "top_fails": {
+        "navigate:no_3d_path": 48,
+        "mine:heading_review": 6,
+        "place:in_water_no_support": 5,
+        "navigate:timeout": 4,
+        "spider_hunt:no_safe_melee_kit": 4
+      },
+      "stuck_pct": 52.81,
+      "ticks": 2700,
+      "dur_min": 58.8,
+      "primary_calls": 28,
+      "overflow_calls": 3,
+      "llm_http": 31,
+      "llm_err": 0,
+      "api_err": 91,
+      "prompt_tokens": 46579,
+      "completion_tokens": 4896,
+      "models": {
+        "nvidia/nemotron-3.5-lightning-30b-a3b": 3,
+        "qwen3.6-35b-a3b": 26
+      },
+      "score_series": [
+        [
+          1.63,
+          10
+        ],
+        [
+          17.97,
+          15
+        ],
+        [
+          47.32,
+          20
+        ],
+        [
+          49.02,
+          25
+        ],
+        [
+          58.8,
+          25
+        ]
+      ]
+    },
+    {
+      "bot_id": "bot_5",
+      "group": "stuckfix9",
+      "player": "SleepBot5",
+      "score": 10,
+      "adv_count": 2,
+      "adv_ids": [
+        "minecraft:husbandry/plant_seed",
+        "minecraft:adventure/kill_a_mob"
+      ],
+      "deaths": 40,
+      "death_causes": {
+        "was slain by Zombie": 20,
+        "was shot by Skeleton": 8,
+        "was slain by Drowned": 4,
+        "was blown up by Creeper": 4,
+        "was slain by Enderman": 2
+      },
+      "selects": 26,
+      "timeouts": 4,
+      "timeout_tasks": {
+        "minecraft:story/upgrade_tools": 2,
+        "minecraft:story/mine_stone": 1,
+        "minecraft:adventure/sleep_in_bed": 1
+      },
+      "top_fails": {
+        "mine:all_directions_blocked": 29,
+        "navigate:path_not_found": 23,
+        "comp_timeout:minecraft:adventure/sleep_in_bed": 18,
+        "mob_not_found:white_wool": 13,
+        "navigate:no_3d_path": 11
+      },
+      "stuck_pct": 59.57,
+      "ticks": 2820,
+      "dur_min": 58.8,
+      "primary_calls": 26,
+      "overflow_calls": 3,
+      "llm_http": 32,
+      "llm_err": 1,
+      "api_err": 128,
+      "prompt_tokens": 43946,
+      "completion_tokens": 2997,
+      "models": {
+        "nvidia/nemotron-3.5-lightning-30b-a3b": 3,
+        "qwen3.6-35b-a3b": 25
+      },
+      "score_series": [
+        [
+          4.46,
+          5
+        ],
+        [
+          13.28,
+          10
+        ],
+        [
+          58.8,
+          10
+        ]
+      ]
+    },
+    {
+      "bot_id": "bot_6",
+      "group": "stuckfix9",
+      "player": "SleepBot6",
+      "score": 15,
+      "adv_count": 3,
+      "adv_ids": [
+        "minecraft:story/mine_stone",
+        "minecraft:story/upgrade_tools",
+        "minecraft:adventure/kill_a_mob"
+      ],
+      "deaths": 49,
+      "death_causes": {
+        "was slain by Zombie": 25,
+        "was shot by Skeleton": 8,
+        "was slain by Drowned": 5,
+        "was slain by Zombie Villager": 3,
+        "was slain by Enderman": 2
+      },
+      "selects": 23,
+      "timeouts": 0,
+      "timeout_tasks": {},
+      "top_fails": {
+        "mine:all_directions_blocked": 70,
+        "place:no_support": 8,
+        "navigate:path_not_found": 5,
+        "place:no_support_precheck": 3,
+        "navigate:no_3d_path": 2
+      },
+      "stuck_pct": 84.23,
+      "ticks": 3000,
+      "dur_min": 58.7,
+      "primary_calls": 14,
+      "overflow_calls": 1,
+      "llm_http": 27,
+      "llm_err": 0,
+      "api_err": 58,
+      "prompt_tokens": 21149,
+      "completion_tokens": 2735,
+      "models": {
+        "qwen3.6-35b-a3b": 25,
+        "nvidia/nemotron-3.5-lightning-30b-a3b": 2
+      },
+      "score_series": [
+        [
+          1.05,
+          10
+        ],
+        [
+          11.62,
+          15
+        ],
+        [
+          58.7,
+          15
+        ]
+      ]
+    },
+    {
+      "bot_id": "bot_7",
+      "group": "stuckfix9",
+      "player": "SleepBot7",
+      "score": 50,
+      "adv_count": 8,
+      "adv_ids": [
+        "minecraft:husbandry/breed_an_animal",
+        "minecraft:husbandry/plant_seed",
+        "minecraft:story/mine_stone",
+        "minecraft:story/upgrade_tools",
+        "minecraft:story/smelt_iron",
+        "minecraft:story/obtain_armor",
+        "minecraft:story/lava_bucket",
+        "minecraft:adventure/kill_a_mob"
+      ],
+      "deaths": 4,
+      "death_causes": {
+        "was slain by Zombie": 3,
+        "was slain by Zombie Villager": 1
+      },
+      "selects": 41,
+      "timeouts": 0,
+      "timeout_tasks": {},
+      "top_fails": {
+        "mine:all_directions_blocked": 42,
+        "navigate:stalled_no_displacement": 23,
+        "navigate:no_3d_path": 16,
+        "navigate:timeout": 9,
+        "navigate:path_not_found": 5
+      },
+      "stuck_pct": 80.69,
+      "ticks": 2460,
+      "dur_min": 58.7,
+      "primary_calls": 36,
+      "overflow_calls": 5,
+      "llm_http": 51,
+      "llm_err": 0,
+      "api_err": 67,
+      "prompt_tokens": 62365,
+      "completion_tokens": 5273,
+      "models": {
+        "nvidia/nemotron-3.5-lightning-30b-a3b": 7,
+        "qwen3.6-35b-a3b": 43
+      },
+      "score_series": [
+        [
+          2.92,
+          10
+        ],
+        [
+          3.19,
+          15
+        ],
+        [
+          19.3,
+          20
+        ],
+        [
+          32.25,
+          25
+        ],
+        [
+          32.76,
+          30
+        ],
+        [
+          35.51,
+          45
+        ],
+        [
+          44.82,
+          50
+        ],
+        [
+          58.7,
+          50
+        ]
+      ]
+    },
+    {
+      "bot_id": "bot_8",
+      "group": "stuckfix9",
+      "player": "SleepBot8",
+      "score": 35,
+      "adv_count": 7,
+      "adv_ids": [
+        "minecraft:story/mine_stone",
+        "minecraft:husbandry/plant_seed",
+        "minecraft:story/upgrade_tools",
+        "minecraft:adventure/kill_a_mob",
+        "minecraft:story/smelt_iron",
+        "minecraft:story/obtain_armor",
+        "minecraft:story/iron_tools"
+      ],
+      "deaths": 2,
+      "death_causes": {
+        "was shot by Skeleton": 1,
+        "was slain by Zombie": 1
+      },
+      "selects": 23,
+      "timeouts": 0,
+      "timeout_tasks": {},
+      "top_fails": {
+        "mine:all_directions_blocked": 45,
+        "navigate:no_3d_path": 23,
+        "place:no_support": 17,
+        "navigate:stalled_no_displacement": 9,
+        "navigate:path_not_found": 5
+      },
+      "stuck_pct": 76.51,
+      "ticks": 2580,
+      "dur_min": 58.6,
+      "primary_calls": 19,
+      "overflow_calls": 3,
+      "llm_http": 24,
+      "llm_err": 0,
+      "api_err": 52,
+      "prompt_tokens": 35982,
+      "completion_tokens": 4406,
+      "models": {
+        "qwen3.6-35b-a3b": 21,
+        "nvidia/nemotron-3.5-lightning-30b-a3b": 3
+      },
+      "score_series": [
+        [
+          2.11,
+          5
+        ],
+        [
+          21.37,
+          10
+        ],
+        [
+          23.17,
+          15
+        ],
+        [
+          28.29,
+          20
+        ],
+        [
+          38.15,
+          25
+        ],
+        [
+          56.78,
+          30
+        ],
+        [
+          57.78,
+          35
+        ],
+        [
+          58.6,
+          35
+        ]
+      ]
+    },
+    {
+      "bot_id": "bot_9",
+      "group": "stuckfix9",
+      "player": "SleepBot9",
+      "score": 0,
+      "adv_count": 0,
+      "adv_ids": [],
+      "deaths": 34,
+      "death_causes": {
+        "was slain by Zombie": 19,
+        "was slain by Spider": 4,
+        "fell from a high place": 3,
+        "was shot by Skeleton": 3,
+        "tried to swim in lava": 2
+      },
+      "selects": 99,
+      "timeouts": 0,
+      "timeout_tasks": {},
+      "top_fails": {
+        "unstuck_l4_exhausted": 54,
+        "navigate:no_3d_path": 43,
+        "mine:all_directions_blocked": 28,
+        "navigate:stalled_no_displacement": 17,
+        "navigate:path_not_found": 7
+      },
+      "stuck_pct": 97.12,
+      "ticks": 3720,
+      "dur_min": 58.6,
+      "primary_calls": 56,
+      "overflow_calls": 2,
+      "llm_http": 105,
+      "llm_err": 0,
+      "api_err": 313,
+      "prompt_tokens": 88880,
+      "completion_tokens": 3891,
+      "models": {
+        "qwen3.6-35b-a3b": 101,
+        "nvidia/nemotron-3.5-lightning-30b-a3b": 3
+      },
+      "score_series": [
+        [
+          0.0,
+          0
+        ],
+        [
+          58.6,
+          0
+        ]
+      ]
+    }
+  ]
+}
