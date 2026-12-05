@@ -250,7 +250,7 @@ class MinecraftAgentClient:
         password: str = "agent-secret-pass",
         timeout_seconds: float = 15.0,
         recorder: Any = None,
-        read_workers: int = 4,
+        read_workers: int = 12,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.username = username

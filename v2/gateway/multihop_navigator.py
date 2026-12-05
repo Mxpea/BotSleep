@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from v2.domain import (
+    AIR_BLOCKS,
     BOAT_ITEMS,
     Coord3,
     HAZARD_BLOCKS,
@@ -88,6 +89,8 @@ class MultiHopNavigator:
         self._water_anchor_pos: Dict[Tuple[str, Coord3], Tuple[float, float, float]] = {}
         self._water_last_pos: Dict[Tuple[str, Coord3], Tuple[float, float, float]] = {}
         self._pending_pillar: Optional[Tuple[str, Coord3, str]] = None
+        # (dimension, target_cell, expected_start_cell, expires_at, remaining_steps)
+        self._cached_3d_plan: Optional[Tuple[str, Coord3, Coord3, float, List[NavStep]]] = None
 
     def _reset_water_state(self, key: Tuple[str, Coord3]) -> None:
         self._water_steps.pop(key, None)
@@ -101,6 +104,8 @@ class MultiHopNavigator:
         self._last_pos_for_target.pop(key, None)
         self._best_dist_for_target.pop(key, None)
         self._reset_water_state(key)
+        if self._cached_3d_plan is not None and self._cached_3d_plan[0] == dimension and self._cached_3d_plan[1] == target:
+            self._cached_3d_plan = None
 
     def _has_known_no_support(self, dim: str, target: Coord3) -> bool:
         """Return True only when all 6 orthogonal neighbors are known and all are non-solid."""
@@ -680,42 +685,90 @@ class MultiHopNavigator:
                 next_health_check = time.monotonic() + self.ROUTE_HEALTH_RECHECK_SECONDS
             return bool(interruption)
 
-        steps = self.pathfinder.plan(
-            dim,
-            start_cell,
-            sub_goal,
-            tolerance=min(tolerance, 2.0),
-            allow_floor_opening=allow_floor_opening,
-            should_interrupt=route_interrupted if isinstance(initial_health, (int, float)) else None,
-            has_scaffold=scaffold is not None,
-            avoid_block_breaking=plan_avoid,
-            threat_positions=threats,
-        )
-        if interruption:
-            self._stall_counts[key] = prior_stalls
-            return NavOutcome("PROGRESSED", action_taken="none", reason=interruption)
-        if not steps:
-            if in_water:
-                swim_res = self.swimmer.swim_step(tgt, status)
-                if swim_res.status == "UNKNOWN":
-                    return NavOutcome("UNKNOWN", action_taken="control", reason=swim_res.reason)
-                if swim_res.status == "FAILED":
-                    return NavOutcome("BLOCKED", action_taken="control", reason=swim_res.reason)
-                return NavOutcome("PROGRESSED", action_taken="control", reason=swim_res.status.lower())
-            self.gateway.unreachable.record_failure(dim, tgt_cell, "navigate", "no_3d_path")
-            return NavOutcome("BLOCKED", action_taken="pathfinder_3d", reason="no_3d_path")
+        steps: Optional[List[NavStep]] = None
+        now_m = time.monotonic()
+        plan_expires = now_m + 18.0
+        cached = self._cached_3d_plan
+        if (
+            cached is not None
+            and not threats
+            and not in_water
+            and cached[0] == dim
+            and cached[1] == tgt_cell
+            and now_m < cached[3]
+            and dist3(start_cell, cached[2]) <= 1.5
+            and cached[4]
+        ):
+            remaining = list(cached[4])
+            while remaining:
+                head = remaining[0]
+                if head.action == "dig":
+                    ent = self.gateway.peek_block(dim, head.target)
+                    if ent is not None and not ent.must_reverify and ent.name in AIR_BLOCKS:
+                        remaining.pop(0)
+                        continue
+                elif head.action == "walk" and head.stand_after == start_cell:
+                    remaining.pop(0)
+                    continue
+                break
+            if remaining:
+                nxt = remaining[0]
+                if nxt.action == "dig":
+                    d_eye = dist3(cur_p, (nxt.target[0] + 0.5, nxt.target[1] + 0.5, nxt.target[2] + 0.5))
+                    if (
+                        d_eye > 4.4
+                        or self.gateway.unreachable.is_blocked(dim, nxt.target, "dig")
+                        or (plan_avoid is not None and plan_avoid(nxt.target))
+                    ):
+                        remaining = []
+                if remaining:
+                    steps = remaining
+                    plan_expires = cached[3]
 
+        if steps is None:
+            self._cached_3d_plan = None
+            steps = self.pathfinder.plan(
+                dim,
+                start_cell,
+                sub_goal,
+                tolerance=min(tolerance, 2.0),
+                allow_floor_opening=allow_floor_opening,
+                should_interrupt=route_interrupted if isinstance(initial_health, (int, float)) else None,
+                has_scaffold=scaffold is not None,
+                avoid_block_breaking=plan_avoid,
+                threat_positions=threats,
+            )
+            if interruption:
+                self._cached_3d_plan = None
+                self._stall_counts[key] = prior_stalls
+                return NavOutcome("PROGRESSED", action_taken="none", reason=interruption)
+            if not steps:
+                self._cached_3d_plan = None
+                if in_water:
+                    swim_res = self.swimmer.swim_step(tgt, status)
+                    if swim_res.status == "UNKNOWN":
+                        return NavOutcome("UNKNOWN", action_taken="control", reason=swim_res.reason)
+                    if swim_res.status == "FAILED":
+                        return NavOutcome("BLOCKED", action_taken="control", reason=swim_res.reason)
+                    return NavOutcome("PROGRESSED", action_taken="control", reason=swim_res.status.lower())
+                self.gateway.unreachable.record_failure(dim, tgt_cell, "navigate", "no_3d_path")
+                return NavOutcome("BLOCKED", action_taken="pathfinder_3d", reason="no_3d_path")
+            self._cached_3d_plan = (dim, tgt_cell, start_cell, plan_expires, list(steps))
+
+        chosen_idx = 0
         step: NavStep = steps[0]
         # If an upcoming dig step is already within reach (<= 3.8m), execute the dig directly
         # instead of wasting a tick on a tiny walk adjustment.
-        for upcoming in steps[:4]:
+        for idx, upcoming in enumerate(steps[:4]):
             if upcoming.action == "dig" and dist3(cur_p, (upcoming.target[0] + 0.5, upcoming.target[1] + 0.5, upcoming.target[2] + 0.5)) <= 3.8:
+                chosen_idx = idx
                 step = upcoming
                 break
             if upcoming.action != "walk":
                 break
 
         if step.action in ("swim", "climb_shore") or (in_water and step.action == "walk"):
+            self._cached_3d_plan = None
             swim_tgt = (step.stand_after[0] + 0.5, float(step.stand_after[1]), step.stand_after[2] + 0.5)
             swim_res = self.swimmer.swim_step(swim_tgt, status)
             if swim_res.status == "UNKNOWN":
@@ -729,22 +782,33 @@ class MultiHopNavigator:
             dig_ent = self.gateway.get_block(dim, step.target, max_age=2.0, allow_fetch=True)
             if no_pickaxe:
                 if dig_ent is not None and dig_ent.name in _HARD_ROCK_NO_PICK_BLOCKS:
+                    self._cached_3d_plan = None
                     self.gateway.unreachable.record_failure(dim, step.target, "dig", "no_pickaxe_for_stone")
                     return NavOutcome("BLOCKED", action_taken="none", reason="no_pickaxe_for_stone", details={"pos": list(step.target)})
-            dig_tool = select_dig_tool_for_block(dig_ent.name if dig_ent is not None else None, inv)
-            dig_payload: Dict[str, Any] = {"pos": list(step.target)}
+            dig_name = dig_ent.name if dig_ent is not None else ""
+            need_collect = bool(
+                not dig_name
+                or dig_name.endswith("_ore")
+                or dig_name in {"obsidian", "crafting_table", "furnace", "chest", "ancient_debris"}
+            )
+            dig_tool = select_dig_tool_for_block(dig_name or None, inv)
+            dig_payload: Dict[str, Any] = {"pos": list(step.target), "collect": need_collect}
             if dig_tool is not None:
                 dig_payload["tool"] = dig_tool
             res, err_out = self._run_write(
                 "dig", dig_payload, dim, cur_p,
-                lambda _dt=dig_tool: self.client.dig(list(step.target), collect=True, tool=_dt),
+                lambda _dt=dig_tool, _nc=need_collect: self.client.dig(list(step.target), collect=_nc, tool=_dt),
                 unknown_center=step.target,
             )
             if err_out is not None:
+                self._cached_3d_plan = None
                 if err_out.status == "BLOCKED":
                     self.gateway.unreachable.record_failure(dim, step.target, "dig", err_out.reason)
                 return err_out
             self.gateway.write_through_dig(dim, step.target)
+            rem_steps = list(steps)
+            rem_steps.pop(chosen_idx)
+            self._cached_3d_plan = (dim, tgt_cell, start_cell, plan_expires, rem_steps) if rem_steps else None
             # Keep 3D active if a 2nd block (e.g. lower half of 1x2 wall) still needs digging
             if step.extra is None:
                 self._stall_counts[key] = 0
@@ -753,6 +817,7 @@ class MultiHopNavigator:
 
         if step.action == "bridge" and scaffold is not None:
             if self._has_known_no_support(dim, step.target):
+                self._cached_3d_plan = None
                 self.gateway.unreachable.record_blocked_edge(dim, start_cell, step.stand_after)
                 self.gateway.unreachable.record_failure(dim, step.target, "place", "no_support_precheck")
                 return NavOutcome("BLOCKED", action_taken="none", reason="no_support_precheck")
@@ -762,11 +827,14 @@ class MultiHopNavigator:
                 unknown_center=step.target,
             )
             if err_out is not None:
+                self._cached_3d_plan = None
                 if err_out.status == "BLOCKED":
                     self.gateway.unreachable.record_blocked_edge(dim, start_cell, step.stand_after)
                     self.gateway.unreachable.record_failure(dim, step.target, "place", err_out.reason)
                 return err_out
             self.gateway.write_through_place(dim, step.target, scaffold)
+            rem_steps = list(steps[1:])
+            self._cached_3d_plan = (dim, tgt_cell, step.stand_after, plan_expires, rem_steps) if rem_steps else None
             self._stall_counts[key] = 0
             return NavOutcome("PROGRESSED", action_taken="place", reason="bridged_gap", details={"pos": list(step.target)})
 
@@ -774,6 +842,7 @@ class MultiHopNavigator:
             # On real mineflayer (session.js:2255), placing inside own feet cell fails with `blocked_by_self`
             # unless the bot is already airborne (jumping). Emit a bounded jump pulse first (<= 1 write/tick).
             if status.get("on_ground", True) and block_coord(cur_p) == step.target:
+                self._cached_3d_plan = None
                 res, err_out = self._run_write(
                     "control", {"jump": True, "ms": 500, "wait": False}, dim, cur_p,
                     lambda: self.client.control(jump=True, ms=500, wait=False),
@@ -783,6 +852,7 @@ class MultiHopNavigator:
                 self._pending_pillar = (dim, step.target, scaffold)
                 return NavOutcome("PROGRESSED", action_taken="control", reason="pillar_jump_launch")
             if self._has_known_no_support(dim, step.target):
+                self._cached_3d_plan = None
                 self.gateway.unreachable.record_blocked_edge(dim, start_cell, step.stand_after)
                 self.gateway.unreachable.record_failure(dim, step.target, "place", "no_support_precheck")
                 return NavOutcome("BLOCKED", action_taken="none", reason="no_support_precheck")
@@ -792,23 +862,29 @@ class MultiHopNavigator:
                 unknown_center=step.target,
             )
             if err_out is not None:
+                self._cached_3d_plan = None
                 if err_out.status == "BLOCKED" and err_out.reason == "blocked_by_self":
                     self.gateway.unreachable.record_blocked_edge(dim, start_cell, step.stand_after)
                 return err_out
             self.gateway.write_through_place(dim, step.target, scaffold)
+            rem_steps = list(steps[1:])
+            self._cached_3d_plan = (dim, tgt_cell, step.stand_after, plan_expires, rem_steps) if rem_steps else None
             self._stall_counts[key] = 0
             return NavOutcome("PROGRESSED", action_taken="place", reason="pillared_up", details={"pos": list(step.target)})
 
         # Default: walk step (coalesce consecutive plain walk steps up to 6 blocks, exact range=0.4)
         walk_end = step.stand_after
+        walk_count = 1
         has_following_non_walk = False
         for s in steps[1:6]:
             if s.action != "walk":
                 has_following_non_walk = True
                 break
             walk_end = s.stand_after
+            walk_count += 1
         walk_center = (walk_end[0] + 0.5, float(walk_end[1]), walk_end[2] + 0.5)
         if abs(walk_center[1] - cur_p[1]) < 0.5 and dist3(cur_p, walk_center) <= 0.55:
+            self._cached_3d_plan = None
             return self._precision_nudge(dim, cur_p, walk_center)
         walk_range = 0.0 if dist3(cur_p, walk_center) <= 0.95 else 0.4
         res, err_out = self._run_write(
@@ -816,9 +892,12 @@ class MultiHopNavigator:
             lambda: self.client.move_to(x=walk_center[0], y=walk_center[1], z=walk_center[2], range=walk_range, timeout_ms=8000),
         )
         if err_out is not None:
+            self._cached_3d_plan = None
             if err_out.status == "BLOCKED":
                 self.gateway.unreachable.record_blocked_edge(dim, start_cell, step.stand_after)
             return err_out
+        rem_steps = list(steps[walk_count:])
+        self._cached_3d_plan = (dim, tgt_cell, walk_end, plan_expires, rem_steps) if rem_steps else None
         if not has_following_non_walk and not stalled:
             self._stall_counts[key] = 0
         return NavOutcome("PROGRESSED", action_taken="move_to", reason="3d_walk_step", details={"to": list(walk_end)})

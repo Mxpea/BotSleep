@@ -434,6 +434,105 @@ class TestEmergencyFoodAndHillsideSurface(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_multihop_navigator_reuses_3d_dig_plan_and_skips_rock_collect(self) -> None:
+        from v2.gateway.multihop_navigator import MultiHopNavigator
+
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 0.0, 0.5))
+        sim.fill(-2, -1, -2, 8, 4, 2, "deepslate")
+        sim.fill(0, 0, 0, 1, 1, 0, "air")
+        sim.fill(4, 0, 0, 6, 1, 0, "air")
+        sim.give("diamond_pickaxe", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "NavCacheBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "NavCacheBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                journal = PendingTransactionJournal(db)
+                nav = MultiHopNavigator(gw, journal)
+                st = client.get_status()["result"]
+                inv = {"diamond_pickaxe": 1}
+
+                # Enter 3D pathfinder directly via prefer_3d=True
+                orig_plan = nav.pathfinder.plan
+                plan_calls = 0
+
+                def counted_plan(*args, **kwargs):
+                    nonlocal plan_calls
+                    plan_calls += 1
+                    return orig_plan(*args, **kwargs)
+
+                nav.pathfinder.plan = counted_plan  # type: ignore[method-assign]
+
+                out1 = nav.step_toward((5.5, 0.0, 0.5), st, inventory_counts=inv, prefer_3d=True)
+                self.assertEqual(out1.action_taken, "dig")
+                self.assertEqual(plan_calls, 1)
+
+                # Second consecutive dig reuses the cached 3D plan without replanning
+                st2 = client.get_status()["result"]
+                out2 = nav.step_toward((5.5, 0.0, 0.5), st2, inventory_counts=inv, prefer_3d=True)
+                self.assertEqual(out2.action_taken, "dig")
+                self.assertEqual(plan_calls, 1)
+
+                dig_calls = [p for ep, p in sim.write_calls if ep == "dig"]
+                self.assertGreaterEqual(len(dig_calls), 2)
+                self.assertFalse(dig_calls[0]["collect"])
+                self.assertFalse(dig_calls[1]["collect"])
+
+                # Third tick walks into cleared cell using the same cached 3D plan
+                st3 = client.get_status()["result"]
+                out3 = nav.step_toward((5.5, 0.0, 0.5), st3, inventory_counts=inv, prefer_3d=True)
+                self.assertEqual(out3.action_taken, "move_to")
+                self.assertEqual(plan_calls, 1)
+
+                # Failure on next dig clears cached plan so subsequent tick replans
+                sim.inject_fault("tool_broken", "dig")
+                st4 = client.get_status()["result"]
+                out4 = nav.step_toward((5.5, 0.0, 0.5), st4, inventory_counts=inv, prefer_3d=True)
+                self.assertEqual(out4.status, "BLOCKED")
+                self.assertIsNone(nav._cached_3d_plan)
+            finally:
+                client.close()
+                db.close()
+
+    def test_multihop_navigator_collects_ore_and_obsidian_in_3d_dig(self) -> None:
+        from v2.gateway.multihop_navigator import MultiHopNavigator
+
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 0.0, 0.5))
+        sim.fill(-2, -1, -2, 8, 4, 2, "bedrock")
+        sim.fill(0, 0, 0, 1, 1, 0, "air")
+        sim.set_block(2, 0, 0, "air")
+        sim.set_block(2, 1, 0, "iron_ore")
+        sim.fill(3, 0, 0, 5, 1, 0, "air")
+        sim.give("diamond_pickaxe", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "NavOreBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "NavOreBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                journal = PendingTransactionJournal(db)
+                nav = MultiHopNavigator(gw, journal)
+                st = client.get_status()["result"]
+                inv = {"diamond_pickaxe": 1}
+
+                out = nav.step_toward(
+                    (5.5, 0.0, 0.5),
+                    st,
+                    inventory_counts=inv,
+                    allow_floor_opening=True,
+                    prefer_3d=True,
+                )
+                self.assertEqual(out.action_taken, "dig")
+                dig_calls = [p for ep, p in sim.write_calls if ep == "dig"]
+                self.assertEqual(len(dig_calls), 1)
+                self.assertTrue(dig_calls[0]["collect"])
+            finally:
+                client.close()
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

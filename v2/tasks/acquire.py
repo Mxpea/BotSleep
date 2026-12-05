@@ -811,7 +811,7 @@ class AcquireItemTask(Task):
                         (lx + dx, ly, lz + dz),
                         (lx + dx, ly + 1, lz + dz),
                     ))
-            fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=2.0)
+            fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=10.0)
 
             for lx, ly, lz in lava_cells[:12]:
                 lava_ent = fetched.get((lx, ly, lz))

@@ -135,7 +135,7 @@ class Pathfinder3D:
         def block_name(c: Coord3) -> Optional[str]:
             nonlocal lazy_fetches
             e = gw.peek_block(dimension, c)
-            if e is None and lazy_fetches < 48:
+            if e is None and lazy_fetches < 16:
                 if should_interrupt is not None and should_interrupt():
                     return None
                 lazy_fetches += 1
