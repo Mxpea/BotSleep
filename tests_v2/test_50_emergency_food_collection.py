@@ -371,6 +371,38 @@ class TestEmergencyFoodAndHillsideSurface(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_deep_miner_accepts_diamond_pickaxe_at_y19_with_31_wood_eq(self) -> None:
+        from v2.tasks import MineResourceTask
+
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 19.0, 0.5))
+        sim.fill(-4, 15, -4, 8, 25, 8, "stone")
+        sim.fill(0, 19, 0, 0, 20, 0, "air")
+        sim.give("diamond_pickaxe", 1)
+        sim.give("birch_log", 7)
+        sim.give("crafting_table", 1)
+        sim.give("torch", 4)
+        sim.give("stick", 2)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "DeepPickBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "DeepPickBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(gw, journal)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                rt.bb.set("forbid_surface_return", True, writer="test")
+                miner = MineResourceTask(ctx, TaskCatalogue(), "obsidian", 1, target_y=-53)
+                rt.mount_goal(miner)
+                rt.tick_once()
+                self.assertEqual(rt.bb.goal_status, "RUNNING")
+                self.assertNotEqual(rt.bb.last_failure_reason, "underground_surface_gather:oak_log")
+                self.assertIsNone(miner._active_child)
+            finally:
+                client.close()
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

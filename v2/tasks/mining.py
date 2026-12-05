@@ -2232,8 +2232,9 @@ class MineResourceTask(Task):
             plank_potential = convertible_planks(inv)
             # Four loose planks can supply the bench while sixteen remain for the descent.
             bench_available = inv.get("crafting_table", 0) > 0 or plank_potential >= 20
+            has_stone_plus_pick = any(inv.get(p, 0) > 0 for p in _qualifying_pickaxes("stone_pickaxe"))
             equipped_at_depth = (
-                bench_available and inv.get("stone_pickaxe", 0) > 0
+                bench_available and has_stone_plus_pick
                 and (inv.get("coal", 0) + inv.get("charcoal", 0) > 0 or inv.get("torch", 0) >= 4)
                 and (fy <= 16 or (fy < 54 and inv.get("stick", 0) >= 2
                                   and is_underground(bb, self.ctx.gateway)))
