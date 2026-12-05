@@ -403,6 +403,37 @@ class TestEmergencyFoodAndHillsideSurface(unittest.TestCase):
                 client.close()
                 db.close()
 
+    def test_acquire_obsidian_approaches_lava_between_16m_and_48m_underground(self) -> None:
+        from v2.tasks.mining import ApproachLavaSourceTask
+
+        sim = VirtualMcApiServer(spawn_pos=(0.5, 0.0, 0.5))
+        sim.fill(-4, -10, -4, 30, 8, 6, "stone")
+        sim.fill(0, 0, 0, 0, 1, 0, "air")
+        sim.set_block(24, -8, 0, "lava", {"level": 0})
+        sim.set_block(24, -7, 0, "air")
+        sim.give("diamond_pickaxe", 1)
+        sim.give("water_bucket", 1)
+
+        with tempfile.TemporaryDirectory() as td, VirtualMcHttpServer(sim) as srv:
+            db = UnifiedWorldDB.for_scope(td, srv.base_url, "LavaFarObsBot", "w1")
+            client = MinecraftAgentClient(srv.base_url, "LavaFarObsBot", "pass")
+            try:
+                client.login()
+                gw = VirtualWorldGateway(client, db=db)
+                journal = PendingTransactionJournal(db)
+                ctx = PrimitiveContext(gw, journal)
+                rt = BTRuntime(gw, journal, enable_auto_sleep=False)
+                rt.bb.set("forbid_surface_return", True, writer="test")
+                acq = AcquireItemTask(ctx, TaskCatalogue(), "obsidian", 1)
+                rt.mount_goal(acq)
+                rt.tick_once()
+                self.assertEqual(rt.bb.goal_status, "RUNNING")
+                self.assertNotEqual(rt.bb.last_failure_reason, "underground_surface_gather:obsidian")
+                self.assertIsInstance(acq._active_child, ApproachLavaSourceTask)
+            finally:
+                client.close()
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

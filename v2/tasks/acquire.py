@@ -799,69 +799,68 @@ class AcquireItemTask(Task):
             props = r.get("properties") or {}
             if isinstance(pos, (list, tuple)) and len(pos) == 3 and str(props.get("level", "0")) == "0":
                 lava_cells.append((int(pos[0]), int(pos[1]), int(pos[2])))
-        if not lava_cells:
-            return None
-        lava_cells.sort(key=lambda c: dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)))
+        if lava_cells:
+            lava_cells.sort(key=lambda c: dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)))
 
-        probe: List[Coord3] = []
-        for lx, ly, lz in lava_cells[:6]:
-            probe.append((lx, ly, lz))
-            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                probe.extend((
-                    (lx + dx, ly - 1, lz + dz),
-                    (lx + dx, ly, lz + dz),
-                    (lx + dx, ly + 1, lz + dz),
-                ))
-        fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=2.0)
+            probe: List[Coord3] = []
+            for lx, ly, lz in lava_cells[:12]:
+                probe.append((lx, ly, lz))
+                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    probe.extend((
+                        (lx + dx, ly - 1, lz + dz),
+                        (lx + dx, ly, lz + dz),
+                        (lx + dx, ly + 1, lz + dz),
+                    ))
+            fetched = self.ctx.gateway.prefetch_blocks(bb.dimension, probe, max_age=2.0)
 
-        for lx, ly, lz in lava_cells[:6]:
-            lava_ent = fetched.get((lx, ly, lz))
-            if (
-                lava_ent is None
-                or lava_ent.name != "lava"
-                or str(lava_ent.properties.get("level", "0")) != "0"
-            ):
-                continue
-            pour_cell: Optional[Coord3] = None
-            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                side = (lx + dx, ly, lz + dz)
-                below = (lx + dx, ly - 1, lz + dz)
-                side_ent = fetched.get(side)
-                below_ent = fetched.get(below)
+            for lx, ly, lz in lava_cells[:12]:
+                lava_ent = fetched.get((lx, ly, lz))
                 if (
-                    side_ent is not None
-                    and side_ent.name in AIR_BLOCKS
-                    and below_ent is not None
-                    and below_ent.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS)
-                    and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, side, "fluid_pour")
+                    lava_ent is None
+                    or lava_ent.name != "lava"
+                    or str(lava_ent.properties.get("level", "0")) != "0"
                 ):
-                    pour_cell = side
-                    break
-                above = (lx + dx, ly + 1, lz + dz)
-                above_ent = fetched.get(above)
-                if (
-                    above_ent is not None
-                    and above_ent.name in AIR_BLOCKS
-                    and side_ent is not None
-                    and side_ent.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS)
-                    and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, above, "fluid_pour")
-                ):
-                    pour_cell = above
-                    break
-            if pour_cell is None:
-                continue
-            p_out = self._fluid.pour_liquid(bb, pour_cell, bucket_item="water_bucket")
-            if p_out.status == "UNKNOWN":
-                return "UNKNOWN"
-            if p_out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
-                return "RUNNING"
+                    continue
+                pour_cell: Optional[Coord3] = None
+                for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    side = (lx + dx, ly, lz + dz)
+                    below = (lx + dx, ly - 1, lz + dz)
+                    side_ent = fetched.get(side)
+                    below_ent = fetched.get(below)
+                    if (
+                        side_ent is not None
+                        and side_ent.name in AIR_BLOCKS
+                        and below_ent is not None
+                        and below_ent.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS)
+                        and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, side, "fluid_pour")
+                    ):
+                        pour_cell = side
+                        break
+                    above = (lx + dx, ly + 1, lz + dz)
+                    above_ent = fetched.get(above)
+                    if (
+                        above_ent is not None
+                        and above_ent.name in AIR_BLOCKS
+                        and side_ent is not None
+                        and side_ent.name not in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS)
+                        and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, above, "fluid_pour")
+                    ):
+                        pour_cell = above
+                        break
+                if pour_cell is None:
+                    continue
+                p_out = self._fluid.pour_liquid(bb, pour_cell, bucket_item="water_bucket")
+                if p_out.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if p_out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                    return "RUNNING"
 
         # Widen search up to 48m / known lava_cave landmarks before descending blind
         far_rows = self.ctx.gateway.scan_blocks(
             bb.dimension,
             ["lava"],
             radius=48,
-            limit=12,
+            limit=48,
             properties={"level": 0},
         )
         far_lava: List[Coord3] = []
@@ -872,6 +871,8 @@ class AcquireItemTask(Task):
                 c = (int(pos[0]), int(pos[1]), int(pos[2]))
                 if c not in lava_cells:
                     far_lava.append(c)
+        if not far_lava and lava_cells:
+            far_lava = list(lava_cells)
         db = self.ctx.gateway.db
         if not far_lava and bb.dimension == "overworld" and db is not None and hasattr(db, "list_landmarks"):
             for row in db.list_landmarks(bb.dimension, kind="lava_cave"):
