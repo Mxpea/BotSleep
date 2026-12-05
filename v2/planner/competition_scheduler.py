@@ -368,14 +368,16 @@ class CompetitionScheduler:
                 gate_mult *= 0.12
             if (
                 target == "sniper_duel"
-                and active_spine_stage < 3
-                and not (is_opp and inv.get("bow", 0) > 0 and inv.get("arrow", 0) >= 8)
+                and (
+                    (active_spine_stage < 3 and not (is_opp and inv.get("bow", 0) > 0 and inv.get("arrow", 0) >= 8))
+                    or (bb.health < 14.0 and (inv.get("bow", 0) == 0 or inv.get("arrow", 0) < 2))
+                )
             ):
                 gate_mult *= 0.05
 
-            # Underground low-HP guard & unarmored night surface combat guard
+            # Critical HP, underground low-HP guard & unarmored night surface combat guard
             combat_hp_mult = 1.0
-            if is_underground_band and bb.health < 10.0 and aid in _SURFACE_COMBAT_ADVANCEMENTS:
+            if (bb.health < 8.0 or (is_underground_band and bb.health < 10.0)) and aid in _SURFACE_COMBAT_ADVANCEMENTS:
                 combat_hp_mult = 0.03
                 opp_mult = 1.0
             elif (
@@ -419,8 +421,16 @@ class CompetitionScheduler:
                 elif dusk_ready_to_descend and aid in _MINING_PRIORITY_BOOST and not unmet_caps:
                     surface_mult = 1.35
 
-            if aid in _MINING_PRIORITY_BOOST and not unmet_caps:
+            if aid == "minecraft:story/form_obsidian" and _has_pickaxe_tier(inv, "diamond_pickaxe"):
+                mining_mult = 4.5 if is_underground_band else 3.2
+            elif aid in _MINING_PRIORITY_BOOST and not unmet_caps:
                 mining_mult = _MINING_PRIORITY_BOOST[aid] * (2.5 if is_underground_band else 1.0)
+            elif is_underground_band and (
+                aid in _SURFACE_COMBAT_ADVANCEMENTS
+                or aid.startswith("minecraft:husbandry/")
+                or aid == "minecraft:adventure/sleep_in_bed"
+            ):
+                mining_mult = 0.08
             elif is_underground_band and aid != "minecraft:story/enter_the_nether":
                 mining_mult = 0.25
             else:

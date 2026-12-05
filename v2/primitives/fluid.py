@@ -188,12 +188,17 @@ class FluidPrimitive:
         if dist3(bb.pos, (target[0] + 0.5, target[1] + 0.5, target[2] + 0.5)) > 5.0:
             if from_current_stance:
                 return ActionOutcome("FAILED_LOCAL", "fluid_pickup", reason="out_of_reach")
-            return self._nav.step_to(
+            nav_out = self._nav.step_to(
                 bb,
                 (target[0] + 0.5, target[1] + 1.0, target[2] + 0.5),
                 tolerance=3.0,
                 avoid_hard_rock_without_pick=False,
             )
+            if nav_out.status == "FAILED_LOCAL":
+                self.ctx.gateway.unreachable.record_failure(bb.dimension, target, "fluid_pickup", nav_out.reason)
+                if nav_out.reason in {"no_3d_path", "path_not_found", "blacklisted_unreachable", "navigate:no_3d_path"}:
+                    self.ctx.gateway.unreachable.record_failure(bb.dimension, target, "fluid_pickup", nav_out.reason)
+            return nav_out
 
         plan = self.ctx.gateway.plan_liquid_interaction(bb.dimension, target, bb.pos, mode="pickup")
         if from_current_stance and (plan.status != "READY" or plan.stand_pos != block_coord(bb.pos)):

@@ -2169,8 +2169,8 @@ class MineResourceTask(Task):
         food_stock = sum(inv.get(name, 0) for name in FOOD_ITEMS if name != "rotten_flesh")
         tod = int(bb.status.get("time_of_day", 1000)) % 24000
         daylight = bb.dimension == "overworld" and tod < 12000
-        needs_surface_food = (self.item in _DEEP_OPPORTUNISTIC_ITEMS and daylight and bb.health <= 6
-                              and bb.food < 18 and food_stock == 0)
+        needs_surface_food = (self.item in _DEEP_OPPORTUNISTIC_ITEMS and daylight and fy >= 32
+                              and bb.health <= 6 and bb.food < 18 and food_stock == 0)
         if needs_surface_food:
             exit_y = max(nearby_surface_height(bb, self.ctx.gateway), fy + 2)
             if is_underground(bb, self.ctx.gateway, min_surface_y=exit_y):

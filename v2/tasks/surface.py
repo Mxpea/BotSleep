@@ -388,9 +388,24 @@ def check_underground_tool_and_wood_guard(
     tod = int(bb.status.get("time_of_day", 1000)) % 24000
     is_night = 12541 <= tod <= 23458
 
+    deep_protected_work = (
+        not no_proper_tool
+        and (
+            inv.get("diamond_pickaxe", 0) > 0
+            or inv.get("netherite_pickaxe", 0) > 0
+            or (
+                task.name in {"enter_nether", "acquire:obsidianx1"}
+                and (inv.get("iron_pickaxe", 0) > 0 or fy <= 16)
+                and qual_dur >= 40
+            )
+            or (fy <= 16 and qual_dur >= 100)
+        )
+    )
+
     if (
         not has_wood
         and not corpse_exempt
+        and not deep_protected_work
         and not is_night
         and craft_pick is None
         and explicit_dur
@@ -421,8 +436,8 @@ def check_underground_tool_and_wood_guard(
                 bb.last_failure_reason = ""
             return res
         if not corpse_exempt or qual_dur < 25 or no_proper_tool:
-            # At night, keep mining safely underground while a usable pickaxe still has >=12 durability.
-            if is_night and not no_proper_tool and qual_dur >= 12:
+            # At night or during deep diamond/obsidian/portal work, keep working while tool durability stays usable.
+            if not no_proper_tool and ((is_night and qual_dur >= 12) or (deep_protected_work and qual_dur >= 25)):
                 return None
             bb.log_event(
                 task.name,

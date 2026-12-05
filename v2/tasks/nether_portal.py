@@ -1173,11 +1173,21 @@ class EnterNetherTask(Task):
                         (ent := f_blocks.get(c)) is not None and ent.name == "obsidian"
                         for c in f_cells
                     )
+                has_capable_kit = (
+                    _has_pickaxe_tier(bb.inventory_counts, "diamond_pickaxe")
+                    or (
+                        _has_pickaxe_tier(bb.inventory_counts, "iron_pickaxe")
+                        and bb.inventory_counts.get("flint_and_steel", 0) >= 1
+                    )
+                )
                 if (
-                    self._portal_anchor is None
-                    or not frame_has_obsidian
-                    or isinstance(self._active_child, ApproachPortalWorksiteTask)
-                    or bb.last_failure_reason == "dig:no_proper_tool"
+                    not has_capable_kit
+                    and (
+                        self._portal_anchor is None
+                        or not frame_has_obsidian
+                        or isinstance(self._active_child, ApproachPortalWorksiteTask)
+                        or bb.last_failure_reason == "dig:no_proper_tool"
+                    )
                 ):
                     guard_res = check_underground_tool_and_wood_guard(
                         self, self.ctx, self.catalogue, bb, fy, "stone_pickaxe",

@@ -636,6 +636,26 @@ class AsyncLLMReplanNode(Node):
         has_pick = any(bb.inventory_counts.get(p, 0) > 0 for p in PICKAXE_TIERS)
         if (
             bb.dimension == "overworld"
+            and bb.pos[1] <= 16.0
+            and not bb.active_goal_name
+            and has_pick
+            and fail_reason == "mine:all_directions_blocked"
+            and self._mine_blocked_streak >= 2
+        ):
+            from v2.tasks import tunnel_heading
+
+            gw = self.planner.compiler.ctx.gateway
+            cur_heading = tunnel_heading.course(bb, gw).get("heading")
+            next_heading = (int(cur_heading) + 1) % 4 if isinstance(cur_heading, int) else 0
+            tunnel_heading.switch_heading(bb, gw, next_heading)
+            self._mine_blocked_streak = 0
+            self._same_pos_l4_streak = 0
+            self._awaiting_l4_or_mine_attempt = True
+            bb.set("unstuck_needed", True, writer=self.name)
+            bb.last_action_outcome = "mine_deep_rotate_heading"
+            return Status.RUNNING
+        if (
+            bb.dimension == "overworld"
             and bb.pos[1] < 54.0
             and not bb.active_goal_name
             and (
@@ -646,8 +666,16 @@ class AsyncLLMReplanNode(Node):
                         or ((in_same_pos_cooldown or was_same_pos_cooldown) and fail_reason in {"surface_escape:no_pickaxe", "unstuck_l4_exhausted"})
                     )
                 )
-                or (fail_reason == "mine:all_directions_blocked" and self._mine_blocked_streak >= 2)
-                or (fail_reason == "unstuck_l4_exhausted" and self._same_pos_l4_streak >= 3)
+                or (
+                    fail_reason == "mine:all_directions_blocked"
+                    and self._mine_blocked_streak >= 2
+                    and (not has_pick or bb.pos[1] > 16.0)
+                )
+                or (
+                    fail_reason == "unstuck_l4_exhausted"
+                    and self._same_pos_l4_streak >= 3
+                    and (not has_pick or bb.pos[1] > 16.0)
+                )
             )
         ):
             from v2.tasks.surface import ReturnToSurfaceTask

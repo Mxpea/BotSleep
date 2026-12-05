@@ -768,6 +768,7 @@ class AcquireItemTask(Task):
         self._surface_wood_highwater = -1
         self._failed_water_bank: Optional[Tuple[Coord3, float]] = None
         self._water_exit_surface_y: Optional[int] = None
+        self._fluid_pickup_misses: int = 0
         self._greedy_vein_active: bool = False
         self._greedy_vein_anchor: Optional[Coord3] = None
         self._greedy_vein_cells: Set[Coord3] = set()
@@ -854,6 +855,54 @@ class AcquireItemTask(Task):
                 return "UNKNOWN"
             if p_out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
                 return "RUNNING"
+
+        # Widen search up to 48m / known lava_cave landmarks before descending blind
+        far_rows = self.ctx.gateway.scan_blocks(
+            bb.dimension,
+            ["lava"],
+            radius=48,
+            limit=12,
+            properties={"level": 0},
+        )
+        far_lava: List[Coord3] = []
+        for r in far_rows:
+            pos = r.get("pos")
+            props = r.get("properties") or {}
+            if isinstance(pos, (list, tuple)) and len(pos) == 3 and str(props.get("level", "0")) == "0":
+                c = (int(pos[0]), int(pos[1]), int(pos[2]))
+                if c not in lava_cells:
+                    far_lava.append(c)
+        db = self.ctx.gateway.db
+        if not far_lava and bb.dimension == "overworld" and db is not None and hasattr(db, "list_landmarks"):
+            for row in db.list_landmarks(bb.dimension, kind="lava_cave"):
+                rpos = row.get("pos")
+                if isinstance(rpos, (list, tuple)) and len(rpos) == 3:
+                    lc = (int(rpos[0]), int(rpos[1]), int(rpos[2]))
+                    if dist2_xz(bb.pos, lc) <= 96 and not self.ctx.gateway.unreachable.is_blocked(bb.dimension, lc, "fluid_pickup"):
+                        far_lava.append(lc)
+        if far_lava:
+            far_lava.sort(key=lambda c: dist3(bb.pos, (c[0] + 0.5, c[1] + 0.5, c[2] + 0.5)))
+            target_lava = far_lava[0]
+            if dist3(bb.pos, (target_lava[0] + 0.5, target_lava[1] + 0.5, target_lava[2] + 0.5)) > 4.5:
+                if (
+                    bb.dimension == "overworld"
+                    and target_lava[1] <= bb.pos[1] - 3
+                    and (bb.pos[1] < 54 or target_lava[1] < 48)
+                    and _has_pickaxe_tier(inv, "stone_pickaxe")
+                ):
+                    from v2.tasks.mining import ApproachLavaSourceTask
+
+                    return self.run_child(bb, ApproachLavaSourceTask(self.ctx, self.catalogue, target_lava))
+                step_out = self._fluid._nav.step_to(
+                    bb,
+                    (target_lava[0] + 0.5, target_lava[1] + 1.0, target_lava[2] + 0.5),
+                    tolerance=3.5,
+                    avoid_hard_rock_without_pick=False,
+                )
+                if step_out.status == "UNKNOWN":
+                    return "UNKNOWN"
+                if step_out.status in {"OK", "PROGRESSED"} or bb.writes_this_tick:
+                    return "RUNNING"
         return None
 
     def _replant_gravel(self, bb: Blackboard) -> ActionOutcome:
@@ -932,6 +981,7 @@ class AcquireItemTask(Task):
         self._surface_wood_steps = 0
         self._surface_wood_highwater = -1
         self._water_exit_surface_y = None
+        self._fluid_pickup_misses = 0
         self._greedy_vein_active = False
         self._greedy_vein_anchor = None
         self._greedy_vein_cells.clear()
@@ -1031,8 +1081,15 @@ class AcquireItemTask(Task):
                 bb,
                 ExploreUntilTask(
                     self.ctx,
-                    lambda _bb, gw: bool(
-                        gw.scan_blocks(_bb.dimension, [liquid_name], radius=32, limit=4, properties={"level": 0})
+                    lambda _bb, gw: any(
+                        isinstance(r.get("pos"), list)
+                        and len(r["pos"]) == 3
+                        and not gw.unreachable.is_blocked(
+                            _bb.dimension,
+                            (int(r["pos"][0]), int(r["pos"][1]), int(r["pos"][2])),
+                            "fluid_pickup",
+                        )
+                        for r in gw.scan_blocks(_bb.dimension, [liquid_name], radius=32, limit=16, properties={"level": 0})
                     ),
                     name=f"find_{liquid_name}",
                 ),
@@ -1046,10 +1103,16 @@ class AcquireItemTask(Task):
         source = self._fluid.choose_lava_source(bb, sources) if liquid_name == "lava" else sources[0]
         out = self._fluid.pickup_liquid(bb, source)
         if out.status in {"OK", "PROGRESSED"}:
+            self._fluid_pickup_misses = 0
             return "RUNNING"
-        # sources[0] was blacklisted on FAILED_LOCAL -> try next candidate source on next tick if any remain!
-        if out.status == "FAILED_LOCAL" and len(sources) > 1:
-            return "RUNNING"
+        # Record unreachable source and retry remaining sources or explore before aborting parent task.
+        if out.status == "FAILED_LOCAL":
+            while not self.ctx.gateway.unreachable.is_blocked(bb.dimension, source, "fluid_pickup"):
+                self.ctx.gateway.unreachable.record_failure(bb.dimension, source, "fluid_pickup", out.reason)
+            self._fluid_pickup_misses += 1
+            if self._fluid_pickup_misses < 6:
+                return "RUNNING"
+            self._fluid_pickup_misses = 0
         return out.status
 
     def _dig_reachable_log(self, bb: Blackboard, target: Coord3) -> ActionOutcome:
@@ -1677,6 +1740,17 @@ class AcquireItemTask(Task):
             return "COMPLETED"
         missing = self.count - have
 
+        if self.item == "obsidian" and self._active_child is not None:
+            from v2.tasks.mining import MineResourceTask
+
+            if isinstance(self._active_child, MineResourceTask) and self._active_child.item == "diamond":
+                obs_near = self.ctx.gateway.scan_blocks(bb.dimension, ["obsidian"], radius=12, limit=2)
+                lava_near = self.ctx.gateway.scan_blocks(
+                    bb.dimension, ["lava"], radius=20, limit=2, properties={"level": 0}
+                )
+                if obs_near or lava_near:
+                    self._clear_child(bb)
+
         child_res = handle_active_tool_or_surface_child(self, bb)
         if child_res is not None:
             return child_res
@@ -1927,6 +2001,14 @@ class AcquireItemTask(Task):
                     cast_res = self._try_cast_obsidian_from_lava(bb)
                     if cast_res is not None:
                         return cast_res
+                    if bb.dimension == "overworld" and _has_pickaxe_tier(bb.inventory_counts, "diamond_pickaxe"):
+                        from v2.tasks.mining import MineResourceTask
+
+                        target_diamonds = bb.inventory_counts.get("diamond", 0) + 2
+                        return self.run_child(
+                            bb,
+                            MineResourceTask(self.ctx, self.catalogue, "diamond", target_diamonds, target_y=-53),
+                        )
                 # Inventory gravel -> place and re-dig in place to farm flint before wandering surface
                 if self.item == "flint" and bb.inventory_counts.get("gravel", 0) >= 1:
                     place_out = self._replant_gravel(bb)
