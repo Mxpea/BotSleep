@@ -2061,6 +2061,17 @@ class HardSafetyBranch(Node):
                     if self._shield_raised or bool(st.get("blocking", False)):
                         return self._lower_shield(bb)
                     return Status.FAILURE
+                if self._retreat_path_fails[eid] >= 4:
+                    self._retreat_path_fails[eid] = 0
+                    if tname != "creeper" and not occluded and ((d <= 3.5 and has_weapon) or d <= 2.5):
+                        return self._strike_with_best_weapon(bb, threat, tname, max_hits=2 if has_weapon else 1)
+                    self._exempt_threats[eid] = now_mono + (8.0 if recently_hurt else 25.0)
+                    self._evasion_active = False
+                    bb.set("threat_hysteresis_active", False, writer=self.name)
+                    if self._shield_raised or bool(st.get("blocking", False)):
+                        return self._lower_shield(bb)
+                    bb.last_action_outcome = f"safety_retreat_blocked_yield:{tname}"
+                    return Status.FAILURE
             if self._has_shield(bb) and not bool(st.get("blocking", False)) and not self._shield_raised:
                 bb.last_action_outcome = f"safety_shield_raise:{tname}"
                 status_ret, _, ok = self._write_action(
