@@ -150,7 +150,7 @@ class TestWatchBotHotfixes(unittest.TestCase):
                 brain = _StubBrain()
                 planner = DepsPlanner(brain, compiler, horizon)
 
-                # 1) Second consecutive unstuck_l4_exhausted at same spot keeps cooldown instead of clearing
+                # 1) Second consecutive unstuck_l4_exhausted at same spot keeps finite cooldown (never infinitely extended) & triggers unstuck
                 mount1 = ActiveGoalMount()
                 replan1 = AsyncLLMReplanNode(planner, mount1, worker=SerialModelWorker())
                 bb1 = Blackboard()
@@ -162,7 +162,12 @@ class TestWatchBotHotfixes(unittest.TestCase):
                 st1 = replan1.update(bb1)
                 self.assertEqual(st1, Status.RUNNING)
                 self.assertEqual(bb1.last_action_outcome, "llm_same_pos_cooldown")
+                self.assertTrue(bb1.get("unstuck_needed"))
                 self.assertEqual(brain.calls, 0)
+                cd_first = replan1._same_pos_cooldown_until
+                st1b = replan1.update(bb1)
+                self.assertEqual(st1b, Status.RUNNING)
+                self.assertEqual(replan1._same_pos_cooldown_until, cd_first)
 
                 # 2) Second consecutive mine:all_directions_blocked underground mounts ReturnToSurfaceTask
                 mount2 = ActiveGoalMount()
