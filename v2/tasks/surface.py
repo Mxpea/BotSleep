@@ -823,7 +823,7 @@ class ReturnToSurfaceTask(Task):
 
         hard_digs = max(self._no_pick_hard_digs, int(bb.get("surface_no_pick_hard_digs", 0) or 0))
         no_pick_cap_hit = False
-        candidates: List[Tuple[Tuple[int, int, int, int], int, int, int, int, List[Coord3], Coord3, Optional[str]]] = []
+        candidates: List[Tuple[Tuple[int, int, int, int], int, int, int, int, List[Coord3]]] = []
 
         for sy in (fy, fy - 1):
             for cand_i in range(len(self._dirs)):
@@ -851,13 +851,8 @@ class ReturnToSurfaceTask(Task):
                     continue
 
                 floor_ent = fetched.get(floor_cell)
-                if floor_ent is not None and floor_ent.name in HAZARD_BLOCKS:
+                if floor_ent is None or floor_ent.name in (NON_SOLID_BLOCKS | HAZARD_BLOCKS | LIQUID_BLOCKS):
                     continue
-                floor_scaffold: Optional[str] = None
-                if floor_ent is None or floor_ent.name in NON_SOLID_BLOCKS:
-                    floor_scaffold = self._has_solid_place_support(bb, floor_cell)
-                    if floor_scaffold is None:
-                        continue
 
                 dig_cells: List[Coord3] = []
                 hard_needed = 0
@@ -917,13 +912,13 @@ class ReturnToSurfaceTask(Task):
                     hard_needed,
                     soft_needed,
                 )
-                candidates.append((score, idx, sx, sy, sz, dig_cells, floor_cell, floor_scaffold))
+                candidates.append((score, idx, sx, sy, sz, dig_cells))
 
         if not candidates:
             return None, no_pick_cap_hit
 
         candidates.sort(key=lambda item: item[0])
-        for _score, idx, sx, sy, sz, dig_cells, floor_cell, floor_scaffold in candidates:
+        for _score, idx, sx, sy, sz, dig_cells in candidates:
             if dig_cells:
                 cell = dig_cells[0]
                 ent = self.ctx.gateway.get_block(bb.dimension, cell, allow_fetch=True)
@@ -955,14 +950,6 @@ class ReturnToSurfaceTask(Task):
                 if d_out.status in {"OK", "PROGRESSED"}:
                     return "RUNNING", False
                 if d_out.status == "UNKNOWN":
-                    return "UNKNOWN", False
-                continue
-
-            if floor_scaffold is not None:
-                p_out = self._place.place_at(bb, floor_scaffold, floor_cell)
-                if p_out.status in {"OK", "PROGRESSED"}:
-                    return "RUNNING", False
-                if p_out.status == "UNKNOWN":
                     return "UNKNOWN", False
                 continue
 
